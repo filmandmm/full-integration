@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -390,9 +391,7 @@ MODE_TEXT = {
 }
 ORDER = {"loved": ["similar", "inspired", "flip"], "unrated": ["similar", "inspired", "flip"],
          "mixed": ["inspired", "flip", "similar"], "missed": ["flip", "inspired", "similar"]}
-TIERS = {"similar": "Tier 1 · Close in theme, style, pacing and tone",
-         "flip": "Tier 2 · A clear 180",
-         "inspired": "Tier 3 · Inspired follow-ups"}
+TIERS = {"similar": "Close match", "flip": "Complete 180", "inspired": "Inspired picks"}
 DARK = ("dread", "melancholy", "grief_loss", "tragedy", "isolation", "alienation", "psychological_unease", "existential",
         "violence_brutality")
 LIGHT = ("humor_warmth", "spectacle_action", "love_romance")
@@ -432,6 +431,8 @@ def _people(tmdb_id: int) -> dict:
     return out
 
 
+ROLE_N = {"dop": "cinematographer", "composer": "composer", "editor": "editor", "writer": "writer",
+          "production_design": "designer", "cast": "actor"}
 ROLE = {"dop": "shot", "composer": "scored", "editor": "cut", "writer": "wrote", "production_design": "designed", "cast": "acts in"}
 
 
@@ -480,10 +481,11 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
     if shared:
         said = "; ".join(f"{nm} {ROLE[role]} both" for role, nm in shared[:3])
         lead = shared[0][1]
+        short = f"{lead} is in both" if shared[0][0] == "cast" else f"same {ROLE_N[shared[0][0]]}: {lead}"
         opts.append(("hands", f"{said}. In {ct} ({where(d)}, directed by {', '.join(d.get('dir') or ['someone else'])}) "
                      f"{'the same face' if shared[0][0] == 'cast' else 'the same craft'} turns up in "
                      f"{'a ' + reg + ' film' if reg != 'a similar register' else 'another key entirely'}, so back to back you can feel exactly how much of "
-                     f"{lt} was {lead}'s doing. {ov}.", 1.5 + 0.3 * len(shared) + {"cast": 1.0, "dop": 0.8, "composer": 0.8, "writer": 0.6, "editor": 0.4}.get(shared[0][0], 0.1)))
+                     f"{lt} was {lead}'s doing. {ov}.", 1.5 + 0.3 * len(shared) + {"cast": 1.0, "dop": 0.8, "composer": 0.8, "writer": 0.6, "editor": 0.4}.get(shared[0][0], 0.1), short))
     # 2. a rare motif only a handful of films share
     df = _kw_df()
     rare = sorted((k for k in set(X.get("kw") or []) & set(d.get("kw") or []) if df.get(k, 999) <= 60), key=lambda k: df[k])
@@ -492,7 +494,7 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
         more = [x for x in rare[1:3]]
         opts.append(("motif", f"Both are built around {k}{(' and ' + ', '.join(more)) if more else ''}, which only {df[k]} of the "
                      f"{len(_cat()):,} films in your catalogue share. {lt} comes at it {PACE_W(kreg[0])}; {ct} ({where(d)}) "
-                     f"takes it somewhere {reg if reg != 'a similar register' else 'else entirely'}. {ov}.", 1.7 + 0.6 * (60 - df[k]) / 60))
+                     f"takes it somewhere {reg if reg != 'a similar register' else 'else entirely'}. {ov}.", 1.7 + 0.6 * (60 - df[k]) / 60, "also about " + re.sub(r"\s*\(.*?\)", "", k)))
     # 3. the same question, answered in the opposite register
     from . import taste
     FA, FB = taste.features(X["id"]), taste.features(d["id"])
@@ -500,7 +502,7 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
     if th and abs(shift) > 0.9:
         opts.append(("mirror", f"Same question, opposite answer. Both are about {' and '.join(th[:2])}, but where {lt} is "
                      f"{PACE_W(kreg[0])}, {ct} ({where(d)}) is {PACE_W(kreg[1])}: it shows what that feeling looks like "
-                     f"when nobody holds back. {ov}.", 1.3))
+                     f"when nobody holds back. {ov}.", 1.3, f"same theme ({th[0]}), opposite pace"))
     # 4. a film you loved that sits between them
     R = emb["rated"]
     best = None
@@ -529,20 +531,56 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
         opts.append(("bridge", f"The bridge is {r['t']}, which you gave {r['r']:g}★. It shares "
                      f"{', '.join(s1) or 'its mood'} with {lt} and {', '.join(s2) or 'its mood'} with {ct}, and sits almost exactly "
                      f"between them in your taste ({round(100 * a)}% and {round(100 * b)}%). If {r['t']} is a hinge for you, {ct} "
-                     f"({where(d)}) is the door on the other side. {ov}.", 1.0 + best[0]))
+                     f"({where(d)}) is the door on the other side. {ov}.", 1.0 + best[0], f"linked by {r['t']}, your {r['r']:g}★"))
     # 5. the crowd pairs them, though on paper they share little
     if d["id"] in _crowd_recs(X["id"]) and i_sim < 0.55:
         opts.append(("crowd", f"People who love {lt} keep pairing it with {ct} ({where(d)}), even though on paper they share very little. "
-                     f"The link is in how it feels rather than what happens. {ov}.", 1.0))
+                     f"The link is in how it feels rather than what happens. {ov}.", 1.0, "its fans love this too"))
     # 6. made in the same year, a world apart
     if X.get("y") and d.get("y") == X.get("y") and (d.get("c") or [None])[0] != (X.get("c") or [None])[0]:
         opts.append(("year", f"Made the same year as {lt} ({X['y']}), but in {', '.join((d.get('c') or ['another country'])[:1])} and "
                      f"{reg if reg != 'a similar register' else 'with a different temperament'}: two filmmakers answering the same moment "
-                     f"in opposite ways. {ov}.", 0.6))
+                     f"in opposite ways. {ov}.", 0.6, f"also from {X['y']}, a world apart"))
     if not opts:
         return None
     opts.sort(key=lambda o: -(o[2] - 0.7 * used_types.get(o[0], 0)))
     return opts[0]
+
+
+SHOWN = STATE.parent / "next_shown.json"
+
+
+def _shown_get() -> dict:
+    try:
+        return json.loads(SHOWN.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _shown_add(last_id: int, ids: list) -> None:
+    """Remember which last-watched films each pick was shown after (the 8 most recent), to rotate them out."""
+    d = _shown_get()
+    for i in ids:
+        ks = [k for k in d.get(str(i), []) if k != str(last_id)] + [str(last_id)]
+        d[str(i)] = ks[-8:]
+    try:
+        SHOWN.parent.mkdir(parents=True, exist_ok=True)
+        SHOWN.write_text(json.dumps(d), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _plex_ids() -> set:
+    try:
+        from .acquire import autopilot
+        return set(autopilot.library().get("tmdb") or ())
+    except Exception:
+        return set()
+
+
+def _backdrop(tmdb_id: int) -> str | None:
+    b = (_cat().get(f"m{tmdb_id}") or {}).get("backdrop")
+    return b if b and b != "None" else None
 
 
 def picks(last: dict, n: int = 10) -> dict:
@@ -561,6 +599,12 @@ def picks(last: dict, n: int = 10) -> dict:
     base = float(emb["b_now"] or np.median(mu))
     z = (mu - base) / max(mu.std(), 1e-6)
     zc = np.clip(z, -2, 3) / 3
+    # variety: films already shown after other recent watches sink, owned ones sink a little, plus a daily shuffle
+    shown = _shown_get(); lib = _plex_ids()
+    day = time.strftime("%Y%m%d")
+    zc = zc - np.array([0.14 * min(len([k for k in shown.get(str(i), []) if k != str(last["id"])]), 5)
+                        + (0.12 if int(i) in lib else 0.0)
+                        + 0.10 * ((hash((day, int(i))) % 1000) / 1000 - 0.5) for i in P["ids"]])
     X = details(last["id"])
     pids = [int(i) for i in P["ids"]]
     K = np.nan_to_num(_registers(), nan=0.0)
@@ -582,11 +626,12 @@ def picks(last: dict, n: int = 10) -> dict:
     used_dirs = set(last_dirs) if mode in ("mixed", "missed") else set()
     out: dict[str, list] = {"similar": [], "flip": [], "inspired": []}
 
-    def item(i, d, tier, why):
+    def item(i, d, tier, why, short=""):
         return {"id": pids[i], "t": P["t"][i], "y": P["y"][i], "p": P["p"][i], "mu": round(float(P["mu"][i]), 2),
                 "lo": P["lo"][i], "hi": P["hi"][i], "tadj": T["adj"].get(pids[i], [0])[0], "sim": round(float(sims[i]), 2),
                 "lane": tier, "dir": d.get("dir") or [], "c": d.get("c") or [], "g": d.get("g") or [],
-                "why": why + T["adj"].get(pids[i], [0, []])[1], "ov": d.get("ov"), "rt": d.get("rt"), "reg": round(float(K[i]), 2)}
+                "why": why + T["adj"].get(pids[i], [0, []])[1], "short": short, "b": _backdrop(pids[i]),
+                "sw": (col.get(str(pids[i])) or {}).get("sw"), "ov": d.get("ov"), "rt": d.get("rt"), "reg": round(float(K[i]), 2)}
 
     def usable(i):
         return ok[i] and pids[i] not in taken
@@ -636,7 +681,13 @@ def picks(last: dict, n: int = 10) -> dict:
             bits.append("same " + ", ".join(same) + f" ({pace_word(xk)}, {tone_word(xt)}" + (f", {colour_word(xc)}" if "look" in same else "") + ")")
         if set(d.get("dir") or []) & last_dirs:
             bits.append("same director")
-        out["similar"].append(item(i, d, "similar", ["; ".join(bits)]))
+        sh2 = [x for x in sh if x not in ("drama",)][:2] or sh[:1]
+        out["similar"].append(item(i, d, "similar", ["; ".join(bits)],
+                                   f"{round(100 * simn[i])}% match" + (" · same director" if set(d.get("dir") or []) & last_dirs else "")
+                                   + (" · same country" if (d.get("c") or [None])[0] == (X.get("c") or [None])[0] and X.get("c") else "")
+                                   + (f" · {sh2[0]}" if sh2 and sh2[0] not in ("fantasy", "drama") else "")
+                                   + (" · same pace" if pace_word(K[i]) == pace_word(xk) else "")
+                                   + (" · same look" if "look" in same else "")))
 
     # ---- Tier 2: a clear 180 in pace, tone and look, and little shared in theme
     flips = []
@@ -656,7 +707,9 @@ def picks(last: dict, n: int = 10) -> dict:
             axes.append(("look", f"{colour_word(xc)} → {colour_word(c)}"))
         gx, gc = set(X.get("g") or []), set(_lit((_cat().get(f"m{pids[i]}") or {}).get("genres"), []))
         if gc and not (gx & gc):
-            axes.append(("genre", f"{', '.join(sorted(gx)[:2]).lower() or 'its genre'} → {', '.join(sorted(gc)[:2]).lower()}"))
+            gx1 = (X.get("g") or ["its genre"])[0].lower()
+            gc1 = _lit((_cat().get(f"m{pids[i]}") or {}).get("genres"), ["?"])[0].lower()
+            axes.append(("genre", f"{gx1} → {gc1}"))
         if len(axes) >= 2 and any(a[0] == "pace" for a in axes) or len(axes) >= 3:
             flips.append((zc[i] + 0.08 * len(axes), i, axes))
     flips.sort(key=lambda x: -x[0])
@@ -666,8 +719,10 @@ def picks(last: dict, n: int = 10) -> dict:
         d = details(pids[i])
         if not claim(i, d):
             continue
+        sw_ = lambda t: t.replace("slow and contemplative", "slow").replace("fast and kinetic", "fast").replace("genre-paced", "punchy").replace("warm, funny or thrilling", "light").replace("heavy and melancholic", "heavy").replace("even-tempered", "calm")
+        short = " · ".join(sw_(a[1]) for a in axes if a[0] in ("pace", "tone", "genre"))[:70]
         out["flip"].append(item(i, d, "flip", ["flips it: " + " · ".join(a[1] for a in axes),
-                                                f"almost nothing in common in theme, and predicted {mu[i]:.1f}★ for you"]))
+                                                f"almost nothing in common in theme, and predicted {mu[i]:.1f}★ for you"], short))
 
     # ---- Tier 3: inspired follow-ups, each with its own reason
     used_types: dict[str, int] = {}
@@ -700,8 +755,9 @@ def picks(last: dict, n: int = 10) -> dict:
         if not con or used_types.get(con[0], 0) >= cap or not claim(i, d):
             continue
         used_types[con[0]] = used_types.get(con[0], 0) + 1
-        out["inspired"].append(item(i, d, "inspired", [con[1]]))
+        out["inspired"].append(item(i, d, "inspired", [con[1]], con[3]))
     items = [x for tier in ORDER[mode] for x in out[tier]]
+    _shown_add(last["id"], [x["id"] for x in items])
     return {"items": items, "tiers": [[t, TIERS[t]] for t in ORDER[mode]], "placed": how, "film": X, "mode": mode,
             "mode_text": MODE_TEXT[mode], "rating": rating, "mean": round(mean, 2), "register": xk, "tell": tell}
 
@@ -715,7 +771,7 @@ def report(force: bool = False) -> dict:
             return {"last": None, "items": []}
         r = picks(last)
         d = r.get("film") or {}
-        last.update(p=last.get("p") or d.get("p"), dir=d.get("dir"), g=d.get("g"), c=d.get("c"),
+        last.update(b=_backdrop(last["id"]), sw=(_colours().get(str(last["id"])) or {}).get("sw"), p=last.get("p") or d.get("p"), dir=d.get("dir"), g=d.get("g"), c=d.get("c"),
                     t=last.get("t") or d.get("t"), y=last.get("y") or d.get("y"))
         rated = _embeddings()["rated"].get(last["id"])
         if rated and last.get("rating") is None:

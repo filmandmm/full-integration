@@ -96,6 +96,22 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh"))))
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
+        if u.path.startswith("/api/discover"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from . import explore
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                if u.path == "/api/discover":
+                    return self._json(200, explore.lanes(q.get("seed", "")))
+                if u.path == "/api/discover/find":
+                    return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q}))
+                if u.path == "/api/discover/surprise":
+                    return self._json(200, explore.surprise(q.get("seed", "")))
+                if u.path == "/api/discover/duel":
+                    return self._json(200, explore.duel(q.get("seed", "")))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if u.path in ("/api/taste", "/api/taste/blame", "/api/forme/palettes"):
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -155,7 +171,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(401, {"error": "token required"})
             from .acquire import jobs
             from .acquire.settings import load
-            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60]})
+            try:
+                from .acquire import autopilot
+                lib = sorted(autopilot.library().get("tmdb") or ())
+            except Exception:
+                lib = []
+            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -217,6 +238,11 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, {**taste.load(), **taste.pool_adjustments(ids), "added": added})
             except Exception as e:
                 return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/discover/duel":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import explore
+            return self._json(200, explore.duel_pick(int(body["win"]), int(body["lose"])))
         if self.path == "/api/next/tell":
             if not self._same_origin():
                 return self._json(403, {"error": "cross-site request refused"})

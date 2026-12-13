@@ -207,6 +207,7 @@
   function plexBtn(id, t, y) {
     if (!S.server) return "";
     const j = S.plex.by.get(id); const st = j ? j.status : "none";
+    if (S.plex.lib?.has(id) && !(j && PLEX_ACTIVE.has(j.status))) return `<span class="plexbtn inlib" data-st="in_plex" title="Already in your Plex">In Plex ✓</span>`;
     return `<span class="plexbtn" role="button" tabindex="0" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}" data-st="${h(st)}" aria-label="Add ${h(t)} to Plex">${h(plexLabel(j))}</span>`;
   }
   function plexPanel(id, t, y) {
@@ -229,7 +230,7 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config;
+        const d = await r.json(); S.plex.cfg = d.config; if (d.library) S.plex.lib = new Set(d.library);
         const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by;
         const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
         if (sig !== plexSig) { plexSig = sig; paintPlex(); }
@@ -342,9 +343,9 @@
     box.innerHTML = (S.lastRes || []).slice(0, 6).map((x) => `<button class="pick" data-setlast="${x.id}" data-lt="${h(x.t)}" data-ly="${h(x.y)}" style="grid-template-columns:44px 1fr">${poster(x, 44)}<div><b>${h(x.t)}</b> <span class="muted">${h(x.y)}</span></div></button>`).join("");
   }
   const LANE = {
-    similar: ["Tier 1 · Close in theme, style, pacing and tone", "The films nearest to it on every axis: what it's about, how it moves, how it feels and how it looks."],
-    flip: ["Tier 2 · A clear 180", "Flipped on its head: if it was slow these are fast, if it was heavy these are light, if it glowed amber these don't. Each says what it flips."],
-    inspired: ["Tier 3 · Inspired follow-ups", "Not obvious, but there's a real thread: the same people behind the camera, a rare motif, a film you loved that sits between them. Each has its own reason."],
+    similar: ["Close match", "same feel, pace and look"],
+    flip: ["Complete 180", "the opposite in pace, mood and genre"],
+    inspired: ["Inspired picks", "a hidden link to it"],
   };
   const tellVal = (N, k) => N.tell?.[k] ?? (k === "overall" ? N.last?.rating : null);
   function tellView(N) {
@@ -352,36 +353,73 @@
     const row = (k) => { const v = tellVal(N, k); return `<label class="tellrow"><span>${h(A[k])}</span><input type="range" min="0.5" max="5" step="0.5" data-tell="${k}" value="${v ?? 3}" ${v == null ? 'data-unset="1"' : ""}><b class="mono" data-tellv="${k}">${v == null ? "–" : fmt(v, 1) + "★"}</b></label>`; };
     const done = N.tell && Object.keys(N.tell).some((k) => A[k]);
     return `<details class="small tellmore" ${open ? "open" : ""}><summary>${done ? "How you felt about it (edit)" : "Tell me more: how did it land?"}</summary>
-      <p class="muted" style="margin:6px 0">Rate each part. Your overall enjoyment decides whether this list keeps the thread or changes direction; the rest pull picks toward what worked and away from what didn't. Very high or very low marks for the score or the leads also become Profile rules.</p>
+      <p class="muted" style="margin:6px 0">Rate each part and the picks re-plan.</p>
       ${["overall", "craft", "acting", "style", "plot", "score"].map(row).join("")}
       <div class="row"><button class="btn primary" data-tellsave="${L.id}" data-tt="${h(L.t)}">Save and re-plan</button></div></details>`;
   }
+  // ---- cinematic building blocks
+  const hex = (c) => (/^#[0-9a-f]{6}$/i.test(c || "") ? c : null);
+  const NXI = new Map();   // Next picks by id, so the film sheet can show their full reasoning
+  function setAmbient(sw) {
+    const c = (sw || []).map(hex).filter(Boolean); const r = document.documentElement.style;
+    if (c[0]) { r.setProperty("--amb", c[0]); r.setProperty("--amb2", c[1] || c[0]); } else { r.removeProperty("--amb"); r.removeProperty("--amb2"); }
+  }
+  function fcard(it, i, why) {
+    const p = pred(it); const c = (it.sw || []).map(hex).filter(Boolean);
+    const src = it.p ? (S.b?.posters?.[it.p] || (window.__BUNDLE__ ? "" : IMG + "w342" + it.p)) : "";
+    return `<button class="fcard" data-film="${it.id}" style="--i:${i};--c1:${c[0] || "var(--amb)"};--c2:${c[1] || c[0] || "var(--amb2)"};--h:${hue(it.id)}">
+      <span class="fc-img">${src ? `<img loading="lazy" decoding="async" alt="" src="${h(src)}" onerror="this.remove()">` : ""}<span class="fc-tc">${h(it.t)}</span></span>
+      <span class="fc-pred">${fmt(p.mu, 1)}<small>★</small></span>
+      <span class="fc-body"><b>${h(it.t)}</b><span class="fc-sub">${h([it.y, it.dir?.[0]].filter(Boolean).join(" · "))}</span>
+        <span class="fc-why">${h(why ?? it.short ?? it.why?.[0] ?? "")}</span>${plexBtn(it.id, it.t, it.y)}</span></button>`;
+  }
+  const rail = (cards) => `<div class="rail-wrap"><button class="rail-btn l" data-rail="-1" aria-label="Scroll left">‹</button><div class="rail">${cards}</div><button class="rail-btn r" data-rail="1" aria-label="Scroll right">›</button></div>`;
+  document.addEventListener("click", (ev) => { const b = ev.target.closest("[data-rail]"); if (!b) return; const r = b.parentElement.querySelector(".rail"); r.scrollBy({ left: Number(b.dataset.rail) * r.clientWidth * 0.85, behavior: "smooth" }); });
+  // cards lean toward the pointer
+  document.addEventListener("pointermove", (ev) => {
+    const c = ev.target.closest?.(".fcard"); if (!c || ev.pointerType !== "mouse") return;
+    const r = c.getBoundingClientRect(); c.style.setProperty("--rx", ((ev.clientY - r.top) / r.height - 0.5) * -10 + "deg"); c.style.setProperty("--ry", ((ev.clientX - r.left) / r.width - 0.5) * 12 + "deg");
+  });
+  document.addEventListener("pointerout", (ev) => { const c = ev.target.closest?.(".fcard"); if (c && !c.contains(ev.relatedTarget)) { c.style.removeProperty("--rx"); c.style.removeProperty("--ry"); } });
+  const stars = (r) => r == null ? "" : "★".repeat(Math.floor(r)) + (r % 1 ? "½" : "");
   function afterView() {
     if (!S.server) return "";
-    const N = S.nx; if (!N) { loadNext(false); return `<div class="panel small muted">Checking what you watched last…</div>`; }
+    const N = S.nx; if (!N) { loadNext(false); return `<section class="cine-hero loading"><div class="cine-inner"><span class="eyebrow">Checking what you watched last…</span></div></section>`; }
     if (N.error) return `<div class="panel small">${h(N.error)}</div>`;
     const L = N.last; if (!L) return "";
-    const src = { Letterboxd: "from your Letterboxd diary", Plex: "from your Plex history", "this app": "you logged it here", you: "you set this", "your last export": "from your last Letterboxd export" }[L.source] || L.source;
-    let lanes = ""; let cur = null;
-    for (const it of N.items) {
-      if (it.lane !== cur) { cur = it.lane; lanes += `${lanes ? "</div>" : ""}<div class="section"><h3>${LANE[cur][0]}</h3><p class="small muted" style="margin:-6px 0 4px">${LANE[cur][1]}</p>`; }
-      const p = pred(it);
-      lanes += `<button class="pick" data-film="${it.id}">${poster(it, 64)}<div style="min-width:0"><div class="top"><b>${h(it.t)} <span class="muted">${h(it.y)}</span></b><span class="num">${fmt(p.mu, 1)}★</span></div>
-        <div class="sub small muted">${h([it.dir?.[0], it.c?.[0], it.rt ? it.rt + " min" : ""].filter(Boolean).join(" · "))} ${plexBtn(it.id, it.t, it.y)}</div>
-        ${strip(p.lo, p.hi, p.mu)}${it.lane === "inspired" ? `<p class="small inspired">${h(it.why[0])}</p>${it.why.length > 1 ? `<ul class="why-list">${it.why.slice(1).map((w) => `<li>${h(w)}</li>`).join("")}</ul>` : ""}`
-          : `<ul class="why-list">${it.why.map((w) => `<li>${h(w)}</li>`).join("")}</ul>${it.ov ? `<p class="small muted" style="margin:2px 0 0">${h(it.ov)}</p>` : ""}`}</div></button>`;
-    }
-    if (lanes) lanes += "</div>";
-    return `<section class="hero"><span class="eyebrow">You last watched · ${h(src)}${L.when ? " · " + h(L.when) : ""}</span><h1>After ${h(L.t)}</h1></section>
-      <div class="panel lastw"><div class="row">${poster(L, 56)}<div style="min-width:0"><b>${h(L.t)}</b> <span class="muted">${h(L.y || "")}</span><div class="small muted">${h([L.dir?.[0], L.c?.[0]].filter(Boolean).join(" · "))}${L.rating != null ? ` · you gave it ${fmt(L.rating, 1)}★` : ""}</div></div>
-        <span class="spacer"></span><button class="chip" data-nextrefresh style="border:0">Check again</button></div>
-        <details class="small" ${S.lastQ ? "open" : ""}><summary>Not what you watched last?</summary>
-          <input type="search" id="lastq" placeholder="Type the film you just watched" value="${h(S.lastQ || "")}" autocomplete="off"><div id="lastres" class="plain"></div>
-          ${L.source === "you" ? `<button class="btn ghost" data-clearlast>Go back to automatic (Letterboxd / Plex)</button>` : ""}</details>
-        ${tellView(N)}</div>
-      ${N.mode_text ? `<div class="panel small modetext"><b>${{ loved: "It landed", mixed: "Middling", missed: "It didn't land", unrated: "Not rated yet" }[N.mode] || ""}</b>${L.rating != null || N.tell?.overall != null ? ` · ${fmt(tellVal(N, "overall"), 1)}★ against your ${fmt(N.mean, 2)}★ average` : ""}. ${h(N.mode_text)}</div>` : ""}
-      ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${lanes}`;
+    setAmbient(L.sw);
+    N.items.forEach((it) => NXI.set(it.id, it));
+    const src = { Letterboxd: "Letterboxd", Plex: "Plex", "this app": "logged here", you: "set by you", "your last export": "last export" }[L.source] || L.source;
+    const groups = []; for (const it of N.items) { if (!groups.length || groups.at(-1)[0] !== it.lane) groups.push([it.lane, []]); groups.at(-1)[1].push(it); }
+    const TT = Object.fromEntries(N.tiers || []);
+    if (!S.tierOpen) S.tierOpen = Object.fromEntries(groups.map(([l]) => [l, true]));
+    const verdict = { loved: "You loved it. Close matches first.", mixed: "Middling for you, so we change direction.", missed: `It didn't land, so we change direction${L.dir?.[0] ? `, with nothing more by ${L.dir[0]}` : ""}.`, unrated: "Rate it and the order adapts." }[N.mode] || "";
+    const sw = (L.sw || []).map(hex).filter(Boolean);
+    const panel = S.heroPanel;
+    const tiers = groups.map(([lane, its], k) => `<section class="tier2 ${S.tierOpen[lane] ? "open" : ""}" data-tier="${lane}" style="--k:${k}">
+      <button class="tier-h" data-tiertoggle="${lane}" aria-expanded="${!!S.tierOpen[lane]}"><span class="tier-n">0${k + 1}</span><span class="tier-t"><b>${h(TT[lane] || LANE[lane]?.[0] || lane)}</b><small>${h(LANE[lane]?.[1] || "")}</small></span><span class="tier-c">${its.length}</span><span class="tier-x" aria-hidden="true"></span></button>
+      ${S.tierOpen[lane] ? rail(its.map((it, i) => fcard(it, i)).join("")) : ""}</section>`).join("");
+    return `<section class="cine-hero" style="--bgimg:url('${L.b ? IMG + "w1280" + L.b : ""}')">
+        <div class="cine-bg"></div><div class="cine-shade"></div>
+        <div class="cine-inner">
+          <span class="eyebrow">Last watched · ${h(src)}${L.when ? " · " + h(L.when) : ""}</span>
+          <h1 class="cine-title"><small>After</small>${h(L.t)}</h1>
+          <div class="cine-meta">${h([L.dir?.[0], L.y, L.c?.[0]].filter(Boolean).join(" · "))}${tellVal(N, "overall") != null ? ` <span class="cine-stars">${stars(tellVal(N, "overall"))}</span>` : ""}</div>
+          ${sw.length ? `<div class="cine-sw">${sw.map((c) => `<i style="background:${c}"></i>`).join("")}</div>` : ""}
+          <p class="cine-verdict">${h(verdict)}</p>
+          <div class="cine-actions"><button class="pill ${panel === "tell" ? "on" : ""}" data-heropanel="tell">Tell me more</button><button class="pill ${panel === "last" ? "on" : ""}" data-heropanel="last">Not this film?</button><button class="pill ghost" data-nextrefresh aria-label="Check again">↻</button></div>
+        </div></section>
+      ${panel === "tell" ? `<div class="panel herop">${tellView(N).replace('<details class="small tellmore" ', '<details class="small tellmore" open ')}</div>` : ""}
+      ${panel === "last" ? `<div class="panel herop"><input type="search" id="lastq" placeholder="Type the film you just watched" value="${h(S.lastQ || "")}" autocomplete="off"><div id="lastres" class="plain"></div>${L.source === "you" ? `<button class="btn ghost" data-clearlast>Back to automatic</button>` : ""}</div>` : ""}
+      ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${tiers}`;
   }
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("[data-tiertoggle],[data-heropanel]"); if (!t) return;
+    if (t.dataset.tiertoggle) { S.tierOpen[t.dataset.tiertoggle] = !S.tierOpen[t.dataset.tiertoggle]; return render(); }
+    S.heroPanel = S.heroPanel === t.dataset.heropanel ? null : t.dataset.heropanel; render();
+    if (S.heroPanel === "last") $("#lastq")?.focus();
+  });
+  document.addEventListener("toggle", (ev) => { const t = ev.target; if (t.matches?.("details.tier")) { S.tierOpen = S.tierOpen || {}; S.tierOpen[t.dataset.tier] = t.open; } }, true);
   document.addEventListener("input", (ev) => {
     if (ev.target.id === "lastq") { S.lastQ = ev.target.value; lastSearch(); }
     if (ev.target.dataset?.tell) { const el = ev.target; delete el.dataset.unset; const b = document.querySelector(`[data-tellv="${el.dataset.tell}"]`); if (b) b.textContent = fmt(Number(el.value), 1) + "★"; }
@@ -443,11 +481,29 @@
 
   // ---------------------------------------------------------------- DISCOVER hub
   const traitLabel = (col) => (S.b.traits || []).find((t) => t.col === col)?.label;
+  // Variety: a film appears in only one lane per screen, films you've already been shown sink a little each time,
+  // films already in Plex sink, and a daily shuffle swaps near-ties so lanes change from day to day.
+  const SEEN_K = "cinema.shown"; const shownMap = store.get(SEEN_K, {});
+  const DAY = new Date().toISOString().slice(0, 10);
+  const jit = (id) => { let x = 0; for (const ch of DAY + id) x = (x * 31 + ch.charCodeAt(0)) | 0; return ((x >>> 0) % 1000) / 1000 - 0.5; };
+  let laneUsed = new Set();
+  // A long runtime or a favoured decade alone shouldn't put a film at the top of every list (Fiddler on the Roof
+  // ranked #1 purely on its 181 minutes and 1971 date), so that part of the prediction is damped for ranking.
+  const generic = (it) => 0.7 * (it.explain?.for || []).filter((f) => /^Runtime|^Release year/.test(f.label)).reduce((a, f) => a + Math.max(0, f.v - 0.2), 0);
   function laneItems(list, n = 14, filt) {
     const ex = excluded(), seen = new Set();
-    return (list || []).map((x) => POOL.get(x.id) ? { ...POOL.get(x.id), ...x } : x)
-      .filter((it) => it && !ex.has(it.id) && !seen.has(it.id) && seen.add(it.id) && (!filt || filt(it)))
-      .map((it) => ({ it, mu: pred(it).mu })).sort((a, b) => b.mu - a.mu).slice(0, n).map((x) => x.it);
+    const out = (list || []).map((x) => POOL.get(x.id) ? { ...POOL.get(x.id), ...x } : x)
+      .filter((it) => it && !ex.has(it.id) && !laneUsed.has(it.id) && !seen.has(it.id) && seen.add(it.id) && (!filt || filt(it)))
+      .map((it) => { const sh = shownMap[it.id]; const days = sh ? sh.filter((d) => d !== DAY).length : 0;
+        return { it, k: pred(it).mu - generic(it) - 0.12 * Math.min(days, 6) - (S.plex.lib?.has(it.id) ? 0.25 : 0) + 0.25 * jit(it.id) }; })
+      .sort((a, b) => b.k - a.k).slice(0, n).map((x) => x.it);
+    out.forEach((it) => laneUsed.add(it.id));
+    return out;
+  }
+  function noteShown(ids) {
+    let ch = false;
+    for (const id of ids) { const a = shownMap[id] || []; if (a.at(-1) !== DAY) { shownMap[id] = [...a, DAY].slice(-6); ch = true; } }
+    if (ch) store.set(SEEN_K, shownMap);
   }
   function whyOf(it) {
     const p = pred(it);
@@ -476,7 +532,8 @@
     return L.toLowerCase();
   }
   const plainList = (xs, it) => (xs || []).map((x) => [plain(x, it), x.v]).filter(([t]) => t);
-  function hubCard(it, why) {
+  function hubCard(it, why, i = 0) {
+    return fcard(it, i, why ?? whyOf(it));
     const p = pred(it); why = why ?? whyOf(it);
     return `<button class="hubcard" data-film="${it.id}">${poster(it, 0, "w154")}<span class="t">${h(it.t)} <span class="muted">${h(it.y || "")}</span></span>
       <span class="r">${fmt(p.mu, 1)}★${p.rule ? ` <span class="${p.rule > 0 ? "good" : "bad"}">${sgn(p.rule, 1)}</span>` : ""}</span>${why ? `<span class="w">${h(why)}</span>` : ""}${plexBtn(it.id, it.t, it.y)}</button>`;
@@ -487,22 +544,23 @@
     const L = [];
     const homeC = new Set((S.b.traits || []).filter((t) => t.kind === "Country" && t.n >= 40).map((t) => t.col.slice(8)));
     const cOf = (it) => S.b.films[it.id]?.c?.[0];
-    L.push({ k: "best", title: "Best for you right now", blurb: "Highest predicted rating from everything you've rated, after your Profile rules. One film per director.", items: laneItems(f.best) });
-    if (P.from_pantheon?.length) L.push({ k: "pantheon", title: "From your pantheon", blurb: "Unseen films by the filmmakers you named, best predicted first.", items: laneItems(P.from_pantheon) });
+    L.push({ k: "best", title: "Top picks for you", blurb: "Your highest predicted ratings.", items: laneItems(f.best) });
+    if (P.from_pantheon?.length) L.push({ k: "pantheon", title: "From directors you love", blurb: "Films you haven't seen by your favourite directors.", items: laneItems(P.from_pantheon) });
     (PR.defining || []).filter((d) => d.next?.length).slice(0, 3).forEach((d) => L.push({ trait: d.col, title: `Because ${d.label.toLowerCase()} works on you`, blurb: `Films with it average ${fmt(d.avg, 2)}★ from you over ${d.n} films (${sgn(d.effect)}★ after accounting for everything else). Unseen ones:`, items: laneItems(d.next), why: () => d.label }));
-    if (P.kindred?.length) L.push({ k: "kindred", title: "Kindred spirits", blurb: "Filmmakers outside your list whose work sits closest to your pantheon.", items: laneItems(P.kindred) });
+    if (P.kindred?.length) L.push({ k: "kindred", title: "Directors like your favourites", blurb: "New directors whose work is close to the ones you love.", items: laneItems(P.kindred) });
     const far = laneItems([...(f.best || []), ...(f.discovery || []), ...(f.safe || [])], 14, (it) => cOf(it) && !homeC.has(cOf(it)));
-    if (far.length >= 4) L.push({ title: "Far from home", blurb: "Strong predictions from countries you've barely explored yet.", items: far, why: (it) => `${countryName(cOf(it))} · ${whyOf(it)}` });
-    L.push({ k: "discovery", title: "Off your usual map", blurb: "Predicted above your recent average and unlike most of what you've seen.", items: laneItems(f.discovery) });
-    L.push({ k: "safe", title: "Safe bets", blurb: "Prediction minus half the uncertainty: the fewest duds in testing.", items: laneItems(f.safe) });
-    if (f.your_watchlist?.length) L.push({ k: "lbwl", title: "Already on your Letterboxd watchlist", blurb: "Films you saved, ranked by how much you're likely to like them.", items: laneItems(f.your_watchlist) });
+    if (far.length >= 4) L.push({ title: "Countries you rarely watch", blurb: "Strong picks from places you've barely explored.", items: far, why: (it) => `${countryName(cOf(it))} · ${whyOf(it)}` });
+    L.push({ k: "discovery", title: "Something different", blurb: "Unlike most of what you watch, but likely to land.", items: laneItems(f.discovery) });
+    L.push({ k: "safe", title: "Safe bets", blurb: "The least likely to disappoint you.", items: laneItems(f.safe) });
+    if (f.your_watchlist?.length) L.push({ k: "lbwl", title: "Your watchlist", blurb: "Films you saved on Letterboxd, best first.", items: laneItems(f.your_watchlist) });
     const gw = (C.items || []).filter((i) => i.path === "gateway");
-    if (gw.length) L.push({ k: "classics", title: "Classics, gently", blurb: "Older films with a bridge from something you already loved.", items: laneItems(gw), why: (it) => it.bridges?.[0] ? `if ${it.bridges[0].t} worked` : "" });
-    if (f.experiments?.length) L.push({ k: "experiments", title: "Settle a question", blurb: "Each one tests an open question about your taste; rating it teaches the model the most.", items: laneItems(f.experiments, 10), why: (it) => it.hypothesis?.statement || whyOf(it) });
+    if (gw.length) L.push({ k: "classics", title: "Classics", blurb: "Older films linked to ones you loved.", items: laneItems(gw), why: (it) => it.bridges?.[0] ? `if ${it.bridges[0].t} worked` : "" });
+    if (f.experiments?.length) L.push({ k: "experiments", title: "Help it learn you", blurb: "Rating these teaches the app the most about your taste.", items: laneItems(f.experiments, 10), why: (it) => it.hypothesis?.statement || whyOf(it) });
     return L.filter((l) => l.items.length);
   }
   function tonight() {
     const f = S.b.feed || {}; const pool = laneItems([...(f.best || []), ...(S.b.pantheon?.from_pantheon || []), ...(f.discovery || [])], 40);
+    pool.forEach((it) => laneUsed.delete(it.id));
     const out = []; const cs = new Set(), ds = new Set();
     for (const it of pool) { const c = S.b.films[it.id]?.c?.[0] || "?", d = String(it.y || "").slice(0, 3);
       if (out.length && (cs.has(c) || ds.has(d))) continue; out.push(it); cs.add(c); ds.add(d); if (out.length === 3) break; }
@@ -551,7 +609,7 @@
     ["dop", "Cinematographers", "role", "dop"], ["editors", "Editors", "role", "editor"], ["writers", "Writers", "people", "writer"],
     ["themes", "Themes & moods", "traits", "Theme,Atmosphere,Intensity"], ["form", "Form & style", "traits", "Form"], ["motifs", "Motifs", "traits", "Keyword"],
     ["palettes", "Colour palettes", "pal"], ["genres", "Genres", "traits", "Genre"], ["countries", "Countries", "traits", "Country"], ["eras", "Eras", "traits", "Era"],
-    ["pantheon", "Your pantheon", "taste", "pantheon"], ["top25", "Your top 25", "chart"], ["fives", "Five-star halls", "stars"],
+    ["pantheon", "Directors you love", "taste", "pantheon"], ["top25", "Your top 25", "chart"], ["fives", "Five-star halls", "stars"],
     ["lenses", "What drives your ratings", "taste", "lenses"], ["negative", "Dislikes & contradictions", "taste", "negative"], ["reviews", "Your words", "taste", "reviews"],
     ["ambition", "Experimental films", "taste", "ambition"], ["drift", "How your taste moved", "taste", "drift"], ["hypotheses", "Open questions", "taste", "hypotheses"],
   ];
@@ -627,7 +685,7 @@
   // ---------------------------------------------------------------- DISCOVER
   V.discover = () => {
     const P = S.b.pantheon || {}, f = S.b.feed, C = S.b.classics || {};
-    const modes = [["hub", "For you"], ["pantheon", "Your pantheon"], ["kindred", "Kindred spirits"], ["best", "Best for you"], ["safe", "Safe bets"], ["discovery", "Discovery"], ["classics", "Classics"], ["experiments", "Experiments"], ["auto", "Watchlist"], ["lbwl", "Letterboxd watchlist"]];
+    const modes = [["hub", "For you"], ["pantheon", "Directors you love"], ["kindred", "Similar directors"], ["best", "Top picks"], ["safe", "Safe bets"], ["discovery", "Something different"], ["classics", "Classics"], ["experiments", "Help it learn"], ["auto", "Saved here"], ["lbwl", "Your watchlist"]];
     const blurb = {
       pantheon: "Unseen features by the filmmakers you named, best predicted first, one film per director.",
       kindred: "Filmmakers outside your list whose body of work sits closest to your pantheon. The reason names who they're kin to.",
@@ -650,19 +708,62 @@
       ${S.q.length >= 2 ? searchResults() : ""}
       <div class="section">${seg("disc", modes, S.disc)}${blurb ? `<p class="lede small">${blurb}</p>` : ""}${body}</div>`;
   };
-  function discoverHub() {
-    const modes = [["hub", "For you"], ["pantheon", "Your pantheon"], ["kindred", "Kindred spirits"], ["best", "Best for you"], ["safe", "Safe bets"], ["discovery", "Discovery"], ["classics", "Classics"], ["experiments", "Experiments"], ["auto", "Watchlist"], ["lbwl", "Letterboxd watchlist"]];
-    const nRules = S.T?.rules?.length || 0; const lanes = hubLanes(); const t3 = tonight();
-    return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
-        <p class="lede small">Ranked by how much you'll like it, learned from ${S.b.rated.length.toLocaleString()} of your ratings${nRules ? `, then shifted by your ${nRules} Profile rule${nRules > 1 ? "s" : ""}` : ""}. Every film says why it's here.</p></section>
-      <input type="search" id="q" placeholder="Search any film to log or look up" value="${h(S.q)}" autocomplete="off">
-      ${S.q.length >= 2 ? searchResults() : ""}
-      ${seg("disc", modes, S.disc)}
-      ${t3.length ? `<div class="section"><h2>Tonight, start here</h2><p class="lede small">Your three strongest predictions from different countries and decades, with the full reasoning.</p>${t3.map(bigPick).join("")}</div>` : ""}
-      ${lanes.map((L) => `<div class="section hublane"><div class="row"><h2>${h(L.title)}</h2><span class="spacer"></span>${L.k ? `<button class="chip" data-disc="${L.k}" style="border:0">See all</button>` : L.trait ? `<button class="chip" data-trait="${h(L.trait)}" style="border:0">More</button>` : ""}</div>
-        <p class="lede small">${h(L.blurb)}</p><div class="reel hubreel">${L.items.map((it) => hubCard(it, L.why ? L.why(it) : undefined)).join("")}</div></div>`).join("")}
-      <details class="panel small"><summary>How Discover decides</summary><p style="margin:8px 0 0">Every unseen film gets a predicted rating from a model trained on your Letterboxd ratings (themes, moods, form, people, era, country and how the crowd rated it), with an 80% range. Lists keep one film per director so no one filmmaker floods them. Your Profile rules then add or subtract stars, and anything you flagged as a bad suggestion is gone everywhere. Change the model's mind in <b>Profile</b>; explore what it has learned in <b>For Me</b>.</p></details>`;
+  // ---- Discover: lanes drawn live from the whole pool on the PC, plus things to play with
+  const api = async (u, body) => { const r = await fetch(u, body ? { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify(body) } : { cache: "no-store", headers: tokenHeader() }); return r.json(); };
+  async function loadDisc(seed) { try { S.dx = await api("api/discover" + (seed ? "?seed=" + seed : "")); } catch { S.dx = { error: 1 }; } if (S.tab === "discover") render(); }
+  const F = { mood: [["any", "Any mood"], ["dark", "Heavy"], ["light", "Light"]], length: [["any", "Any length"], ["short", "Under 100m"], ["mid", "100–140m"], ["long", "Epic"]],
+    era: [["any", "Any era"], ["old", "Pre-1960"], ["mid", "60s–80s"], ["new", "90s–00s"], ["now", "2010+"]],
+    colour: [["any", "Any look"], ["mono", "Black & white"], ["amber", "Golden"], ["cold", "Cold blue"], ["verdant", "Green"], ["neon", "Neon"], ["crimson", "Red"], ["shadow", "Dark"], ["pastel", "Pastel"]] };
+  async function runFind() { const q = new URLSearchParams({ ...S.flt, seed: String(Date.now()) }); S.fx = { busy: 1 }; render(); try { S.fx = await api("api/discover/find?" + q); } catch { S.fx = null; } render(); }
+  function playView() {
+    const sp = S.spin; const du = S.duel;
+    return `<div class="play">
+      <div class="playcard spin ${sp?.busy ? "busy" : ""}"><span class="eyebrow">Surprise me</span>
+        ${sp?.item ? `<div class="spin-res">${fcard(sp.item, 0)}</div>` : `<p class="small muted">One random film from the thousands that fit you.</p>`}
+        <button class="btn primary" data-spin>${sp?.item ? "Spin again" : "Spin"}</button></div>
+      <div class="playcard duel"><span class="eyebrow">This or that</span>
+        ${du?.a && du?.b ? `<p class="small muted">Which would you rather watch? Your picks nudge every list.</p><div class="duel-row">${[du.a, du.b].map((x, k) => `<button class="duel-opt" data-duelwin="${x.id}" data-duellose="${(k ? du.a : du.b).id}">${poster(x, 120, "w342")}<b>${h(x.t)}</b><span class="small muted">${h([x.y, x.c?.[0]].filter(Boolean).join(" · "))}</span></button>`).join(`<span class="duel-vs">or</span>`)}</div>`
+          : `<p class="small muted">Two very different films. Pick one, and the app learns what you're after.</p><button class="btn" data-duelnew>Start</button>`}
+        ${du?.n ? `<span class="small muted">${du.n} picked so far</span>` : ""}</div>
+    </div>
+    <div class="section"><h2>Pick a vibe</h2>${Object.entries(F).map(([k, opts]) => `<div class="chips">${opts.map(([v, l]) => `<button class="chip ${((S.flt || {})[k] || "any") === v ? "on" : ""}" data-flt="${k}" data-fv="${v}">${l}</button>`).join("")}</div>`).join("")}
+      ${S.fx?.busy ? `<p class="small muted">Looking…</p>` : S.fx?.items ? (S.fx.items.length ? `<p class="small muted">${S.fx.matched.toLocaleString()} films fit; here are ${S.fx.items.length}. <button class="chip" data-fltgo>Shuffle</button></p>${rail(S.fx.items.map((x, i) => fcard(x, i)).join(""))}` : `<p class="small muted">Nothing fits all of that. Loosen one.</p>`) : ""}</div>`;
   }
+  function discoverHub() {
+    const modes = [["hub", "For you"], ["pantheon", "Directors you love"], ["kindred", "Similar directors"], ["best", "Top picks"], ["safe", "Safe bets"], ["discovery", "Something different"], ["classics", "Classics"], ["experiments", "Help it learn"], ["auto", "Saved here"], ["lbwl", "Your watchlist"]];
+    laneUsed = new Set();
+    let lanes;
+    if (S.server) {
+      if (!S.dx) { loadDisc(); lanes = []; }
+      else { lanes = (S.dx.lanes || []).map((L) => ({ ...L, k: null, why: (it) => it.short })); lanes.forEach((L) => L.items.forEach((it) => { laneUsed.add(it.id); NXI.set(it.id, { ...it, why: [it.short] }); })); }
+      const P = S.b.pantheon || {}, C = S.b.classics || {}, f = S.b.feed || {};
+      const extra = [];
+      if (P.from_pantheon?.length) extra.push({ k: "pantheon", title: "From directors you love", blurb: "Films you haven't seen by your favourite directors.", items: laneItems(P.from_pantheon, 12) });
+      if (f.your_watchlist?.length) extra.push({ k: "lbwl", title: "Your watchlist", blurb: "Films you saved on Letterboxd, best first.", items: laneItems(f.your_watchlist, 12) });
+      const cl = C.bridged || C.items || []; if (cl.length) extra.push({ k: "classics", title: "Classics", blurb: "Older films linked to ones you loved.", items: laneItems(cl, 12) });
+      lanes = [...lanes.slice(0, 3), ...extra.slice(0, 1), ...lanes.slice(3), ...extra.slice(1)].filter((L) => L.items?.length >= 4);
+    } else lanes = hubLanes();
+    noteShown(lanes.flatMap((L) => L.items.map((x) => x.id)));
+    return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
+        <p class="lede small">Fresh picks every visit from ${S.dx?.pool ? S.dx.pool.toLocaleString() : "thousands of"} films, never the same one twice on a page.</p></section>
+      <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off">
+      ${S.q.length >= 2 ? searchResults() : ""}
+      ${S.server ? playView() : ""}
+      <div class="row" style="margin-top:14px"><span class="spacer"></span>${S.server ? `<button class="chip" data-discshuffle>↻ New picks</button>` : ""}</div>
+      ${lanes.map((L) => `<div class="section hublane"><div class="row"><h2>${h(L.title)}</h2><span class="spacer"></span>${L.k ? `<button class="chip" data-disc="${L.k}" style="border:0">See all</button>` : ""}</div>
+        <p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, L.why ? L.why(it) : undefined, i)).join(""))}</div>`).join("")}
+      <details class="panel small"><summary>Other lists</summary>${seg("disc", modes, S.disc)}</details>`;
+  }
+  document.addEventListener("click", async (ev) => {
+    const t = ev.target.closest("[data-spin],[data-duelnew],[data-duelwin],[data-flt],[data-fltgo],[data-discshuffle]"); if (!t) return;
+    ev.preventDefault(); ev.stopPropagation();
+    if (t.dataset.discshuffle != null) { S.dx = null; loadDisc(String(Date.now())); return render(); }
+    if (t.dataset.spin != null) { S.spin = { ...(S.spin || {}), busy: 1 }; render(); try { S.spin = await api("api/discover/surprise?seed=" + Date.now()); } catch { S.spin = null; } if (S.spin?.item) NXI.set(S.spin.item.id, { ...S.spin.item, why: [S.spin.item.short] }); return render(); }
+    if (t.dataset.duelwin) { const n = await api("api/discover/duel", { win: Number(t.dataset.duelwin), lose: Number(t.dataset.duellose) }).catch(() => ({})); toast("Noted"); S.duel = { n: n.n }; }
+    if (t.dataset.duelnew != null || t.dataset.duelwin) { const n = S.duel?.n; try { S.duel = await api("api/discover/duel?seed=" + Date.now()); } catch { S.duel = null; } if (S.duel && n) S.duel.n = n; return render(); }
+    if (t.dataset.flt) { S.flt = { ...(S.flt || {}), [t.dataset.flt]: t.dataset.fv }; return runFind(); }
+    if (t.dataset.fltgo != null) return runFind();
+  }, true);
   function searchResults() {
     const q = S.q.toLowerCase(), seen = [], pool = [];
     for (const r of S.b.rated) if (r.t.toLowerCase().includes(q) && seen.length < 12) seen.push(r);
@@ -816,7 +917,7 @@
       <div class="section"><h2>What it believes about you</h2><p class="lede small">Learned from your ratings: the traits that lift them most after accounting for everything else. If it's wrong, say so: <b>Not me</b> cancels it out, More and Less push it further.</p>
         ${P.defining.map((d) => beliefRow(d, "def")).join("")}</div>
       ${P.trusted.length ? `<div class="section"><h2>Filmmakers you trust most</h2>${P.trusted.map((t) => `<div class="panel stack"><div class="row"><b>${h(t.name)}</b><span class="spacer"></span><span class="small muted">${t.n} films · ${fmt(t.mean, 2)}★</span>${ruleBtns("person:" + t.name, t.name)}</div>${reel(t.films)}</div>`).join("")}</div>` : ""}
-      ${PA.members?.length ? `<div class="section"><h2>Your pantheon</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="forme" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
+      ${PA.members?.length ? `<div class="section"><h2>Directors you love</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="forme" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
       ${P.fives.length ? `<div class="section"><h2>Recent five-star films</h2>${reel(P.fives.slice(0, 20))}</div>` : ""}
       ${P.words.length ? `<div class="section"><h2>In your own words</h2>${P.words.map((w) => `<div class="stack" style="gap:6px"><p class="big-quote">“${h(w.q)}”</p><button class="small muted" data-film="${w.id}" style="background:none;border:0;text-align:left;padding:0 0 0 15px">${h(w.t)} · ${fmt(w.r, 1)}★</button></div>`).join("")}</div>` : ""}
       ${P.aversions.length ? `<div class="section"><h2>What it thinks doesn't work for you</h2>${P.aversions.map((a) => beliefRow(a, "av")).join("")}</div>` : ""}
@@ -825,7 +926,7 @@
 
   // ---------------------------------------------------------------- TASTE
   V.taste = () => {
-    const tabs = [["pantheon", "Pantheon"], ["traits", "Themes & styles"], ["lenses", "Lenses"], ["ambition", "Ambition"], ["negative", "Dislikes"], ["drift", "Drift"], ["reviews", "Your words"], ["hypotheses", "Open questions"]];
+    const tabs = [["pantheon", "Favourite directors"], ["traits", "Themes & styles"], ["lenses", "Lenses"], ["ambition", "Ambition"], ["negative", "Dislikes"], ["drift", "Drift"], ["reviews", "Your words"], ["hypotheses", "Open questions"]];
     const b = S.b; let body = "";
     if (S.taste === "pantheon") {
       const P = b.pantheon || {};
@@ -880,7 +981,7 @@
     const ext = 1.2, bar = (r) => { const x = (v) => 4 + ((Math.max(-ext, Math.min(ext, v)) + ext) / (2 * ext)) * 112;
       return `<svg viewBox="0 0 120 14" width="120" height="14" aria-hidden="true"><line x1="60" x2="60" y1="0" y2="14" stroke="var(--line)"/><line x1="${x(r.ci[0])}" x2="${x(r.ci[1])}" y1="7" y2="7" stroke="var(--muted)"/><circle cx="${x(r.effect)}" cy="7" r="4" fill="${r.effect >= 0 ? "var(--accent)" : "var(--bad)"}"/></svg>`; };
     return `<section class="hero"><span class="eyebrow">Authorship</span><h1>Directors &amp; crew</h1><p class="lede small">How far above or below your baseline you rate their work, shrunk toward zero when there are few films. ★ marks your pantheon.</p></section>
-      ${seg("role", roles, S.role)}${S.role === "director" ? `<label class="toggle"><input type="checkbox" id="ponly" ${S.pantheonOnly ? "checked" : ""}> Pantheon only</label>` : ""}
+      ${seg("role", roles, S.role)}${S.role === "director" ? `<label class="toggle"><input type="checkbox" id="ponly" ${S.pantheonOnly ? "checked" : ""}> Favourites only</label>` : ""}
       <input type="search" id="pq" placeholder="Filter by name" value="${h(S.q)}" autocomplete="off">
       <div class="plain">${rows.slice(0, lim(dkey, 40)).map((r) => { const open = S.open[`${S.role}:${r.id}`];
         return `<button class="person" data-person="${r.id}" aria-expanded="${!!open}"><div class="nm"><b>${r.pantheon ? `<span class="star">★</span> ` : ""}${h(r.name)}</b><span>${r.n} films · avg ${fmt(r.mean, 2)}★</span></div>${bar(r)}<span class="ef">${sgn(r.effect)}</span></button>
@@ -970,7 +1071,7 @@
       ${R ? `<div class="section"><h2>Forward-in-time test</h2><p class="lede small">Trained only on films you'd watched before each cutoff, then asked to predict the next batch. Lower error is better.</p>
         <div class="stats"><div class="stat"><b>${fmt(R.mean_mae["E ensemble (M1+M2+kNN)"])}</b><span>average error (★)</span></div><div class="stat"><b>${pct(R.mean_top20_hit)}</b><span>top-20 picks rated 4★+ (base ${pct(R.base_rate_4plus)})</span></div><div class="stat"><b>${pct(R.mean_coverage80)}</b><span>inside 80% range</span></div></div>
         <div class="panel scroll-x"><table><thead><tr><th>Model</th><th class="n">avg</th>${R.windows.map((w) => `<th class="n">${h(w.from.slice(0, 7))}</th>`).join("")}</tr></thead><tbody>${ms.map(([k, x]) => `<tr class="${x === best ? "best" : ""}"><td>${h(k)}</td><td class="n">${fmt(x, 3)}</td>${R.windows.map((w) => `<td class="n">${fmt(w.mae[k], 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></div>` : ""}
-      ${PA ? `<div class="section"><h2>Your pantheon</h2><div class="panel small">Out-of-fold error on films by your pantheon: <b>${fmt(PA.pantheon.mae, 2)}★</b> over ${PA.pantheon.n} films (you average ${fmt(PA.pantheon.avg, 2)}★ on them) versus ${fmt(PA.others.mae, 2)}★ on everything else (${fmt(PA.others.avg, 2)}★ average).</div></div>` : ""}
+      ${PA ? `<div class="section"><h2>Directors you love</h2><div class="panel small">Out-of-fold error on films by your pantheon: <b>${fmt(PA.pantheon.mae, 2)}★</b> over ${PA.pantheon.n} films (you average ${fmt(PA.pantheon.avg, 2)}★ on them) versus ${fmt(PA.others.mae, 2)}★ on everything else (${fmt(PA.others.avg, 2)}★ average).</div></div>` : ""}
       <div class="section"><h2>Prediction ledger</h2>${L?.n ? `<div class="stats"><div class="stat"><b>${L.n}</b><span>scored</span></div><div class="stat"><b>${fmt(L.mae_model)}</b><span>model error</span></div><div class="stat"><b>${fmt(L.mae_mean)}</b><span>your-average error</span></div></div>
         <div class="plain">${L.rows.slice(0, 30).map((r) => `<button class="log" data-film="${r.id}" style="grid-template-columns:1fr auto"><div><b>${h(r.t)}</b><div class="small muted">predicted ${h(r.predicted_at)} · watched ${h(r.watched)}</div></div><div class="vs">${fmt(r.actual, 1)}★<small>pred ${fmt(r.pred, 1)}</small></div></button>`).join("")}</div>`
         : `<div class="panel small">${L?.n_predictions ? L.n_predictions.toLocaleString() + " predictions frozen so far; they're scored as you rate those films." : "Predictions are frozen at each retrain and scored when you rate the films."}</div>`}</div>
@@ -985,6 +1086,7 @@
 
   // ---------------------------------------------------------------- film sheet (log anything)
   function findAny(id) {
+    if (NXI.has(id)) { const x = NXI.get(id); return { ...x, reasons: x.why }; }
     for (const k of Object.keys(S.b.feed)) { const x = (S.b.feed[k] || []).find((y) => y.id === id); if (x) return x; }
     for (const L of S.b.recent?.lanes || []) { const x = L.items.find((y) => y.id === id); if (x) return x; }
     for (const k of ["from_pantheon", "kindred"]) { const x = (S.b.pantheon?.[k] || []).find((y) => y.id === id); if (x) return x; }
@@ -1000,6 +1102,7 @@
     const myLogs = S.events.filter((e) => e.tmdb_id === id && (e.type === "rate" || e.type === "seen"));
     const reasons = it?.reasons || []; const ex = it?.explain; const crew = f?.crew || {};
     const html = `<div class="grab"><button aria-label="Close" data-close></button></div><div class="stack">
+      ${(f?.b || it?.b) ? `<div class="sheet-bd" style="background-image:url('${IMG}w780${f?.b || it?.b}')"></div>` : ""}
       <div class="film-head">${poster({ id, t, p: base.p }, 96, "w342")}<div class="stack" style="gap:6px"><span class="eyebrow">${h(y)}${f?.rt ? " · " + f.rt + " min" : ""}${f?.c?.length ? " · " + h(f.c.join(", ")) : ""}</span><h2>${h(t)}</h2>${crew.director?.length ? `<span class="small">Directed by ${h(crew.director.join(", "))}</span>` : ""}</div></div>
       ${plexPanel(id, t, y)}
       ${seen ? `<div class="panel"><div class="bigpred"><b>${fmt(mine, 1)}★</b><span class="muted">your rating${r?.nv > 1 ? ` · seen ${r.nv} times` : ""}${r?.d ? " · first logged " + h(r.d) : ""}</span></div>${recent ? `<p class="small muted" style="margin:6px 0 0">Forecast before you watched: ${fmt(recent.pred, 1)}★.</p>` : r?.oof ? `<p class="small muted" style="margin:6px 0 0">Model estimate without seeing your rating: ${fmt(r.oof, 1)}★.</p>` : ""}</div>` : ""}
@@ -1067,7 +1170,7 @@
     document.querySelectorAll(".labbtn").forEach((b) => b.setAttribute("aria-current", S.tab === b.dataset.tab ? "page" : "false"));
     window.scrollTo(0, y);
   }
-  function go(tab) { S.tab = tab; S.q = ""; store.set("cinema.tab2", tab); if (tab === "health") S.health = null; render(); window.scrollTo(0, 0); }
+  function go(tab) { if (tab !== "next") setAmbient(null); S.tab = tab; S.q = ""; store.set("cinema.tab2", tab); if (tab === "health") S.health = null; render(); window.scrollTo(0, 0); }
   // open/close a detail panel in place instead of re-rendering the whole page
   function toggleInline(el, key, make) {
     S.open[key] = !S.open[key]; el.setAttribute("aria-expanded", String(!!S.open[key]));

@@ -1,0 +1,272 @@
+"""Discover, rebuilt for variety.
+
+The old Discover lanes were cut from a few short precomputed lists (about 100 films), so the same titles showed up in
+every lane. Here every lane is drawn live from the whole unseen pool, and:
+  * no film appears in more than one lane, and each lane has one film per director;
+  * picks are sampled, not just sorted: a film near the top is likely, never certain, so lanes change every visit;
+  * films you've already been shown sink for a few days, and films already in Plex sink too;
+  * the part of a prediction that comes only from runtime and release year (why a 181-minute 1971 film topped
+    everything) is largely taken out of the ranking;
+  * a film needs real evidence: it must sit close to something you rated 4★ or more, which is also its reason.
+It also powers the filters (mood, length, era, colour), Surprise me and This or that.
+"""
+from __future__ import annotations
+
+import json
+import random
+import threading
+import time
+from collections import Counter
+
+import numpy as np
+
+from . import nextup
+from .config import PATHS
+
+SHOWN = PATHS.state / "discover_shown.json"
+DUELS = PATHS.state / "duels.json"
+_L = threading.Lock()
+_C: dict = {"sig": None}
+
+
+def _read(p, default):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _write(p, d):
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _name(x):
+    return x[-1] if isinstance(x, (list, tuple)) and x else x
+
+
+def _base() -> dict:
+    """Everything per pool film that doesn't change between visits (cached on the bundle)."""
+    emb = nextup._embeddings()
+    P = emb["pool"]
+    if _C["sig"] == id(emb):
+        return _C
+    ids = [int(i) for i in P["ids"]]
+    cat = nextup._cat()
+    rt = np.array([float((cat.get(f"m{i}") or {}).get("runtime") or 100) for i in ids])
+    yr = np.array([float(str(y)[:4]) if str(y)[:4].isdigit() else 1990.0 for y in P["y"]])
+    mu = np.asarray(P["mu"], dtype=float)
+    # the part of the prediction explained by runtime and year alone
+    r = np.clip(rt, 60, 200)
+    A = np.c_[np.ones_like(r), r, r ** 2, yr, yr ** 2]
+    A = (A - A.mean(0)) / np.maximum(A.std(0), 1e-6); A[:, 0] = 1
+    coef, *_ = np.linalg.lstsq(A, mu, rcond=None)
+    fit = A @ coef
+    generic = fit - fit.mean()
+    # evidence: nearest film you rated 4 or more
+    rated = emb["rated"]
+    good = [i for i, x in rated.items() if (x.get("r") or 0) >= 4 and i in emb["vec"]]
+    G = np.stack([emb["vec"][i] for i in good]) if good else np.zeros((1, P["E"].shape[1]))
+    S = P["E"] @ G.T
+    nn = S.argmax(1)
+    near = S.max(1)
+    # centroid of everything rated, for "something different"
+    allv = np.stack([emb["vec"][i] for i in rated if i in emb["vec"]])
+    cen = allv.mean(0); cen /= max(np.linalg.norm(cen), 1e-6)
+    seen_c = Counter(); seen_d = Counter(); seen_g = Counter()
+    for i in rated:
+        c = cat.get(f"m{i}") or {}
+        for x in nextup._lit(c.get("countries"), [])[:1]:
+            seen_c[x] += 1
+        y = str(c.get("year") or "")[:3]
+        if y.isdigit():
+            seen_d[y] += 1
+        for g in nextup._lit(c.get("genres"), []):
+            seen_g[g] += 1
+    meta = []
+    for i in ids:
+        c = cat.get(f"m{i}") or {}
+        crew = nextup._lit(c.get("crew"), {}) or {}
+        meta.append({"c": (nextup._lit(c.get("countries"), []) or [None])[0], "g": nextup._lit(c.get("genres"), []),
+                     "dir": _name((crew.get("director") or [None])[0]) if isinstance(crew, dict) else None,
+                     "vc": int(c.get("vote_count") or 0), "b": c.get("backdrop")})
+    _C.update(sig=id(emb), ids=ids, rt=rt, yr=yr, mu=mu, generic=generic, near=near, nn=nn, good=good,
+              cdist=P["E"] @ cen, meta=meta, seen_c=seen_c, seen_d=seen_d, seen_g=seen_g, q_near=float(np.quantile(near, 0.35)))
+    return _C
+
+
+def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
+    B = _base()
+    from . import taste
+    T = taste.pool_adjustments(B["ids"])
+    adj = np.array([T["adj"].get(i, [0.0])[0] for i in B["ids"]])
+    blocked = set(T["blocked"]) | nextup._seen()
+    shown = _read(SHOWN, {})
+    day = time.strftime("%Y%m%d")
+    lib = nextup._plex_ids()
+    dup = np.array([0.15 * min(len([d for d in shown.get(str(i), []) if d != day]), 5) for i in B["ids"]])
+    owned = np.array([0.3 if i in lib else 0.0 for i in B["ids"]])
+    bias = duel_bias()
+    nudge = np.zeros(len(B["ids"]))
+    if bias:
+        nudge = np.array([0.05 * sum(max(-4, min(4, bias.get(k, 0))) for k in taste.features(i) if k in bias) for i in B["ids"]])
+    score = B["mu"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
+    ok = np.array([i not in blocked for i in B["ids"]]) & (B["near"] >= B["q_near"])
+    return score, ok
+
+
+class _Picker:
+    def __init__(self, seed: str):
+        self.score, self.ok = _scores()
+        self.used: set[int] = set()
+        self.rng = random.Random(seed)
+        self.B = _base()
+
+    def take(self, mask: np.ndarray, n: int = 12, temp: float = 0.22, top: int = 300, key=None) -> list[int]:
+        B = self.B
+        idx = np.where(mask & self.ok)[0]
+        idx = [i for i in idx if B["ids"][i] not in self.used]
+        if not idx:
+            return []
+        s = np.array([self.score[i] if key is None else key(i) for i in idx])
+        order = np.argsort(-s)[:top]
+        cand = [idx[k] for k in order]; cs = s[order]
+        w = np.exp((cs - cs.max()) / temp)
+        out, dirs = [], set()
+        cand = list(cand); w = list(w)
+        while cand and len(out) < n:
+            k = self.rng.choices(range(len(cand)), weights=w)[0]
+            i = cand.pop(k); w.pop(k)
+            d = B["meta"][i]["dir"]
+            if d and d in dirs:
+                continue
+            dirs.add(d); out.append(i); self.used.add(B["ids"][i])
+        return out
+
+
+def _card(i: int, why: str) -> dict:
+    B = _base(); P = nextup._embeddings()["pool"]; m = B["meta"][i]
+    return {"id": B["ids"][i], "t": P["t"][i], "y": P["y"][i], "p": P["p"][i], "mu": float(P["mu"][i]), "lo": P["lo"][i],
+            "hi": P["hi"][i], "dir": [m["dir"]] if m["dir"] else [], "c": [m["c"]] if m["c"] else [], "g": m["g"][:2],
+            "rt": int(B["rt"][i]), "b": m["b"], "short": why, "sw": (nextup._colours().get(str(B["ids"][i])) or {}).get("sw")}
+
+
+def _like(i: int) -> str:
+    B = _base(); r = nextup._embeddings()["rated"][B["good"][B["nn"][i]]]
+    return f"like {r.get('t')}, your {r.get('r'):g}★"
+
+
+def lanes(seed: str = "") -> dict:
+    with _L:
+        B = _base()
+        day = time.strftime("%Y%m%d")
+        rng = random.Random(day + seed)
+        pk = _Picker(day + seed)
+        n = len(B["ids"]); allm = np.ones(n, bool)
+        out = []
+
+        def add(key, title, blurb, idx, why=None):
+            if len(idx) >= 4:
+                out.append({"k": key, "title": title, "blurb": blurb, "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
+
+        add("top", "Top picks for you", "Your strongest predictions, shuffled each visit.", pk.take(allm, temp=0.18, top=200))
+        emb = nextup._embeddings()
+        loved = [i for i in B["good"] if (emb["rated"][i].get("r") or 0) >= 4.5 and i in emb["vec"]]
+        for lid in rng.sample(loved, min(2, len(loved))):
+            v = emb["vec"][lid]; sim = emb["pool"]["E"] @ v
+            add(f"because{lid}", f"Because you loved {emb['rated'][lid].get('t')}", "Close to it, by other directors.",
+                pk.take(sim >= np.quantile(sim, 0.97), key=lambda i, sim=sim: pk.score[i] + 2.0 * sim[i]),
+                lambda i: f"{round(100 * float(emb['pool']['E'][i] @ v))}% match")
+        rare = {c for c, k in Counter(m["c"] for m in B["meta"]).items() if c and B["seen_c"].get(c, 0) <= 6}
+        add("world", "Countries you rarely watch", "Strong picks from places you've barely explored.",
+            pk.take(np.array([m["c"] in rare for m in B["meta"]])), lambda i: f"{__import__("cinema.taste", fromlist=["x"]).CNAME.get(B['meta'][i]['c'], B['meta'][i]['c'])} · " + _like(i))
+        decs = [d for d in ("192", "193", "194", "195", "196", "197", "198", "199", "200", "201", "202")]
+        dec = rng.choice(decs)
+        add("decade", f"From the {dec}0s", "A different decade every day.",
+            pk.take(np.array([str(int(y))[:3] == dec for y in B["yr"]])))
+        gs = [g for g, k in Counter(g for m in B["meta"] for g in m["g"]).most_common(16) if g not in ("Drama",)]
+        g = rng.choice(gs)
+        add("genre", f"{g} for you", "A different genre every day.", pk.take(np.array([g in m["g"] for m in B["meta"]])))
+        add("gems", "Hidden gems", "Little-known films (under 300 votes) that fit you.", pk.take(np.array([m["vc"] < 300 for m in B["meta"]])),
+            lambda i: f"{B['meta'][i]['vc']} votes · " + _like(i))
+        add("different", "Something different", "Far from what you usually watch, but likely to land.",
+            pk.take(B["cdist"] <= np.quantile(B["cdist"], 0.2)))
+        add("short", "Under 100 minutes", "For a shorter night.", pk.take(B["rt"] <= 100))
+        _note([x["id"] for L in out for x in L["items"]])
+        return {"lanes": out, "pool": n}
+
+
+def _note(ids):
+    d = _read(SHOWN, {}); day = time.strftime("%Y%m%d")
+    for i in ids:
+        a = d.get(str(i), [])
+        if not a or a[-1] != day:
+            d[str(i)] = (a + [day])[-6:]
+    _write(SHOWN, d)
+
+
+MOODS = {"dark": lambda t: t <= -0.3, "light": lambda t: t >= 0.3, "any": lambda t: True}
+
+
+def find(mood="any", length="any", era="any", colour="any", genre="any", n=24, seed="") -> dict:
+    """The filter panel: mood, length, era, colour family, genre."""
+    with _L:
+        B = _base(); cols = nextup._colours()
+        lo, hi = {"short": (0, 100), "mid": (100, 140), "long": (140, 999)}.get(length, (0, 999))
+        e = {"old": (0, 1960), "mid": (1960, 1990), "new": (1990, 2010), "now": (2010, 3000)}.get(era, (0, 3000))
+        mask = (B["rt"] >= lo) & (B["rt"] < hi) & (B["yr"] >= e[0]) & (B["yr"] < e[1])
+        if genre != "any":
+            mask &= np.array([genre in m["g"] for m in B["meta"]])
+        if colour != "any":
+            mask &= np.array([(cols.get(str(i)) or {}).get("f") == colour for i in B["ids"]])
+        if mood != "any":
+            from . import taste
+            tone = np.array([nextup._tone(set(taste.features(i))) if mask[k] else 0 for k, i in enumerate(B["ids"])])
+            mask &= np.array([MOODS[mood](t) for t in tone])
+        pk = _Picker(seed or str(time.time()))
+        idx = pk.take(mask, n=n, temp=0.3, top=400)
+        return {"items": [_card(i, _like(i)) for i in idx], "matched": int((mask & pk.ok).sum())}
+
+
+def surprise(seed="") -> dict:
+    with _L:
+        pk = _Picker(seed or str(time.time()))
+        B = _base()
+        i = pk.take(np.ones(len(B["ids"]), bool), n=1, temp=0.45, top=1500)
+        return {"item": _card(i[0], _like(i[0])) if i else None}
+
+
+def duel(seed="") -> dict:
+    """Two good films that differ a lot, to pick between."""
+    with _L:
+        B = _base(); pk = _Picker(seed or str(time.time()))
+        a = pk.take(np.ones(len(B["ids"]), bool), n=1, temp=0.4, top=800)
+        if not a:
+            return {}
+        E = nextup._embeddings()["pool"]["E"]
+        far = (E @ E[a[0]]) < 0.15
+        b = pk.take(far, n=1, temp=0.4, top=600)
+        return {"a": _card(a[0], _like(a[0])), "b": _card(b[0], _like(b[0])) if b else None, "n": len(_read(DUELS, []))}
+
+
+def duel_pick(win: int, lose: int) -> dict:
+    """Record a This-or-that choice; after a few, the winner side's genres/countries/decades get a gentle nudge."""
+    d = _read(DUELS, []); d.append({"w": int(win), "l": int(lose), "t": time.time()}); _write(DUELS, d[-400:])
+    return {"n": len(d)}
+
+
+def duel_bias() -> dict:
+    """Net wins per feature key from This-or-that, used as a small ranking nudge."""
+    from . import taste
+    c = Counter()
+    for x in _read(DUELS, []):
+        for k in taste.features(x["w"]):
+            if k.startswith(("genre:", "country:", "decade:")):
+                c[k] += 1
+        for k in taste.features(x["l"]):
+            if k.startswith(("genre:", "country:", "decade:")):
+                c[k] -= 1
+    return dict(c)

@@ -75,7 +75,7 @@ def title_matches(release: str, title: str, year: int | None, alt_titles: list[s
     and carry the right year (±1, release-year disagreements are common)."""
     r = norm(release)
     p = parse(release)
-    if year and p["year"] and abs(p["year"] - year) > 1:
+    if year and p["year"] and abs(int(p["year"]) - int(year)) > 1:
         return False
     for t in [title, *(alt_titles or [])]:
         nt = norm(t)

@@ -88,6 +88,45 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         from urllib.parse import parse_qs, urlparse
         u = urlparse(self.path)
+        if u.path == "/api/next":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import nextup
+                return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh"))))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path in ("/api/taste", "/api/taste/blame", "/api/forme/palettes"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import taste
+                if u.path == "/api/taste/blame":
+                    return self._json(200, {"options": taste.blame_options(int((parse_qs(u.query).get("id") or ["0"])[0]))})
+                if u.path == "/api/forme/palettes":
+                    from . import palettes
+                    return self._json(200, palettes.report(start=True))
+                from .nextup import _embeddings
+                ids = [int(i) for i in _embeddings()["pool"]["ids"]]
+                return self._json(200, {**taste.load(), **taste.pool_adjustments(ids)})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/plex/autopilot":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .acquire import autopilot
+                return self._json(200, {**autopilot.status(), "plan": autopilot.plan(12)})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/plex/health":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import plexhealth
+                return self._json(200, plexhealth.report())
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if u.path == "/api/search":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -153,6 +192,57 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
         if self.path.startswith("/api/plex/") and not self._same_origin():
             return self._json(403, {"error": "cross-site request refused"})
+        if self.path == "/api/taste":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import taste
+            from .nextup import _embeddings
+            try:
+                added = None
+                if body.get("rule"):
+                    r = body["rule"]
+                    taste.add_rule(str(r["key"]), int(r.get("w", 0)), str(r.get("label") or ""), str(r.get("why") or ""))
+                if body.get("remove"):
+                    taste.remove_rule(str(body["remove"]))
+                if body.get("text"):
+                    _, added = taste.add_text(str(body["text"])[:600])
+                if body.get("bad"):
+                    b = body["bad"]
+                    taste.report_bad(int(b["id"]), str(b.get("title") or ""), str(b.get("why") or ""), list(b.get("keys") or [])[:8])
+                if body.get("unbad"):
+                    taste.unbad(int(body["unbad"]))
+                if body.get("reset"):
+                    taste.reset()
+                ids = [int(i) for i in _embeddings()["pool"]["ids"]]
+                return self._json(200, {**taste.load(), **taste.pool_adjustments(ids), "added": added})
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/next/tell":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import nextup
+            try:
+                nextup.tell_set(int(body["tmdb_id"]), str(body.get("title") or ""), dict(body.get("aspects") or {}))
+                return self._json(200, nextup.report())
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/next/last":
+            from . import nextup
+            try:
+                nextup.set_last(None if body.get("clear") else int(body.get("tmdb_id")), str(body.get("title") or ""),
+                                body.get("year"))
+                return self._json(200, nextup.report())
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/plex/autopilot":
+            from .acquire import autopilot
+            try:
+                if body.get("settings"):
+                    autopilot.update_settings(body["settings"])
+                msg = autopilot.step(force=True) if body.get("add_now") else None
+                return self._json(200, {**autopilot.status(), "msg": msg})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if self.path == "/api/plex/add":
             from .acquire import jobs
             try:
@@ -187,6 +277,13 @@ def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServe
             print(f"Resuming {n} unfinished Add to Plex job(s)")
     except Exception as e:  # never stop the app from starting
         print("Add to Plex resume skipped:", e)
+    try:
+        from . import plexhealth
+        plexhealth.start()      # watches Plex every 15 s; explains lag and buffering
+        from .acquire import autopilot
+        autopilot.start()       # fills Plex from recommendations when switched on
+    except Exception as e:
+        print("Plex health monitor skipped:", e)
     return srv
 
 

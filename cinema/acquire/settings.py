@@ -55,8 +55,14 @@ class AcquireSettings:
     max_resolution: int = field(default_factory=lambda: int(_f("ACQUIRE_MAX_RESOLUTION", 2160)))
     max_size_gb: float = field(default_factory=lambda: _f("ACQUIRE_MAX_SIZE_GB", 120))
     min_seeders: int = field(default_factory=lambda: int(_f("ACQUIRE_MIN_SEEDERS", 1)))
+    min_free_gb: float = field(default_factory=lambda: _f("MIN_FREE_GB", 50))        # always left free on the movies drive
     wait_hours: float = field(default_factory=lambda: _f("ACQUIRE_WAIT_HOURS", 24))   # give up on a stalled TorBox download
     download_subtitles: bool = field(default_factory=lambda: _b("ACQUIRE_SUBTITLES", True))
+    # --- English subtitles for foreign-language films (OpenSubtitles.com, free API key) ---
+    english_subs: bool = field(default_factory=lambda: _b("ENGLISH_SUBTITLES", True))
+    opensubtitles_key: str = field(default_factory=lambda: _s("OPENSUBTITLES_API_KEY"))
+    opensubtitles_user: str = field(default_factory=lambda: _s("OPENSUBTITLES_USERNAME"))
+    opensubtitles_password: str = field(default_factory=lambda: _s("OPENSUBTITLES_PASSWORD"))
 
     def sources(self) -> list[str]:
         out = []

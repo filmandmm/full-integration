@@ -79,14 +79,16 @@ def cancel(job_id: str) -> bool:
         return True
 
 
-def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None) -> dict:
+def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
+           max_gb: float | None = None, origin: str = "button", why: str = "") -> dict:
     with _LOCK:
         _load()
         for j in _JOBS.values():
             if j["tmdb"] == tmdb_id and j["status"] in ACTIVE:
                 return j
         j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
-             "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": []}
+             "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": [],
+             "max_gb": max_gb, "origin": origin, "why": why}
         _JOBS[j["id"]] = j
         _save()
     threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
@@ -140,7 +142,7 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
     return film
 
 
-def find_candidates(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], dict]:
+def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None) -> tuple[list[dict], dict]:
     cands, report = sources.search_all(s, film, log=log)
     cands = [c for c in cands if c.get("hash") or c.get("magnet") or c.get("torrent_url")]
     if s.torbox_key:
@@ -154,7 +156,7 @@ def find_candidates(s: AcquireSettings, film: dict, log=print) -> tuple[list[dic
             log(f"  TorBox cache check failed: {e}")
     if s.min_seeders:
         cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
-    return release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb), report
+    return release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb)), report
 
 
 def _stopped(j: dict) -> bool:
@@ -195,7 +197,7 @@ def _pipeline(j: dict) -> None:
         except Exception as e:
             _upd(j, msg=f"Plex check skipped: {e}")
         _upd(j, msg="searching " + ", ".join(s.sources()))
-        cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m))
+        cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m), max_gb=j.get("max_gb"))
         good = [c for c in cands if c["score"] != float("-inf")]
         _upd(j, sources=report, n_found=len(cands))
         if j.get("pick"):
@@ -251,6 +253,14 @@ def _pipeline(j: dict) -> None:
         name = folder_name(j["title"], j.get("year"), j["tmdb"])
         folder = Path(s.movies_dir) / name
         total = sum(f.get("size") or 0 for f in files) or 1
+        # never fill the drive: keep MIN_FREE_GB (default 50) free after this film lands
+        import shutil
+        have = sum((folder / (name + os.path.splitext(f["name"])[1].lower())).stat().st_size
+                   for f in files[:1] if (folder / (name + os.path.splitext(f["name"])[1].lower())).exists())
+        free = shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free
+        if free - (total - have) < s.min_free_gb * 1e9:
+            raise RuntimeError(f"not enough space: {free / 1e9:.0f} GB free, this film needs {total / 1e9:.0f} GB and "
+                               f"{s.min_free_gb:.0f} GB must stay free. Free some space, then press retry.")
         done_before = 0
         main_ext = os.path.splitext(files[0]["name"])[1].lower()
         for i, f in enumerate(files):
@@ -283,6 +293,19 @@ def _pipeline(j: dict) -> None:
             _upd(j, msg="Plex is scanning the folder")
         else:
             _upd(j, msg="couldn't tell which Plex library holds that folder; set PLEX_SECTION_ID")
+        if s.english_subs:
+            from . import subtitles
+            try:
+                video = subtitles.main_video(Path(j["folder"]))
+                if video:
+                    film = {"tmdb": j["tmdb"], "imdb": j.get("imdb"), "title": j["title"], "year": j.get("year")}
+                    note = subtitles.ensure_english(s, plex, sec, film, video, (j.get("chosen") or {}).get("title", ""),
+                                                    log=lambda m: _upd(j, msg=m))
+                    _upd(j, subtitles=note, msg=note)
+                    if note.startswith("English subtitles added") and sec:
+                        plex.scan(sec, plex_path(j["folder"], s.movies_dir, s.plex_path_as_seen_by_plex))
+            except Exception as e:
+                _upd(j, subtitles=f"subtitle step failed: {e}", msg=f"subtitle step failed: {e}")
         if s.torbox_delete_after and not (j.get("chosen") or {}).get("private"):
             try:
                 tb.delete(j["torbox_id"])

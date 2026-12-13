@@ -111,7 +111,7 @@
     "avoid": -40
   },
   "seeders_weight": 3.0,
-  "cached_bonus": 25,
+  "cached_bonus": 5,
   "private_bonus": 4,
   "reject_words": [
     "sample",

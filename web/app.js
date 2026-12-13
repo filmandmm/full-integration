@@ -15,7 +15,7 @@
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
   };
   const S = {
-    b: null, tab: store.get("cinema.tab2", "next"), disc: "pantheon", role: "director", taste: "pantheon",
+    b: null, tab: store.get("cinema.tab2", "next"), disc: "hub", fm: store.get("cinema.fm", "directors"), tadj: new Map(), tblock: new Set(), role: "director", taste: "pantheon",
     events: store.get("cinema.events.v1", []), server: false, adj: new Map(), q: "", open: {}, win: "30",
     traitKind: "All", pantheonOnly: false, plex: { cfg: null, by: new Map() }, live: [], liveQ: "", fav: store.get("cinema.fav", "chart"), favDir: "top", favMin: 4,
   };
@@ -55,7 +55,7 @@
   }
   const myRating = (id) => latestBy(["rate"]).get(id)?.rating ?? RATED.get(id)?.r ?? null;
   let EX = { n: -1, s: null };
-  function excluded() { if (EX.n !== S.events.length) EX = { n: S.events.length, s: new Set(latestBy(["rate", "seen", "not_interested"]).keys()) }; return EX.s; }
+  function excluded() { if (EX.n !== S.events.length) EX = { n: S.events.length, s: new Set([...latestBy(["rate", "seen", "not_interested"]).keys(), ...S.tblock]) }; return EX.s; }
   function deviceUpdate() {
     S.adj = new Map(); if (!DEV) return;
     const { d, P, pidx } = DEV; const k = d.dims;
@@ -77,8 +77,13 @@
       S.adj.set(d.pool.ids[c], { mu, lo: Math.max(0.5, mu - (d.pool.mu[c] - d.pool.lo[c]) * scale), hi: Math.min(5, mu + (d.pool.hi[c] - d.pool.mu[c]) * scale), delta });
     }
   }
-  function pred(it) { const a = S.adj.get(it.id); return a ? { mu: a.mu, lo: a.lo, hi: a.hi, upd: a.delta } : { mu: it.mu, lo: it.lo, hi: it.hi }; }
-  function addEvent(e) { e.ts = new Date().toISOString(); S.events.push(e); store.set("cinema.events.v1", S.events); deviceUpdate(); pushEvents(); saveCloud(e); render(); }
+  function pred(it) {
+    const a = S.adj.get(it.id); const p = a ? { mu: a.mu, lo: a.lo, hi: a.hi, upd: a.delta } : { mu: it.mu, lo: it.lo, hi: it.hi };
+    const t = S.tadj.get(it.id);   // your Profile rules
+    if (t && p.mu != null) { const c = (v) => Math.min(5, Math.max(0.5, v + t[0])); p.mu = c(p.mu); p.lo = p.lo != null ? c(p.lo) : p.lo; p.hi = p.hi != null ? c(p.hi) : p.hi; p.rule = t[0]; p.rules = t[1]; }
+    return p;
+  }
+  function addEvent(e) { e.ts = new Date().toISOString(); S.events.push(e); store.set("cinema.events.v1", S.events); deviceUpdate(); pushEvents().then(() => { if (e.type === "rate" || e.type === "seen") { S.nx = null; } }); saveCloud(e); render(); }
   async function pushEvents() {
     if (!S.server) return; const unsent = S.events.filter((e) => !e.sent); if (!unsent.length) return;
     try { const r = await fetch("api/feedback", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ events: unsent }) });
@@ -87,7 +92,7 @@
   async function detectServer() {
     if (window.__BUNDLE__) return;
     try { const r = await fetch("api/status", { cache: "no-store" }); S.server = r.ok && (await r.json()).server === true; } catch { S.server = false; }
-    if (S.server) { pushEvents(); refreshPlex().then(render); }
+    if (S.server) { pushEvents(); refreshPlex().then(render); loadTaste().then(() => S.b && render()); }
   }
   // private cloud store when running as a claude.ai artifact (owner-only)
   const EF = ["type", "tmdb_id", "media_type", "rating", "reason", "ts", "title", "note", "rewatch", "date", "year"];
@@ -106,6 +111,59 @@
       let ch = false; for (const d of snap.docs) { const e = d.data(); if (!e || typeof e.tmdb_id !== "number") continue; const o = newest.get(e.tmdb_id); if (!o || e.ts > o.ts) { S.events.push({ ...e, cloud: true }); ch = true; } }
       if (ch) { store.set("cinema.events.v1", S.events); deviceUpdate(); render(); }
     }, () => { clearTimeout(timer); S.cloud = "error"; });
+  }
+
+  // ---------------------------------------------------------------- your rules (set in Profile) applied everywhere
+  async function loadTaste() {
+    if (!S.server) return;
+    try { const r = await fetch("api/taste", { cache: "no-store", headers: tokenHeader() }); if (r.ok) setTaste(await r.json()); } catch { /* offline */ }
+  }
+  function setTaste(d) {
+    S.T = d; S.tadj = new Map(Object.entries(d.adj || {}).map(([k, v]) => [Number(k), v])); S.tblock = new Set(d.blocked || []); EX.n = -1;
+  }
+  async function tastePost(body, msg) {
+    try {
+      const r = await fetch("api/taste", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify(body) });
+      const d = await r.json(); if (!r.ok) { toast(d.error || "Couldn't save"); return null; }
+      setTaste(d); S.nx = null; S.auto = null; if (msg) toast(msg); render(); return d;
+    } catch { toast("Can't reach your PC"); return null; }
+  }
+  const ruleOf = (key) => (S.T?.rules || []).find((r) => r.key.toLowerCase() === String(key).toLowerCase());
+  // "more / less of this" switches that can sit inside any row (spans, so they can live inside a button)
+  function ruleBtns(key, label) {
+    if (!S.server) return "";
+    const w = ruleOf(key)?.w || 0;
+    const b = (on, next, txt) => `<span class="rb${on ? " on" : ""}" role="button" tabindex="0" data-rule="${h(key)}" data-rl="${h(label)}" data-rw="${next}" aria-pressed="${on}" aria-label="${txt} of ${h(label)}">${txt}</span>`;
+    return `<span class="rbs">${b(w > 0, w > 0 ? 0 : 1, w > 1 ? "More ++" : "More")}${b(w < 0, w < 0 ? 0 : -1, w < -2 ? "Never" : w < -1 ? "Less −−" : "Less")}</span>`;
+  }
+  document.addEventListener("click", (ev) => {
+    const el = ev.target.closest("[data-rule],[data-unbad],[data-rmrule],[data-wrule],[data-tastetext],[data-badopen],[data-badsend],[data-blame],[data-tastereset],[data-ex]"); if (!el) return;
+    ev.stopPropagation(); ev.preventDefault();
+    if (el.dataset.rule) { const w = Number(el.dataset.rw); return tastePost({ rule: { key: el.dataset.rule, label: el.dataset.rl, w } }, w ? `${w > 0 ? "More" : "Less"} ${el.dataset.rl}: lists updated` : `Cleared your rule on ${el.dataset.rl}`); }
+    if (el.dataset.unbad) return tastePost({ unbad: Number(el.dataset.unbad) }, "Back in your recommendations");
+    if (el.dataset.rmrule) return tastePost({ remove: el.dataset.rmrule }, "Rule removed");
+    if (el.dataset.wrule) { const r = (S.T?.rules || []).find((x) => x.id === el.dataset.wrule); if (r) return tastePost({ rule: { key: r.key, label: r.label, why: r.why, w: Number(el.dataset.w) } }); return; }
+    if (el.dataset.ex !== undefined) { const ta = $("#tastetext"); if (ta) { ta.value = el.dataset.ex; ta.focus(); } return; }
+    if (el.hasAttribute("data-tastetext")) { const t = $("#tastetext")?.value.trim(); if (!t) return toast("Write what you want more or less of");
+      return tastePost({ text: t }).then((d) => { if (!d) return; S.lastAdded = d.added || []; toast(d.added?.length ? `Understood ${d.added.length} rule${d.added.length > 1 ? "s" : ""}` : "Saved as a note; I couldn't turn it into a rule"); render(); }); }
+    if (el.hasAttribute("data-tastereset")) { if (confirm("Remove all your rules and bad-suggestion flags?")) tastePost({ reset: true }, "Back to the model's own view"); return; }
+    if (el.hasAttribute("data-badopen")) return openBlame(el.closest(".sheet"));
+    if (el.dataset.blame !== undefined) { el.setAttribute("aria-pressed", el.getAttribute("aria-pressed") === "true" ? "false" : "true"); return; }
+    if (el.hasAttribute("data-badsend")) {
+      const sh = el.closest(".sheet"); const keys = [...sh.querySelectorAll('[data-blame][aria-pressed="true"]')].map((b) => ({ key: b.dataset.blame, label: b.dataset.bl }));
+      const why = $("#badwhy", sh)?.value.trim() || "";
+      return tastePost({ bad: { id: Number(sh.dataset.id), title: sh.dataset.title, why, keys } }, keys.length ? `Got it: less ${keys.map((k) => k.label).join(", ")}` : "Removed, and noted why").then(closeSheet);
+    }
+  }, true);
+  document.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches?.("span.rb")) { ev.preventDefault(); ev.target.click(); } });
+  async function openBlame(sh) {
+    const box = $("#badbox", sh); if (!box) return; box.hidden = false; box.innerHTML = `<p class="small muted">Loading…</p>`;
+    let opts = [];
+    try { opts = (await (await fetch("api/taste/blame?id=" + sh.dataset.id, { headers: tokenHeader() })).json()).options || []; } catch { /* offline */ }
+    box.innerHTML = `<span class="small"><b>What made it a bad pick?</b> Tap anything to blame. Each becomes a "less of this" rule you can change in Profile.</span>
+      <div class="chips">${opts.map((o) => `<button class="chip" data-blame="${h(o.key)}" data-bl="${h(o.label)}" aria-pressed="false" style="border:0">${h(o.label)} <span class="muted">${h(o.kind)}</span></button>`).join("")}</div>
+      <label>Why, in your words (optional)<textarea id="badwhy" placeholder="e.g. too cold and procedural, I want more feeling"></textarea></label>
+      <button class="btn primary" data-badsend>Remove it and learn</button>`;
   }
 
   // ---------------------------------------------------------------- components
@@ -134,7 +192,7 @@
     const prob = opts.p3 && it.p3 != null ? ` · ${pct(it.p3)} ≥3★` : "";
     return `<button class="pick" data-film="${it.id}">${poster(it, 64)}<div style="min-width:0"><div class="top"><b>${h(it.t)} <span class="muted">${h(it.y)}</span></b><span class="num">${fmt(p.mu, 1)}★</span></div>
       <div class="sub small muted">${h((it.dir || [])[0] || S.b.films[it.id]?.crew?.director?.[0] || "")}${it.pantheon ? ` <span class="star">★ pantheon</span>` : ""}${prob}${p.upd ? ` · <span class="updated">${sgn(p.upd, 1)} on phone</span>` : ""} ${plexBtn(it.id, it.t, it.y)}</div>
-      ${strip(p.lo, p.hi, p.mu)}<ul class="why-list">${reasons.slice(0, 4).map((r) => `<li>${h(r)}</li>`).join("")}</ul></div></button>`;
+      ${strip(p.lo, p.hi, p.mu)}<ul class="why-list">${reasons.slice(0, 4).map((r) => `<li>${h(r)}</li>`).join("")}${(p.rules || []).map((r) => `<li class="rule">${h(r)}</li>`).join("")}</ul></div></button>`;
   }
   const pickList = (items, opts) => `<div class="plain">${items.filter((it) => !excluded().has(it.id)).map((it) => pick(it, opts)).join("") || `<div class="empty">Nothing left here. Retrain to refresh.</div>`}</div>`;
   // ---------------------------------------------------------------- Add to Plex
@@ -261,9 +319,99 @@
 
   // ---------------------------------------------------------------- NEXT (home): streak + lanes + recent films
   const V = {};
+  // ---- "after your last watch": server picks from Letterboxd RSS / Plex history / your logs / your own input
+  async function loadNext(refresh) {
+    if (!S.server) return;
+    try { const r = await fetch("api/next" + (refresh ? "?refresh=1" : ""), { cache: "no-store", headers: tokenHeader() }); S.nx = r.ok ? await r.json() : { error: (await r.json()).error }; }
+    catch { S.nx = { error: "Can't reach your PC" }; }
+    if (S.tab === "next") render();
+  }
+  async function setLast(body) {
+    try { const r = await fetch("api/next/last", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify(body) }); S.nx = await r.json(); }
+    catch { toast("Can't reach your PC"); }
+    S.lastQ = ""; S.lastRes = []; render();
+  }
+  let lastTimer = null;
+  function lastSearch() {
+    clearTimeout(lastTimer); const q = S.lastQ;
+    if (!q || q.length < 2) { S.lastRes = []; return; }
+    lastTimer = setTimeout(async () => { try { const d = await (await fetch("api/search?q=" + encodeURIComponent(q), { headers: tokenHeader() })).json(); if (S.lastQ === q) { S.lastRes = d.results || []; paintLastRes(); } } catch { /* offline */ } }, 300);
+  }
+  function paintLastRes() {
+    const box = $("#lastres"); if (!box) return;
+    box.innerHTML = (S.lastRes || []).slice(0, 6).map((x) => `<button class="pick" data-setlast="${x.id}" data-lt="${h(x.t)}" data-ly="${h(x.y)}" style="grid-template-columns:44px 1fr">${poster(x, 44)}<div><b>${h(x.t)}</b> <span class="muted">${h(x.y)}</span></div></button>`).join("");
+  }
+  const LANE = {
+    thread: ["Keep the thread", "Closest to it in theme and mood, in the same register, weighted by how much you'll like them."],
+    new: ["Same feeling, somewhere new", "Still close to it and just as paced, but from another country or decade."],
+    better: ["What it was reaching for, done better", "Near it in theme, but only films you're predicted to like a lot more."],
+    switch: ["Switch direction", "Little in common with it and a different register: faster or slower, other genres, still strong predictions."],
+    pace: ["A complete 180", "The opposite end of cinema in pace, style and genre, picked from the ones you're most likely to enjoy."],
+    similar: ["Tier 1 · Close in theme, style, pacing and tone", "The films nearest to it on every axis: what it's about, how it moves, how it feels and how it looks."],
+    flip: ["Tier 2 · A clear 180", "Flipped on its head: if it was slow these are fast, if it was heavy these are light, if it glowed amber these don't. Each says what it flips."],
+    inspired: ["Tier 3 · Inspired follow-ups", "Not obvious, but there's a real thread: the same people behind the camera, a rare motif, a film you loved that sits between them. Each has its own reason."],
+  };
+  const tellVal = (N, k) => N.tell?.[k] ?? (k === "overall" ? N.last?.rating : null);
+  function tellView(N) {
+    const L = N.last; const A = N.aspects || {}; const open = S.tellOpen || (!N.tell || !Object.keys(N.tell).length) && false;
+    const row = (k) => { const v = tellVal(N, k); return `<label class="tellrow"><span>${h(A[k])}</span><input type="range" min="0.5" max="5" step="0.5" data-tell="${k}" value="${v ?? 3}" ${v == null ? 'data-unset="1"' : ""}><b class="mono" data-tellv="${k}">${v == null ? "–" : fmt(v, 1) + "★"}</b></label>`; };
+    const done = N.tell && Object.keys(N.tell).some((k) => A[k]);
+    return `<details class="small tellmore" ${open ? "open" : ""}><summary>${done ? "How you felt about it (edit)" : "Tell me more: how did it land?"}</summary>
+      <p class="muted" style="margin:6px 0">Rate each part. Your overall enjoyment decides whether this list keeps the thread or changes direction; the rest pull picks toward what worked and away from what didn't. Very high or very low marks for the score or the leads also become Profile rules.</p>
+      ${["overall", "craft", "acting", "style", "plot", "score"].map(row).join("")}
+      <div class="row"><button class="btn primary" data-tellsave="${L.id}" data-tt="${h(L.t)}">Save and re-plan</button></div></details>`;
+  }
+  function afterView() {
+    if (!S.server) return "";
+    const N = S.nx; if (!N) { loadNext(false); return `<div class="panel small muted">Checking what you watched last…</div>`; }
+    if (N.error) return `<div class="panel small">${h(N.error)}</div>`;
+    const L = N.last; if (!L) return "";
+    const src = { Letterboxd: "from your Letterboxd diary", Plex: "from your Plex history", "this app": "you logged it here", you: "you set this", "your last export": "from your last Letterboxd export" }[L.source] || L.source;
+    let lanes = ""; let cur = null;
+    for (const it of N.items) {
+      if (it.lane !== cur) { cur = it.lane; lanes += `${lanes ? "</div>" : ""}<div class="section"><h3>${LANE[cur][0]}</h3><p class="small muted" style="margin:-6px 0 4px">${LANE[cur][1]}</p>`; }
+      const p = pred(it);
+      lanes += `<button class="pick" data-film="${it.id}">${poster(it, 64)}<div style="min-width:0"><div class="top"><b>${h(it.t)} <span class="muted">${h(it.y)}</span></b><span class="num">${fmt(p.mu, 1)}★</span></div>
+        <div class="sub small muted">${h([it.dir?.[0], it.c?.[0], it.rt ? it.rt + " min" : ""].filter(Boolean).join(" · "))} ${plexBtn(it.id, it.t, it.y)}</div>
+        ${strip(p.lo, p.hi, p.mu)}${it.lane === "inspired" ? `<p class="small inspired">${h(it.why[0])}</p>${it.why.length > 1 ? `<ul class="why-list">${it.why.slice(1).map((w) => `<li>${h(w)}</li>`).join("")}</ul>` : ""}`
+          : `<ul class="why-list">${it.why.map((w) => `<li>${h(w)}</li>`).join("")}</ul>${it.ov ? `<p class="small muted" style="margin:2px 0 0">${h(it.ov)}</p>` : ""}`}</div></button>`;
+    }
+    if (lanes) lanes += "</div>";
+    return `<section class="hero"><span class="eyebrow">You last watched · ${h(src)}${L.when ? " · " + h(L.when) : ""}</span><h1>After ${h(L.t)}</h1></section>
+      <div class="panel lastw"><div class="row">${poster(L, 56)}<div style="min-width:0"><b>${h(L.t)}</b> <span class="muted">${h(L.y || "")}</span><div class="small muted">${h([L.dir?.[0], L.c?.[0]].filter(Boolean).join(" · "))}${L.rating != null ? ` · you gave it ${fmt(L.rating, 1)}★` : ""}</div></div>
+        <span class="spacer"></span><button class="chip" data-nextrefresh style="border:0">Check again</button></div>
+        <details class="small" ${S.lastQ ? "open" : ""}><summary>Not what you watched last?</summary>
+          <input type="search" id="lastq" placeholder="Type the film you just watched" value="${h(S.lastQ || "")}" autocomplete="off"><div id="lastres" class="plain"></div>
+          ${L.source === "you" ? `<button class="btn ghost" data-clearlast>Go back to automatic (Letterboxd / Plex)</button>` : ""}</details>
+        ${tellView(N)}</div>
+      ${N.mode_text ? `<div class="panel small modetext"><b>${{ loved: "It landed", mixed: "Middling", missed: "It didn't land", unrated: "Not rated yet" }[N.mode] || ""}</b>${L.rating != null || N.tell?.overall != null ? ` · ${fmt(tellVal(N, "overall"), 1)}★ against your ${fmt(N.mean, 2)}★ average` : ""}. ${h(N.mode_text)}</div>` : ""}
+      ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${lanes}`;
+  }
+  document.addEventListener("input", (ev) => {
+    if (ev.target.id === "lastq") { S.lastQ = ev.target.value; lastSearch(); }
+    if (ev.target.dataset?.tell) { const el = ev.target; delete el.dataset.unset; const b = document.querySelector(`[data-tellv="${el.dataset.tell}"]`); if (b) b.textContent = fmt(Number(el.value), 1) + "★"; }
+  });
+  document.addEventListener("click", async (ev) => {
+    const el = ev.target.closest("[data-tellsave]"); if (!el) return;
+    ev.stopPropagation(); const aspects = {};
+    document.querySelectorAll("[data-tell]").forEach((r) => { if (!r.dataset.unset) aspects[r.dataset.tell] = Number(r.value); });
+    if (!Object.keys(aspects).length) return toast("Move at least one slider");
+    el.disabled = true; el.textContent = "Re-planning…";
+    try { const r = await fetch("api/next/tell", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: Number(el.dataset.tellsave), title: el.dataset.tt, aspects }) });
+      const d = await r.json(); if (!r.ok) { toast(d.error || "Couldn't save"); } else { S.nx = d; toast("Saved. Your next ten are re-planned."); loadTaste(); } }
+    catch { toast("Can't reach your PC"); }
+    render();
+  }, true);
+  document.addEventListener("click", (ev) => {
+    const el = ev.target.closest("[data-setlast],[data-clearlast],[data-nextrefresh]"); if (!el) return;
+    ev.stopPropagation();
+    if (el.dataset.setlast) return setLast({ tmdb_id: Number(el.dataset.setlast), title: el.dataset.lt, year: el.dataset.ly });
+    if (el.hasAttribute("data-clearlast")) return setLast({ clear: true });
+    S.nx = null; loadNext(true); render();
+  }, true);
   V.next = () => {
     const R = S.b.recent || {}; const st = R.streak; const films = R.films || [];
-    if (!films.length) return `<div class="panel">${h(R.note || "No recent analysis yet. Retrain to build it.")}</div>`;
+    if (!films.length) return `${afterView()}<div class="panel">${h(R.note || "No recent analysis yet. Retrain to build it.")}</div>`;
     const modeTxt = { hot: "Riding high", rough: "Rough patch", mixed: "Mixed run" }[st.mode];
     const bar = films.slice(0, st.window).slice().reverse().map((f) => `<i class="${f.r >= 3.5 ? "hi" : f.r <= 2.5 ? "lo" : "mid"}" title="${h(f.t)} ${f.r}★"><b style="height:${(f.r / 5) * 100}%"></b></i>`).join("");
     const sm = R.summary?.[S.win];
@@ -272,7 +420,7 @@
       return `<button class="log" data-rec="${f.id}" aria-expanded="${!!open}">${poster(f, 44)}<div style="min-width:0"><b>${h(f.t)}</b> <span class="muted small">${h(f.y)}</span><div class="small muted">${h(f.d)}${f.dir?.[0] ? " · " + h(f.dir[0]) : ""}</div></div>
         <div class="vs">${fmt(myRating(f.id) ?? f.r, 1)}★<small>pred ${fmt(f.pred, 1)} · <span class="verdict ${f.verdict}">${{ beat: "beat it", short: "fell short", close: "as expected" }[f.verdict]}</span></small></div></button>${open ? recentDetail(f) : ""}`;
     }).join("");
-    return `<section class="hero"><span class="eyebrow">Your streak · last ${st.window} films</span><h1>What to watch next</h1></section>
+    return `${afterView()}<div class="section"><h2>Your streak · last ${st.window} films</h2></div>
       <div class="panel stack"><div class="row"><span class="mode ${st.mode}">${modeTxt}</span><span class="small muted">last 5 avg ${fmt(st.last5, 1)}★ · ${st.high10} of 10 at 3.5★+ · ${st.low10} at 2.5★ or less${st.run >= 2 ? ` · ${st.run} in a row at 3.5★+` : ""}</span></div>
         <div class="streakbar" aria-label="Your last ${st.window} ratings, oldest to newest">${bar}</div>
         ${st.landing.length ? `<div class="small"><b>Landing:</b> <span class="chips">${st.landing.map((t) => `<span class="chip good">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}
@@ -299,10 +447,193 @@
       <button class="btn" data-film="${f.id}">Open, log again or write about it</button></div>`;
   }
 
+  // ---------------------------------------------------------------- DISCOVER hub
+  const traitLabel = (col) => (S.b.traits || []).find((t) => t.col === col)?.label;
+  function laneItems(list, n = 14, filt) {
+    const ex = excluded(), seen = new Set();
+    return (list || []).map((x) => POOL.get(x.id) ? { ...POOL.get(x.id), ...x } : x)
+      .filter((it) => it && !ex.has(it.id) && !seen.has(it.id) && seen.add(it.id) && (!filt || filt(it)))
+      .map((it) => ({ it, mu: pred(it).mu })).sort((a, b) => b.mu - a.mu).slice(0, n).map((x) => x.it);
+  }
+  function whyOf(it) {
+    const p = pred(it);
+    if (p.rules?.length) return p.rules[0].replace(/^[+−]\d\.\d★ your rule: /, "your rule: ");
+    if (it.reasons?.length) return it.reasons[0];
+    const l = it.like?.[0]; if (l) return `close to ${l.t}${l.r ? ` (you: ${fmt(l.r, 1)}★)` : ""}`;
+    const f = plainList(it.explain?.for, it)[0]; return f ? f[0] : "";
+  }
+  // the model's feature names, said the way a person would
+  function plain(x, it) {
+    const L = x.label, pos = x.v > 0, fd = S.b.films[it.id] || {};
+    if (/curvature|crowd tagging/i.test(L)) return null;
+    let m;
+    if (L.startsWith("Runtime (capped")) return pos ? `its length${fd.rt ? ` (${fd.rt} min)` : ""} suits you` : `its length${fd.rt ? ` (${fd.rt} min)` : ""} counts against it`;
+    if (L === "Runtime over 150 min") return pos ? "long films (150+ min) tend to land for you" : "you're harder on films over 150 minutes";
+    if (L === "Runtime under 90 min") return pos ? "short films tend to land for you" : "you're harder on films under 90 minutes";
+    if (L === "Release year") return `${pos ? "its era" : "its era counts against it"}${it.y ? ` (${String(it.y).slice(0, 3)}0s)` : ""}${pos ? " suits you" : ""}`;
+    if (L.startsWith("TMDB vote count")) return pos ? "how widely seen it is fits what you like" : "it's more (or less) mainstream than you tend to like";
+    if (L === "TMDB average rating") return pos ? "the crowd rates it highly, and you usually agree" : "the crowd rates it lower";
+    if (L === "Synopsis themes") return pos ? "its story's themes match films you love" : "its story's themes match films you didn't like";
+    if ((m = L.match(/^Original language: (.+)/))) return `in ${m[1]}`;
+    if ((m = L.match(/^Keyword: (.+)/))) return `${pos ? "about" : "about"} ${m[1]}`;
+    if ((m = L.match(/^Country: (.+)/))) return `from ${m[1]}`;
+    if ((m = L.match(/^Studio: (.+)/))) return `made at ${m[1]}`;
+    if ((m = L.match(/^(Director|Writer|Composer|Editor|Cinematographer|Actor|Sound): (.+)/))) return `${{ Director: "directed by", Writer: "written by", Composer: "music by", Editor: "edited by", Cinematographer: "shot by", Actor: "with", Sound: "sound by" }[m[1]]} ${m[2]}${pos ? ", whose work you rate highly" : ""}`;
+    return L.toLowerCase();
+  }
+  const plainList = (xs, it) => (xs || []).map((x) => [plain(x, it), x.v]).filter(([t]) => t);
+  function hubCard(it, why) {
+    const p = pred(it); why = why ?? whyOf(it);
+    return `<button class="hubcard" data-film="${it.id}">${poster(it, 0, "w154")}<span class="t">${h(it.t)} <span class="muted">${h(it.y || "")}</span></span>
+      <span class="r">${fmt(p.mu, 1)}★${p.rule ? ` <span class="${p.rule > 0 ? "good" : "bad"}">${sgn(p.rule, 1)}</span>` : ""}</span>${why ? `<span class="w">${h(why)}</span>` : ""}${plexBtn(it.id, it.t, it.y)}</button>`;
+  }
+  const countryName = (c) => (S.b.traits || []).find((t) => t.col === "country:" + c)?.label || c;
+  function hubLanes() {
+    const f = S.b.feed || {}, P = S.b.pantheon || {}, PR = S.b.profile || {}, C = S.b.classics || {};
+    const L = [];
+    const homeC = new Set((S.b.traits || []).filter((t) => t.kind === "Country" && t.n >= 40).map((t) => t.col.slice(8)));
+    const cOf = (it) => S.b.films[it.id]?.c?.[0];
+    L.push({ k: "best", title: "Best for you right now", blurb: "Highest predicted rating from everything you've rated, after your Profile rules. One film per director.", items: laneItems(f.best) });
+    if (P.from_pantheon?.length) L.push({ k: "pantheon", title: "From your pantheon", blurb: "Unseen films by the filmmakers you named, best predicted first.", items: laneItems(P.from_pantheon) });
+    (PR.defining || []).filter((d) => d.next?.length).slice(0, 3).forEach((d) => L.push({ trait: d.col, title: `Because ${d.label.toLowerCase()} works on you`, blurb: `Films with it average ${fmt(d.avg, 2)}★ from you over ${d.n} films (${sgn(d.effect)}★ after accounting for everything else). Unseen ones:`, items: laneItems(d.next), why: () => d.label }));
+    if (P.kindred?.length) L.push({ k: "kindred", title: "Kindred spirits", blurb: "Filmmakers outside your list whose work sits closest to your pantheon.", items: laneItems(P.kindred) });
+    const far = laneItems([...(f.best || []), ...(f.discovery || []), ...(f.safe || [])], 14, (it) => cOf(it) && !homeC.has(cOf(it)));
+    if (far.length >= 4) L.push({ title: "Far from home", blurb: "Strong predictions from countries you've barely explored yet.", items: far, why: (it) => `${countryName(cOf(it))} · ${whyOf(it)}` });
+    L.push({ k: "discovery", title: "Off your usual map", blurb: "Predicted above your recent average and unlike most of what you've seen.", items: laneItems(f.discovery) });
+    L.push({ k: "safe", title: "Safe bets", blurb: "Prediction minus half the uncertainty: the fewest duds in testing.", items: laneItems(f.safe) });
+    if (f.your_watchlist?.length) L.push({ k: "lbwl", title: "Already on your Letterboxd watchlist", blurb: "Films you saved, ranked by how much you're likely to like them.", items: laneItems(f.your_watchlist) });
+    const gw = (C.items || []).filter((i) => i.path === "gateway");
+    if (gw.length) L.push({ k: "classics", title: "Classics, gently", blurb: "Older films with a bridge from something you already loved.", items: laneItems(gw), why: (it) => it.bridges?.[0] ? `if ${it.bridges[0].t} worked` : "" });
+    if (f.experiments?.length) L.push({ k: "experiments", title: "Settle a question", blurb: "Each one tests an open question about your taste; rating it teaches the model the most.", items: laneItems(f.experiments, 10), why: (it) => it.hypothesis?.statement || whyOf(it) });
+    return L.filter((l) => l.items.length);
+  }
+  function tonight() {
+    const f = S.b.feed || {}; const pool = laneItems([...(f.best || []), ...(S.b.pantheon?.from_pantheon || []), ...(f.discovery || [])], 40);
+    const out = []; const cs = new Set(), ds = new Set();
+    for (const it of pool) { const c = S.b.films[it.id]?.c?.[0] || "?", d = String(it.y || "").slice(0, 3);
+      if (out.length && (cs.has(c) || ds.has(d))) continue; out.push(it); cs.add(c); ds.add(d); if (out.length === 3) break; }
+    return out;
+  }
+  function bigPick(it, k) {
+    const p = pred(it); const ex = it.explain || { for: [], against: [] }; const fd = S.b.films[it.id] || {};
+    return `<div class="panel bigpick"><button class="row" data-film="${it.id}" style="background:none;border:0;padding:0;text-align:left;width:100%;align-items:flex-start">${poster(it, 92, "w342")}
+      <div style="min-width:0;flex:1"><span class="eyebrow">${["Top pick", "Something else", "A wild card"][k]}</span><h3 style="margin:2px 0">${h(it.t)} <span class="muted">${h(it.y || "")}</span></h3>
+        <div class="small muted">${h([fd.crew?.director?.[0] || it.dir?.[0], fd.c?.map(countryName)[0], fd.rt ? fd.rt + " min" : ""].filter(Boolean).join(" · "))}</div>
+        <div class="bigpred"><b>${fmt(p.mu, 1)}★</b><span class="mono small">80% range ${fmt(p.lo, 1)}–${fmt(p.hi, 1)}</span></div>${strip(p.lo, p.hi, p.mu)}</div></button>
+      <ul class="why-list">${[...plainList(ex.for, it).slice(0, 3).map(([t, v]) => `${t} (${sgn(v)}★)`), ...(p.rules || []), ...(it.like?.length ? [`close in theme to ${it.like.slice(0, 2).map((l) => l.t).join(" and ")}, which you loved`] : [])].map((x) => `<li>${h(x)}</li>`).join("")}
+        ${plainList(ex.against, it).slice(0, 1).map(([t, v]) => `<li class="bad">against it: ${h(t)} (${sgn(v)}★)</li>`).join("")}</ul>
+      ${fd.ov ? `<p class="small muted" style="margin:0">${h(fd.ov)}</p>` : ""}<div class="row">${plexBtn(it.id, it.t, it.y)}</div></div>`;
+  }
+
+  // ---------------------------------------------------------------- PROFILE: what the model believes, and your controls
+  const WEIGHTS = [[-3, "Never"], [-2, "Much less"], [-1, "Less"], [1, "More"], [2, "Much more"]];
+  function controlsView() {
+    if (!S.server) return `<div class="panel small muted">Open the app through your PC to edit your taste.</div>`;
+    const T = S.T; if (!T) { loadTaste().then(render); return `<div class="panel small muted">Loading your rules…</div>`; }
+    const hits = T.hits || {}; const nAdj = Object.keys(T.adj || {}).length;
+    return `<div class="section"><h2>Tell it what you want</h2>
+      <p class="lede small">Write it the way you'd say it. It turns your words into rules on genres, countries, decades, length, moods and people, and every list (Next, Discover, Plex autopilot) shifts straight away.</p>
+      <div class="panel stack"><textarea id="tastetext" rows="3" placeholder="e.g. more Iranian and Taiwanese cinema, less true-crime thrillers, never anything over 3 hours, I love Béla Tarr"></textarea>
+        <div class="row"><button class="btn primary" data-tastetext>Apply</button><span class="chips">${["more slow cinema from the 60s", "less superhero and action", "never horror", "more films under 100 minutes", "I love Apichatpong Weerasethakul"].map((x) => `<button class="chip" data-ex="${h(x)}" style="border:0">${h(x)}</button>`).join("")}</span></div>
+        ${S.lastAdded ? `<div class="small">${S.lastAdded.length ? "Understood: " + S.lastAdded.map((r) => `<b>${r.w > 0 ? "more" : r.w <= -3 ? "never" : "less"} ${h(r.label)}</b>`).join(", ") : "I kept that as a note but couldn't match it to anything I can measure. Try naming a genre, country, decade, length, mood or person."}</div>` : ""}</div></div>
+      <div class="section"><div class="row"><h2>Your rules</h2><span class="spacer"></span>${T.rules.length || T.bad.length ? `<button class="chip" data-tastereset style="border:0">Reset all</button>` : ""}</div>
+        <p class="lede small">${T.rules.length ? `${T.rules.length} rule${T.rules.length > 1 ? "s" : ""} on top of the model, moving ${nAdj.toLocaleString()} of your unseen films. Each step is ±0.3★; "Never" removes them.` : "None yet. Add some above, tap More or Less anywhere in For Me, or flag a bad suggestion from any film."}</p>
+        <div class="plain">${T.rules.map((r) => `<div class="rulerow"><div style="min-width:0"><b>${h(r.label)}</b> <span class="small muted">${h(r.key.split(":")[0])} · ${hits[r.id] ?? 0} films · ${h(r.src)}</span>${r.why ? `<div class="small muted">“${h(r.why)}”</div>` : ""}</div>
+          <div class="seg">${WEIGHTS.map(([w, l]) => `<button data-wrule="${r.id}" data-w="${w}" aria-pressed="${r.w === w}">${l}</button>`).join("")}</div><button class="chip" data-rmrule="${r.id}" aria-label="Remove rule" style="border:0">×</button></div>`).join("")}</div></div>
+      ${T.bad.length ? `<div class="section"><h2>Bad suggestions you flagged</h2><div class="plain">${T.bad.map((b) => `<div class="rulerow"><div><b>${h(b.t)}</b>${b.blamed?.length ? ` <span class="small muted">blamed: ${h(b.blamed.join(", "))}</span>` : ""}${b.why ? `<div class="small muted">“${h(b.why)}”</div>` : ""}</div><span></span><button class="chip" data-unbad="${b.id}" style="border:0">Undo</button></div>`).join("")}</div></div>` : ""}
+      ${T.notes?.length ? `<details class="panel small"><summary>Everything you've told it (${T.notes.length})</summary>${T.notes.map((n) => `<p style="margin:8px 0 0">“${h(n.text)}” <span class="muted">→ ${n.rules.length ? h(n.rules.join(", ")) : "kept as a note"}</span></p>`).join("")}</details>` : ""}`;
+  }
+  function beliefRow(d, kind) {
+    const key = d.col.startsWith("lang:") || d.col.startsWith("concept:") || /^(kw|genre|country|decade):/.test(d.col) ? d.col : null;
+    const fix = kind === "def" ? -(d.effect > 0.4 ? 2 : 1) : (d.effect < -0.4 ? 2 : 1); const r = key && ruleOf(key);
+    return `<div class="panel stack"><div class="row"><button data-trait="${h(d.col)}" style="background:none;border:0;padding:0;text-align:left"><b>${h(d.label)}</b></button>${tier(d.tier)}<span class="spacer"></span><span class="num" style="color:${d.effect >= 0 ? "var(--accent)" : "var(--bad)"}">${sgn(d.effect)}★</span></div>
+      <span class="small muted">${d.n} films · you average ${fmt(d.avg, 2)}★ with it</span>${reel(d.films.slice(0, 8))}
+      ${key && S.server ? `<div class="row small"><span class="muted">${r ? `Your rule: ${r.w > 0 ? "more" : r.w <= -3 ? "never" : "less"}` : "Is that right?"}</span><span class="spacer"></span>${ruleBtns(key, d.label)}<span class="rb" role="button" tabindex="0" data-rule="${h(key)}" data-rl="${h(d.label)}" data-rw="${fix}">Not me</span></div>` : ""}</div>`;
+  }
+
+  // ---------------------------------------------------------------- FOR ME: your people, themes, looks, places and eras
+  const FM = [
+    ["directors", "Directors", "role", "director"], ["composers", "Composers", "role", "composer"], ["actors", "Actors", "role", "cast"],
+    ["dop", "Cinematographers", "role", "dop"], ["editors", "Editors", "role", "editor"], ["writers", "Writers", "people", "writer"],
+    ["themes", "Themes & moods", "traits", "Theme,Atmosphere,Intensity"], ["form", "Form & style", "traits", "Form"], ["motifs", "Motifs", "traits", "Keyword"],
+    ["palettes", "Colour palettes", "pal"], ["genres", "Genres", "traits", "Genre"], ["countries", "Countries", "traits", "Country"], ["eras", "Eras", "traits", "Era"],
+    ["pantheon", "Your pantheon", "taste", "pantheon"], ["top25", "Your top 25", "chart"], ["fives", "Five-star halls", "stars"],
+    ["lenses", "What drives your ratings", "taste", "lenses"], ["negative", "Dislikes & contradictions", "taste", "negative"], ["reviews", "Your words", "taste", "reviews"],
+    ["ambition", "Experimental films", "taste", "ambition"], ["drift", "How your taste moved", "taste", "drift"], ["hypotheses", "Open questions", "taste", "hypotheses"],
+  ];
+  const traitsOf = (kinds) => (S.b.traits || []).filter((t) => kinds.split(",").includes(t.kind));
+  const bestTrait = (kinds, minN = 8) => traitsOf(kinds).filter((t) => t.n >= minN).sort((a, b) => (b.effect ?? b.diff * 0.5) - (a.effect ?? a.diff * 0.5))[0];
+  let palTimer = null;
+  async function loadPal() {
+    clearTimeout(palTimer); if (!S.server) return;
+    try { const r = await fetch("api/forme/palettes", { cache: "no-store", headers: tokenHeader() }); S.pal = await r.json(); } catch { S.pal = { error: "Can't reach your PC" }; }
+    if (S.pal?.progress?.running) palTimer = setTimeout(loadPal, 5000);
+    if (S.tab === "forme") render();
+  }
+  const sw = (cols) => `<span class="sw">${(cols || []).filter((c) => /^#[0-9a-f]{6}$/i.test(c)).map((c) => `<i style="background:${c}"></i>`).join("")}</span>`;
+  function topCards() {
+    const F = S.b.favorites || {}; const cards = [];
+    const role = (r, label, fm) => { const x = F.roles?.[r]?.rows?.[0]; if (x) cards.push([fm, label, x.name, `${fmt(x.mean, 2)}★ over ${x.n} films`]); };
+    role("director", "Director", "directors"); role("composer", "Composer", "composers"); role("cast", "Actor", "actors"); role("dop", "Cinematographer", "dop"); role("editor", "Editor", "editors");
+    const tr = (kinds, label, fm, n) => { const t = bestTrait(kinds, n); if (t) cards.push([fm, label, t.label, `${fmt(t.avg, 2)}★ over ${t.n} films`]); };
+    tr("Theme,Atmosphere,Intensity", "Theme", "themes"); tr("Form", "Style", "form"); tr("Genre", "Genre", "genres", 15); tr("Country", "Country", "countries", 10); tr("Era", "Era", "eras", 15);
+    const pal = S.pal?.palettes?.[0]; if (pal) cards.push(["palettes", "Palette", pal.name, `${fmt(pal.avg, 2)}★ over ${pal.n} films`, pal.swatch]);
+    return cards.map(([fm, label, name, sub, swc]) => `<button class="fmtop" data-fm="${fm}" aria-pressed="${S.fm === fm}"><span class="eyebrow">Top ${h(label.toLowerCase())}</span><b>${h(name)}</b>${swc ? sw(swc) : ""}<span class="small muted">${h(sub)}</span></button>`).join("");
+  }
+  function traitList(kinds) {
+    const low = S.favDir === "low"; let rows = traitsOf(kinds).filter((t) => t.n >= 4);
+    rows.sort((a, b) => (low ? 1 : -1) * ((a.effect ?? a.diff * 0.5) - (b.effect ?? b.diff * 0.5)));
+    const key = "tl:" + kinds + S.favDir, n = lim(key, 30);
+    return `<div class="row">${seg("favdir", [["top", "Most loved"], ["low", "Least liked"]], S.favDir)}</div>
+      <p class="lede small">How you rate films with each one against your overall average. Tap a name for your best and worst with it and unseen films that have it. More and Less steer every list.</p>
+      <div class="plain">${rows.slice(0, n).map((t) => `<div class="trow"><button data-trait="${h(t.col)}" class="nm" style="background:none;border:0;padding:0;text-align:left;min-width:0"><b>${h(t.label)}</b><span class="small muted">${t.n} films · avg ${fmt(t.avg, 2)}★${t.status === "robust" ? " · confirmed" : ""}</span></button>
+        <div class="diffbar"><i class="${t.diff >= 0 ? "p" : "n"}" style="width:${Math.min(50, Math.abs(t.diff) * 40)}%"></i></div><span class="num">${sgn(t.diff, 2)}</span>${ruleBtns(t.col, t.label)}</div>`).join("")}</div>${moreBtn(key, Math.min(n, rows.length), rows.length, 30)}`;
+  }
+  function peopleList(role) {
+    let rows = S.b.people[role] || []; const q = S.q.toLowerCase(); if (q) rows = rows.filter((r) => r.name.toLowerCase().includes(q));
+    const key = `pl:${role}:${q}`;
+    return `<input type="search" id="pq" placeholder="Filter by name" value="${h(S.q)}" autocomplete="off"><div class="plain">${rows.slice(0, lim(key, 40)).map((r) => { const open = S.open[`${role}:${r.id}`];
+      return `<button class="person" data-person="${r.id}" data-prole="${role}" aria-expanded="${!!open}"><div class="nm"><b>${h(r.name)}</b><span>${r.n} films · avg ${fmt(r.mean, 2)}★ · ${sgn(r.effect)} vs your baseline</span></div>${ruleBtns("person:" + r.name, r.name)}</button>${open ? personDetail(r) : ""}`; }).join("")}</div>${moreBtn(key, Math.min(rows.length, lim(key, 40)), rows.length, 40)}`;
+  }
+  function palettesView() {
+    if (!S.server) return `<div class="panel small muted">Colour palettes are read on your PC. Open the app through it.</div>`;
+    const P = S.pal; if (!P) { loadPal(); return `<div class="panel small muted">Reading your films' colours…</div>`; }
+    if (P.error) return `<div class="panel small">${h(P.error)}</div>`;
+    const pr = P.progress || {};
+    return `<p class="lede small">Each film's look, read from a still: its five main colours and its light. Films are grouped into palette families, ranked by how much more (or less) you like them than your ${fmt(P.mean, 2)}★ average.</p>
+      ${pr.running ? `<div class="panel small">Reading stills: ${pr.done} of ${pr.total}…</div>` : ""}
+      ${(P.palettes || []).map((p) => { const open = S.open["pal:" + p.key];
+        return `<div class="panel stack palcard"><button class="row" data-pal="${p.key}" aria-expanded="${!!open}" style="background:none;border:0;padding:0;text-align:left;width:100%"><div style="min-width:0;flex:1"><b>${h(p.name)}</b><div class="small muted">${h(p.blurb)}</div></div><span class="num" style="color:${p.diff >= 0 ? "var(--accent)" : "var(--bad)"}">${sgn(p.diff, 2)}★</span></button>
+          <div class="palbar">${p.films.slice(0, 18).map((f) => `<i style="background:${/^#[0-9a-f]{6}$/i.test(f.sw[0]) ? f.sw[0] : "transparent"}" title="${h(f.t)}"></i>`).join("")}</div>
+          <span class="small muted">${p.n} films you've rated (${pct(p.share)} of them) · avg ${fmt(p.avg, 2)}★ · ${p.fives} at five stars</span>
+          ${open ? `<span class="eyebrow">Your best in this palette</span><div class="reel">${p.films.slice(0, 16).map((f) => `<button class="mini" data-film="${f.id}">${poster(f, 84)}${sw(f.sw)}<span class="t">${h(f.t)}</span><span class="r">${fmt(f.r, 1)}★</span></button>`).join("")}</div>
+            ${p.unseen.length ? `<span class="eyebrow">Unseen, in this palette</span><div class="reel">${laneItems(p.unseen, 16).map((f) => `<button class="mini" data-film="${f.id}">${poster(f, 84)}${sw(f.sw)}<span class="t">${h(f.t)}</span><span class="r">${fmt(pred(f).mu, 1)}★</span></button>`).join("")}</div>` : ""}` : ""}</div>`; }).join("")}
+      <p class="small muted">Read from ${(P.n_read || 0).toLocaleString()} film stills (TMDB backdrops). Black bars are ignored.</p>`;
+  }
+  V.forme = () => {
+    const F = S.b.favorites || {}; const cur = FM.find((x) => x[0] === S.fm) || FM[0];
+    if (!S.pal && S.server) loadPal();
+    let body = "";
+    if (cur[2] === "role") body = F.roles?.[cur[3]] ? favPeople(F, cur[3]) : peopleList(cur[3]);
+    else if (cur[2] === "people") body = peopleList(cur[3]);
+    else if (cur[2] === "traits") body = traitList(cur[3]);
+    else if (cur[2] === "pal") body = palettesView();
+    else if (cur[2] === "chart") body = favChart(F);
+    else if (cur[2] === "stars") body = favStars(F);
+    else if (cur[2] === "taste") { S.taste = cur[3]; S.tasteBare = true; body = V.taste(); S.tasteBare = false; }
+    const P = S.b.profile || {}; const d = (P.defining || []).slice(0, 3).map((x) => x.label.toLowerCase());
+    const dir = F.roles?.director?.rows?.slice(0, 3).map((r) => r.name) || [];
+    return `<section class="hero"><span class="eyebrow">For me</span><h1>What you love, and who makes it</h1>
+        <p class="lede">${d.length ? `You're pulled toward ${h(d.join(", "))}` : ""}${dir.length ? `, and nobody lands for you like ${h(dir.join(", "))}` : ""}. Tap anything to see the films behind it; More and Less steer what gets recommended and added to Plex.</p></section>
+      <div class="fmtops">${topCards()}</div>
+      <div class="fmmenu" role="tablist">${FM.map(([k, l]) => `<button data-fm="${k}" aria-pressed="${S.fm === k}">${h(l)}</button>`).join("")}</div>
+      <div class="section"><h2>${h(cur[1])}</h2>${body}</div>`;
+  };
+
   // ---------------------------------------------------------------- DISCOVER
   V.discover = () => {
     const P = S.b.pantheon || {}, f = S.b.feed, C = S.b.classics || {};
-    const modes = [["pantheon", "Your pantheon"], ["kindred", "Kindred spirits"], ["best", "Best for you"], ["safe", "Safe bets"], ["discovery", "Discovery"], ["classics", "Classics"], ["experiments", "Experiments"], ["auto", "Watchlist"], ["lbwl", "Letterboxd watchlist"]];
+    const modes = [["hub", "For you"], ["pantheon", "Your pantheon"], ["kindred", "Kindred spirits"], ["best", "Best for you"], ["safe", "Safe bets"], ["discovery", "Discovery"], ["classics", "Classics"], ["experiments", "Experiments"], ["auto", "Watchlist"], ["lbwl", "Letterboxd watchlist"]];
     const blurb = {
       pantheon: "Unseen features by the filmmakers you named, best predicted first, one film per director.",
       kindred: "Filmmakers outside your list whose body of work sits closest to your pantheon. The reason names who they're kin to.",
@@ -313,6 +644,7 @@
       auto: "Rebuilt every retrain from the lists above.", lbwl: "Films you saved on Letterboxd, ranked by prediction.",
     }[S.disc] || "";
     let body = "";
+    if (S.disc === "hub") return discoverHub();
     if (S.disc === "pantheon") body = pickList(P.from_pantheon || []);
     else if (S.disc === "kindred") body = pickList(P.kindred || []);
     else if (S.disc === "classics") body = classicsView(C);
@@ -324,6 +656,19 @@
       ${S.q.length >= 2 ? searchResults() : ""}
       <div class="section">${seg("disc", modes, S.disc)}${blurb ? `<p class="lede small">${blurb}</p>` : ""}${body}</div>`;
   };
+  function discoverHub() {
+    const modes = [["hub", "For you"], ["pantheon", "Your pantheon"], ["kindred", "Kindred spirits"], ["best", "Best for you"], ["safe", "Safe bets"], ["discovery", "Discovery"], ["classics", "Classics"], ["experiments", "Experiments"], ["auto", "Watchlist"], ["lbwl", "Letterboxd watchlist"]];
+    const nRules = S.T?.rules?.length || 0; const lanes = hubLanes(); const t3 = tonight();
+    return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
+        <p class="lede small">Ranked by how much you'll like it, learned from ${S.b.rated.length.toLocaleString()} of your ratings${nRules ? `, then shifted by your ${nRules} Profile rule${nRules > 1 ? "s" : ""}` : ""}. Every film says why it's here.</p></section>
+      <input type="search" id="q" placeholder="Search any film to log or look up" value="${h(S.q)}" autocomplete="off">
+      ${S.q.length >= 2 ? searchResults() : ""}
+      ${seg("disc", modes, S.disc)}
+      ${t3.length ? `<div class="section"><h2>Tonight, start here</h2><p class="lede small">Your three strongest predictions from different countries and decades, with the full reasoning.</p>${t3.map(bigPick).join("")}</div>` : ""}
+      ${lanes.map((L) => `<div class="section hublane"><div class="row"><h2>${h(L.title)}</h2><span class="spacer"></span>${L.k ? `<button class="chip" data-disc="${L.k}" style="border:0">See all</button>` : L.trait ? `<button class="chip" data-trait="${h(L.trait)}" style="border:0">More</button>` : ""}</div>
+        <p class="lede small">${h(L.blurb)}</p><div class="reel hubreel">${L.items.map((it) => hubCard(it, L.why ? L.why(it) : undefined)).join("")}</div></div>`).join("")}
+      <details class="panel small"><summary>How Discover decides</summary><p style="margin:8px 0 0">Every unseen film gets a predicted rating from a model trained on your Letterboxd ratings (themes, moods, form, people, era, country and how the crowd rated it), with an 80% range. Lists keep one film per director so no one filmmaker floods them. Your Profile rules then add or subtract stars, and anything you flagged as a bad suggestion is gone everywhere. Change the model's mind in <b>Profile</b>; explore what it has learned in <b>For Me</b>.</p></details>`;
+  }
   function searchResults() {
     const q = S.q.toLowerCase(), seen = [], pool = [];
     for (const r of S.b.rated) if (r.t.toLowerCase().includes(q) && seen.length < 12) seen.push(r);
@@ -462,7 +807,9 @@
       <ul class="why-list">${r.why.map((x) => `<li>${h(x)}</li>`).join("")}</ul>
       ${r.quote ? `<div class="stack" style="gap:4px"><p class="big-quote">“${h(r.quote.q)}”</p><button class="small muted" data-film="${r.quote.id}" style="background:none;border:0;text-align:left;padding:0 0 0 15px">${h(RATED.get(r.quote.id)?.t || "")}</button></div>` : ""}
       ${r.partners?.length ? `<div class="chips">${r.partners.map((p) => `<span class="chip">with ${h(p.name)} · ${p.n} films · ${fmt(p.avg, 1)}★</span>`).join("")}</div>` : ""}
-      <span class="eyebrow">Every film, your rating</span>${reel(films)}</div>`;
+      <span class="eyebrow">Every film, your rating</span>${reel(films)}
+      ${(() => { const pr = (S.b.people[role] || []).find((x) => x.id === r.id); return pr?.unseen?.length ? `<span class="eyebrow">Unseen, predicted for you</span>${reel(laneItems(pr.unseen, 16), (x) => `<span class="small muted">${fmt(pred(x).mu, 1)}★</span>`)}` : ""; })()}
+      ${S.server ? `<div class="row small"><span class="muted">Recommend more or less of ${h(r.name)}:</span>${ruleBtns("person:" + r.name, r.name)}</div>` : ""}</div>`;
   }
 
   // ---------------------------------------------------------------- PROFILE
@@ -471,14 +818,14 @@
     return `<section class="hero"><span class="eyebrow">${h(S.b.meta.user)}</span><h1>Who you are as a viewer</h1>
         <p class="lede">${st.n.toLocaleString()} films, ${st.fives} at five stars. You rate ${pct(st.share4)} of what you watch 4★ or higher. Beyond the US you watch most from ${h(st.top_countries.join(", "))}.</p></section>
       ${P.favorites.length ? `<div class="section"><h2>Your four</h2>${reel(P.favorites)}</div>` : ""}
-      <div class="section"><h2>What defines your taste</h2><p class="lede small">The traits that lift your ratings most, after accounting for everything else. Tap one to explore it.</p>
-        ${P.defining.map((d) => `<div class="panel stack"><button class="row" data-trait="${h(d.col)}" style="background:none;border:0;padding:0;text-align:left;width:100%"><h3 style="font-size:18px">${h(d.label)}</h3>${tier(d.tier)}<span class="spacer"></span><span class="num" style="color:var(--accent)">${sgn(d.effect)}★</span></button>
-          <span class="small muted">${d.n} films · your average ${fmt(d.avg, 2)}★</span>${reel(d.films.slice(0, 8))}${d.next.length ? `<span class="eyebrow">Unseen, with this</span>${reel(d.next, (x) => `<span class="small muted">${fmt(x.mu, 1)}★ pred</span>`)}` : ""}</div>`).join("")}</div>
-      ${P.trusted.length ? `<div class="section"><h2>Filmmakers you trust most</h2>${P.trusted.map((t) => `<div class="panel stack"><div class="row"><b>${h(t.name)}</b><span class="spacer"></span><span class="small muted">${t.n} films · ${fmt(t.mean, 2)}★</span></div>${reel(t.films)}</div>`).join("")}</div>` : ""}
-      ${PA.members?.length ? `<div class="section"><h2>Your pantheon</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="taste" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
+      ${controlsView()}
+      <div class="section"><h2>What it believes about you</h2><p class="lede small">Learned from your ratings: the traits that lift them most after accounting for everything else. If it's wrong, say so: <b>Not me</b> cancels it out, More and Less push it further.</p>
+        ${P.defining.map((d) => beliefRow(d, "def")).join("")}</div>
+      ${P.trusted.length ? `<div class="section"><h2>Filmmakers you trust most</h2>${P.trusted.map((t) => `<div class="panel stack"><div class="row"><b>${h(t.name)}</b><span class="spacer"></span><span class="small muted">${t.n} films · ${fmt(t.mean, 2)}★</span>${ruleBtns("person:" + t.name, t.name)}</div>${reel(t.films)}</div>`).join("")}</div>` : ""}
+      ${PA.members?.length ? `<div class="section"><h2>Your pantheon</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="forme" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
       ${P.fives.length ? `<div class="section"><h2>Recent five-star films</h2>${reel(P.fives.slice(0, 20))}</div>` : ""}
       ${P.words.length ? `<div class="section"><h2>In your own words</h2>${P.words.map((w) => `<div class="stack" style="gap:6px"><p class="big-quote">“${h(w.q)}”</p><button class="small muted" data-film="${w.id}" style="background:none;border:0;text-align:left;padding:0 0 0 15px">${h(w.t)} · ${fmt(w.r, 1)}★</button></div>`).join("")}</div>` : ""}
-      ${P.aversions.length ? `<div class="section"><h2>What doesn't work for you</h2>${P.aversions.map((a) => `<div class="panel stack"><button class="row" data-trait="${h(a.col)}" style="background:none;border:0;padding:0;text-align:left;width:100%"><b>${h(a.label)}</b><span class="spacer"></span><span class="num" style="color:var(--bad)">${sgn(a.effect)}★</span></button><span class="small muted">${a.n} films · your average ${fmt(a.avg, 2)}★</span>${reel(a.films)}</div>`).join("")}</div>` : ""}
+      ${P.aversions.length ? `<div class="section"><h2>What it thinks doesn't work for you</h2>${P.aversions.map((a) => beliefRow(a, "av")).join("")}</div>` : ""}
       <div class="section"><h2>Your scale</h2><div class="panel">${histogram(S.b.rated.map((r) => myRating(r.id) ?? r.r))}</div></div>`;
   };
 
@@ -526,6 +873,7 @@
       body = `<div class="section"><h2>Open questions about your taste</h2>${b.hypotheses.map((x) => { const tests = exps.filter((e) => e.hypothesis?.id === x.id);
         return `<div class="panel stack"><div class="row"><span class="status ${x.status}">${x.status}</span>${tier(x.tier)}</div><b>${h(x.statement)}</b><span class="small muted">Estimate ${sgn(x.effect)}★ [${sgn(x.ci[0])}, ${sgn(x.ci[1])}] from ${x.n} films.</span>${tests.length ? reel(tests) : ""}</div>`; }).join("")}</div>`;
     }
+    if (S.tasteBare) return body;
     return `<section class="hero"><span class="eyebrow">Taste</span><h1>Themes, styles &amp; your pantheon</h1></section>${seg("taste", tabs, S.taste)}${body}`;
   };
 
@@ -547,6 +895,79 @@
   const personDetail = (r) => `<div class="pdetail">${reel(r.films)}${r.unseen?.length ? `<h3>Unseen, predicted</h3>${reel(r.unseen, (x) => `<span class="small muted">${fmt(x.mu, 1)}★</span>`)}` : ""}</div>`;
 
   // ---------------------------------------------------------------- LAB
+  // ---------------------------------------------------------------- Plex health
+  let healthTimer = null;
+  async function refreshHealth() {
+    clearTimeout(healthTimer);
+    if (!S.server) return;
+    try {
+      const r = await fetch("api/plex/health", { cache: "no-store", headers: tokenHeader() });
+      S.health = r.ok ? await r.json() : { error: (await r.json().catch(() => ({}))).error || `HTTP ${r.status}` };
+    } catch { S.health = { error: "Can't reach your PC" }; }
+    if (!S.auto || Date.now() - (S.autoT || 0) > 60000) await refreshAuto(false);
+    if (S.tab === "health") { render(); healthTimer = setTimeout(refreshHealth, 15000); }
+  }
+  async function refreshAuto(paint = true) {
+    try { const r = await fetch("api/plex/autopilot", { cache: "no-store", headers: tokenHeader() }); if (r.ok) { S.auto = await r.json(); S.autoT = Date.now(); } } catch { /* offline */ }
+    if (paint && S.tab === "health") render();
+  }
+  async function autoPost(body) {
+    try { const r = await fetch("api/plex/autopilot", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify(body) });
+      const d = await r.json(); if (d.msg) toast(d.msg); else if (d.error) toast(d.error); } catch { toast("Can't reach your PC"); }
+    S.autoT = 0; return refreshAuto(true);
+  }
+  function autoView() {
+    const a = S.auto; if (!a) return "";
+    if (a.error) return `<div class="section"><h2>Autopilot</h2><div class="panel small">${h(a.error)}</div></div>`;
+    const s = a.settings, ago = (t) => { const m = Math.round((Date.now() / 1000 - t) / 60); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+    const num = (k, label, step, min, max) => `<label class="aset"><span class="small muted">${label}</span><input type="number" data-auto="${k}" value="${s[k]}" step="${step}" min="${min}" max="${max}"></label>`;
+    const st = { done: "in Plex", in_plex: "already in Plex", failed: "no release found", cancelled: "cancelled" };
+    return `<div class="section"><h2>Autopilot: builds your Plex for you</h2>
+      <div class="panel"><div class="row"><label class="row"><input type="checkbox" data-auto="enabled" ${s.enabled ? "checked" : ""}> <b>${s.enabled ? "On" : "Off"}</b></label>
+        <span class="small muted">${a.shelf ? `${a.shelf.waiting} waiting in Plex + ${a.shelf.coming} on the way, of ${s.shelf} · ${a.shelf.watched} watched · ` : ""}${a.free_gb != null ? Math.round(a.free_gb) + " GB free" : ""}${a.library_size ? ` · ${a.library_size.toLocaleString()} films in Plex` : ""}</span>
+        <button class="chip" data-autonow>Add the next one now</button></div>
+        <div class="row aset-row">${num("shelf", "keep waiting in Plex", 1, 0, 40)}${num("max_gb", "max GB per film", 5, 5, 120)}${num("min_free_gb", "keep free (GB)", 25, 20, 2000)}${num("min_stars", "quality floor (★)", 0.1, 2.5, 4.8)}
+          <label class="aset"><span class="small muted">variety ${Math.round(s.variety * 100)}%</span><input type="range" data-auto="variety" min="0" max="1" step="0.05" value="${s.variety}"></label></div>
+        ${a.last_msg ? `<p class="small muted">Last check${a.last_run ? " " + ago(a.last_run) : ""}: ${h(a.last_msg)}</p>` : ""}</div>
+      <h3 class="small muted">Up next</h3><div class="panel">${(a.plan || []).map((f, i) => `<div class="aplan"><span class="mono small muted">${i + 1}</span><div><b>${h(f.t)}</b> <span class="small muted">${h(f.y || "")}</span><div class="small muted">${h(f.why)}</div></div></div>`).join("") || `<p class="small muted">${a.plan ? "Nothing left above your quality floor." : "Waiting for your recommendations to finish building."}</p>`}</div>
+      ${(a.history || []).length ? `<h3 class="small muted">Added by autopilot</h3><div class="panel">${a.history.slice(0, 25).map((x) => `<div class="aplan"><span class="small muted">${ago(x.t)}</span><div><b>${h(x.title)}</b> <span class="small muted">${h(x.year || "")} · ${h(st[x.status] || (x.status ? x.status + (x.progress ? " " + Math.round(x.progress * 100) + "%" : "") : ""))}</span><div class="small muted">${h(x.why)}</div></div></div>`).join("")}</div>` : ""}</div>`;
+  }
+  document.addEventListener("change", (ev) => {
+    const el = ev.target.closest("[data-auto]"); if (!el) return;
+    const k = el.dataset.auto, v = el.type === "checkbox" ? el.checked : Number(el.value);
+    autoPost({ settings: { [k]: v } });
+  });
+  document.addEventListener("click", (ev) => { if (ev.target.closest("[data-autonow]")) autoPost({ add_now: true }); });
+  function spark(vals, max, label) {
+    const v = vals.map((x) => (x == null ? 0 : x)); if (!v.length) return "";
+    const W = 240, H = 40, m = Math.max(max || 0, ...v, 1);
+    const pts = v.map((x, i) => `${(i / Math.max(1, v.length - 1)) * W},${H - (x / m) * (H - 4) - 2}`).join(" ");
+    return `<div class="hspark"><span class="small muted">${h(label)}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>`;
+  }
+  V.health = () => {
+    const d = S.health;
+    if (!S.server) return `<section class="hero"><span class="eyebrow">Plex</span><h1>Server health</h1></section><div class="empty">Open the app from your PC or over Tailscale to see Plex health.</div>`;
+    if (!d) { refreshHealth(); return `<section class="hero"><span class="eyebrow">Plex</span><h1>Server health</h1></section><div class="empty">Checking Plex…</div>`; }
+    if (d.error && !d.now) return `<section class="hero"><span class="eyebrow">Plex</span><h1>Server health</h1></section><div class="empty">${h(d.error)}</div>`;
+    const n = d.now, pc = n.pc || {}, sv = n.server || {}, H = d.history || [];
+    const lvl = { bad: "Problem", warn: "Worth fixing", ok: "OK" };
+    const worst = d.findings.find((f) => f.level !== "ok");
+    const t = (s) => new Date(s * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+    const sess = (n.sessions || []).map((x) => `<div class="panel hsess"><b>${h(x.title)}</b> <span class="small muted">${h(x.user || "")} · ${h(x.player || x.platform || "")} · ${x.local ? "home network" : x.relayed ? "Plex Relay" : "remote"}</span>
+      <div class="small">${h(x.state || "")} · ${h({ directplay: "direct play", copy: "direct stream", transcode: "transcode" }[x.decision] || x.decision)}${x.speed != null ? ` at ${Number(x.speed).toFixed(1)}x` : ""}${x.hw ? " (GPU)" : x.decision === "transcode" ? " (CPU)" : ""} · source ${h(x.source.res || "?")} ${h(x.source.vcodec || "")} ${Math.round((x.source.bitrate_kbps || 0) / 100) / 10} Mbps${x.bandwidth_kbps ? ` · using ${Math.round(x.bandwidth_kbps / 100) / 10} Mbps` : ""}</div>
+      <div class="hbar"><i style="width:${Math.round((x.progress || 0) * 100)}%"></i></div></div>`).join("");
+    return `${S.noData ? `<div class="panel small muted">Your recommendations are still being built; the other tabs appear when that finishes.</div>` : ""}<section class="hero"><span class="eyebrow">Plex · checked every ${d.interval}s</span><h1>${worst ? (worst.level === "bad" ? "Needs attention" : "Running, with things to improve") : "All good"}</h1>
+        <p class="lede small">Plex ${h(sv.version || "?")} · ${sv.plex_pass ? "Plex Pass" : "no Plex Pass"} · Remote Access ${h(sv.remote_access || "?")} · ${h((sv.gpus || []).join(", "))}</p></section>
+      ${autoView()}
+      <div class="section"><h2>Right now</h2>
+        <div class="stats"><div class="stat"><b>${(n.sessions || []).length}</b><span>streams</span></div><div class="stat"><b>${pc.cpu_pct != null ? Math.round(pc.cpu_pct) + "%" : "–"}</b><span>CPU (Plex ${pc.plex_cpu_pct ?? "–"}%)</span></div><div class="stat"><b>${pc.net_out_mbps ?? "–"}</b><span>Mbps out</span></div><div class="stat"><b>${pc.mem_pct != null ? Math.round(pc.mem_pct) + "%" : "–"}</b><span>memory</span></div></div>
+        ${sess || `<div class="panel small muted">Nobody is watching right now.</div>`}</div>
+      <div class="section"><h2>Diagnosis</h2>${d.findings.map((f) => `<div class="panel hfind" data-lvl="${f.level}"><div class="row"><span class="hdot"></span><b>${h(f.title)}</b><span class="small muted">${lvl[f.level]}</span></div><p class="small">${h(f.why)}</p>${f.level !== "ok" ? `<p class="small"><b>Fix:</b> ${h(f.fix)}</p>` : ""}</div>`).join("")}</div>
+      <div class="section"><h2>Last hour</h2><div class="panel">${spark(H.map((x) => x.cpu), 100, "CPU %")}${spark(H.map((x) => x.net_out), 0, "Upload Mbps")}${spark(H.map((x) => x.disk_read), 0, "Disk read MB/s")}${spark(H.map((x) => x.streams), 0, "Streams")}</div></div>
+      <div class="section"><h2>Drives</h2><div class="panel small">${(pc.drives || []).map((x) => `<div class="row"><b>${h(x.drive)}</b><span>${x.free_gb} GB free of ${x.total_gb} (${x.free_pct}%)</span></div>`).join("")}</div></div>
+      <div class="section"><h2>Devices on Tailscale</h2><div class="panel small">${(n.tailscale || []).map((p) => `<div class="row"><b>${h(p.name)}</b><span>${p.online ? (p.direct ? "direct connection" : "via relay " + h(p.relay || "")) : "offline"}</span></div>`).join("") || "None"}</div></div>
+      <div class="section"><h2>Past lag and buffering</h2>${(d.incidents || []).length ? d.incidents.slice(0, 20).map((i) => `<div class="panel small"><b>${h(t(i.t))}</b>${i.findings.map((f) => `<p>${h(f.title)}. ${h(f.why)} <b>Fix:</b> ${h(f.fix)}</p>`).join("")}</div>`).join("") : `<div class="panel small muted">No buffering or slow transcodes recorded yet. Every one is logged here with its cause.</div>`}</div>`;
+  };
   V.lab = () => {
     const b = S.b, v = b.validation, L = b.ledger, t = v?.temporal, PA = b.pantheon?.accuracy;
     const R = v?.rolling; const ms = R ? Object.entries(R.mean_mae) : []; const best = Math.min(...ms.map(([, x]) => x));
@@ -598,7 +1019,7 @@
         <label class="toggle"><input type="checkbox" id="lrw" ${seen ? "checked" : ""}> Rewatch</label>
         <label for="lnote">Your thoughts (optional)<textarea id="lnote" placeholder="What worked, what didn't…"></textarea></label>
         <div class="row"><button class="btn primary" data-save="${id}">Save log</button><a class="linkbtn" href="https://letterboxd.com/tmdb/${id}/" target="_blank" rel="noopener">Open in Letterboxd ↗</a></div>
-        ${!seen ? `<div class="row"><button class="btn" data-act="want">Want to watch</button><button class="btn ghost" data-act="not_interested">Not interested</button></div><div class="row" id="reasons" hidden>${["Too slow", "Not my genre", "Seen enough like it", "Too violent", "Not available"].map((x) => `<button class="chip" data-reason="${h(x)}" style="border:0">${h(x)}</button>`).join("")}</div>` : ""}
+        ${!seen ? `<div class="row"><button class="btn" data-act="want">Want to watch</button><button class="btn ghost" data-act="not_interested">Not interested</button>${S.server ? `<button class="btn ghost" data-badopen>Bad suggestion…</button>` : ""}</div><div id="badbox" class="stack" hidden></div><div class="row" id="reasons" hidden>${["Too slow", "Not my genre", "Seen enough like it", "Too violent", "Not available"].map((x) => `<button class="chip" data-reason="${h(x)}" style="border:0">${h(x)}</button>`).join("")}</div>` : ""}
         ${myLogs.length ? `<div class="small muted">Logged in this app: ${myLogs.map((e) => `${h(e.date || e.ts.slice(0, 10))}${e.rating ? " " + fmt(e.rating, 1) + "★" : ""}${e.rewatch ? " (rewatch)" : ""}`).join(" · ")} <button class="chip" data-act="undo" style="border:0">Undo last</button></div>` : ""}</div>
       ${f ? `<div class="panel stack"><span class="eyebrow">Facts ${tier("T1")}</span><dl class="kv">${[["Director", crew.director], ["Writer", crew.writer], ["Cinematography", crew.dop], ["Editing", crew.editor], ["Music", crew.composer], ["Cast", f.cast], ["Genre", f.g]].filter(([, v]) => v?.length).map(([k, v]) => `<dt>${k}</dt><dd>${h(v.join(", "))}</dd>`).join("")}</dl>${f.ov ? `<p class="small" style="margin:0">${h(f.ov)}</p>` : ""}</div>
         ${f.concepts?.length ? `<div class="panel stack"><span class="eyebrow">Crowd-derived traits ${tier("T2d")}</span>${f.concepts.map((c) => `<div class="small"><b>${h(c.c)}</b> <span class="muted">from tags: ${h(c.ev.join(", "))}</span></div>`).join("")}</div>` : ""}` : ""}
@@ -614,6 +1035,7 @@
     if (!t) return toast("No detail for that one yet");
     const html = `<div class="grab"><button aria-label="Close" data-close></button></div><div class="stack"><span class="eyebrow">${h(t.kind)}</span><h2>${h(t.label)}</h2>
       <p class="small">${t.n} films · your average ${fmt(t.avg, 2)}★ (${sgn(t.diff, 2)} vs your overall)${t.effect != null ? ` · adjusted effect ${sgn(t.effect)}★ (${h(t.status)})` : ""}</p>
+      ${S.server ? `<div class="row small"><span class="muted">Recommend more or less of it:</span>${ruleBtns(t.col, t.label)}</div>` : ""}
       <span class="eyebrow">Your best with it</span>${reel(t.best)}${t.worst.length ? `<span class="eyebrow">…and the ones that didn't work</span>${reel(t.worst)}` : ""}
       ${t.next.length ? `<span class="eyebrow">Unseen, predicted for you</span>${reel(t.next, (x) => `<span class="small muted">${fmt(x.mu, 1)}★</span>`)}` : ""}</div>`;
     closeSheet(); const scrim = document.createElement("div"); scrim.className = "scrim"; scrim.dataset.close = "";
@@ -636,22 +1058,22 @@
   const TABS = [
     ["next", "Next", '<path d="M5 4l10 8-10 8z"/><path d="M19 5v14"/>'],
     ["discover", "Discover", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 5v4M12 5v4M17 5v4"/>'],
-    ["favorites", "Favorites", '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/>'],
+    ["forme", "For Me", '<path d="M12 20.5s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10.2-7.5 10.2z"/>'],
     ["profile", "Profile", '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>'],
-    ["taste", "Taste", '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'],
-    ["directors", "Directors", '<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-6 7-6s7 2 7 6M17 4l4 4-4 4"/>'],
   ];
   function render() {
     const m = $("main"), y = window.scrollY;
+    if (["favorites", "taste", "directors"].includes(S.tab)) S.tab = "forme";   // folded into For Me
     if (!V[S.tab]) S.tab = "next";
+    if (!S.b) S.tab = "health";       // recommendations not built yet: Plex health still works
     m.innerHTML = V[S.tab]();
     const tabsHtml = TABS.map(([k, l, ic]) => `<button data-tab="${k}" aria-current="${S.tab === k ? "page" : "false"}"><svg viewBox="0 0 24 24" aria-hidden="true">${ic}</svg>${l}</button>`).join("");
     if ($(".tabs").innerHTML !== tabsHtml) $(".tabs").innerHTML = tabsHtml;
-    $(".edge").textContent = `${S.b.meta.n_pool.toLocaleString()} unseen · ${S.b.meta.version.slice(0, 8)}`;
-    const lb = $(".labbtn"); if (lb) lb.setAttribute("aria-current", S.tab === "lab" ? "page" : "false");
+    if (S.b) $(".edge").textContent = `${S.b.meta.n_pool.toLocaleString()} unseen · ${S.b.meta.version.slice(0, 8)}`;
+    document.querySelectorAll(".labbtn").forEach((b) => b.setAttribute("aria-current", S.tab === b.dataset.tab ? "page" : "false"));
     window.scrollTo(0, y);
   }
-  function go(tab) { S.tab = tab; S.q = ""; store.set("cinema.tab2", tab); render(); window.scrollTo(0, 0); }
+  function go(tab) { S.tab = tab; S.q = ""; store.set("cinema.tab2", tab); if (tab === "health") S.health = null; render(); window.scrollTo(0, 0); }
   // open/close a detail panel in place instead of re-rendering the whole page
   function toggleInline(el, key, make) {
     S.open[key] = !S.open[key]; el.setAttribute("aria-expanded", String(!!S.open[key]));
@@ -661,13 +1083,15 @@
   }
 
   document.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],#copyfb,#lbexport,#ponly");
+    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
     if (!el) return;
     if (el.dataset.plex) { ev.preventDefault(); ev.stopPropagation(); return plexAdd(Number(el.dataset.plex), el.dataset.pt, el.dataset.py); }
     if (el.dataset.plexrel) return plexReleases(Number(el.dataset.plexrel));
     if (el.dataset.plexcancel) { try { await fetch("api/plex/cancel", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.plexcancel }) }); } catch { /* offline */ } return refreshPlex(); }
     if (el.dataset.plexpick !== undefined) { const sh2 = el.closest(".sheet"); if (!el.dataset.plexpick) return; return plexAdd(Number(sh2.dataset.id), sh2.dataset.title, sh2.dataset.year, el.dataset.plexpick); }
-    if (el.dataset.tab) { if (el.dataset.tasteGo) S.taste = el.dataset.tasteGo; return go(el.dataset.tab); }
+    if (el.dataset.tab) { if (el.dataset.tasteGo) { S.taste = el.dataset.tasteGo; S.fm = el.dataset.tasteGo; } return go(el.dataset.tab); }
+    if (el.dataset.fm) { S.fm = el.dataset.fm; S.q = ""; store.set("cinema.fm", S.fm); render(); return $(".fmmenu")?.nextElementSibling?.scrollIntoView({ block: "start" }); }
+    if (el.dataset.pal) { const k = "pal:" + el.dataset.pal; S.open[k] = !S.open[k]; return render(); }
     if (el.hasAttribute("data-close")) return closeSheet();
     if (el.dataset.film) return openFilm(Number(el.dataset.film));
     if (el.dataset.disc) { S.disc = el.dataset.disc; return render(); }
@@ -684,7 +1108,7 @@
     if (el.dataset.more) { LIMIT[el.dataset.more] = Number(el.dataset.cur) + Number(el.dataset.step); return render(); }
     if (el.dataset.fp) { const [role, pid] = el.dataset.fp.split(":"); const r = S.b.favorites.roles[role].rows.find((x) => x.id === Number(pid)); return toggleInline(el, "fp:" + el.dataset.fp, () => fpDetail(role, r)); }
     if (el.dataset.rec) { const f = (S.b.recent?.films || []).find((x) => x.id === Number(el.dataset.rec)); return toggleInline(el, "r:" + el.dataset.rec, () => recentDetail(f)); }
-    if (el.dataset.person) { const r = (S.b.people[S.role] || []).find((x) => x.id === Number(el.dataset.person)); return toggleInline(el, S.role + ":" + el.dataset.person, () => personDetail(r)); }
+    if (el.dataset.person) { const role = el.dataset.prole || S.role; const r = (S.b.people[role] || []).find((x) => x.id === Number(el.dataset.person)); return toggleInline(el, role + ":" + el.dataset.person, () => personDetail(r)); }
     if (el.dataset.cnote) { const it = (S.b.classics?.items || []).find((x) => x.id === Number(el.dataset.cnote)); S.open["c:" + it.id] = !S.open["c:" + it.id]; el.textContent = S.open["c:" + it.id] ? "Hide" : "Before you press play";
       const nx = el.nextElementSibling; if (nx && nx.matches(".detail")) nx.remove(); if (S.open["c:" + it.id]) el.insertAdjacentHTML("afterend", `<div class="detail">${it.notes.map((n) => `<p class="note-era">${h(n)}</p>`).join("")}</div>`); return; }
     if (el.dataset.pm) { const k = "pm:" + el.dataset.pm; S.open[k] = !S.open[k]; return render(); }
@@ -723,7 +1147,7 @@
         if (!s.running) { if (s.last?.ok) { S.b = await load(); index(); deviceUpdate(); render(); toast("Updated"); } else toast("Retrain failed: " + (s.last?.error || "unknown")); return; } } catch { return; } }
   }
   (async function boot() {
-    try { S.b = await load(); } catch (e) { $("main").innerHTML = `<div class="panel"><h2>No data yet</h2><p>${h(e.message)}</p><p class="small muted">Run <span class="mono">python -m cinema full</span> on your PC, then reload.</p></div>`; return; }
+    try { S.b = await load(); } catch (e) { S.noData = e.message; await detectServer(); if (S.server) { S.tab = "health"; return render(); } $("main").innerHTML = `<div class="panel"><h2>No data yet</h2><p>${h(e.message)}</p><p class="small muted">Run <span class="mono">python -m cinema full</span> on your PC, then reload.</p></div>`; return; }
     index(); deviceUpdate(); render(); detectServer(); connectCloud();
     if ("serviceWorker" in navigator && !window.__BUNDLE__ && location.protocol === "https:") { navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((r) => r.update()).catch(() => {});
       let reloaded = false; navigator.serviceWorker.addEventListener("controllerchange", () => { if (!reloaded && navigator.serviceWorker.controller) { reloaded = true; location.reload(); } }); }

@@ -44,8 +44,11 @@ class TorBox:
                                 data=body, timeout=120))
 
     def info(self, torrent_id: int) -> dict:
-        return self._ok(request("GET", f"{BASE}/torrents/mylist", params={"id": torrent_id, "bypass_cache": "true"},
-                                headers=self.h))
+        d = self._ok(request("GET", f"{BASE}/torrents/mylist", params={"id": torrent_id, "bypass_cache": "true"},
+                             headers=self.h))
+        if isinstance(d, list):          # right after adding, TorBox sometimes answers with a (possibly empty) list
+            d = next((t for t in d if isinstance(t, dict) and str(t.get("id")) == str(torrent_id)), {})
+        return d or {}
 
     def link(self, torrent_id: int, file_id: int) -> str:
         return self._ok(request("GET", f"{BASE}/torrents/requestdl",

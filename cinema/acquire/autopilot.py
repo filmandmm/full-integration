@@ -1,0 +1,387 @@
+"""Plex autopilot: fills your Plex library from your recommendations, on its own, with variety.
+
+It keeps a *shelf*: ``shelf`` (default 10) of its picks waiting in Plex, unwatched. Every 5 minutes (when
+switched on) it counts the shelf; when you watch or delete one, the next pick goes through the normal Add to
+Plex pipeline (search → TorBox → Plex folder → English subtitles → Plex scan), as long as the movies drive
+keeps ``min_free_gb`` free after it lands and the film is under ``max_gb``.
+
+Which film is "next" (``plan``):
+  1. candidates are your unseen recommendations (the model's predicted rating, ``mu``), above a quality floor,
+     minus anything already in Plex, already tried, or marked *not interested*;
+  2. they're picked greedily by *maximal marginal relevance*: predicted rating, minus how much each film repeats
+     what this batch and the last 30 autopilot adds already cover (same director, country, decade, language,
+     genres), plus a bonus for what your Plex library has little of (a country with no films yet scores higher).
+  ``variety`` (0–1) sets how hard that trade is pushed; 0.6 means a 4.3★ film from a country you have plenty
+  of will usually lose to a 4.1★ one from a country you have none of.
+
+Guardrails (all editable in the app, saved to data/state/autopilot.json): shelf size, size cap per film,
+minimum free space left on the movies drive, at most N autopilot downloads at once.
+"""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+from ..config import PATHS
+from . import jobs
+from .settings import load
+
+STATE = PATHS.state / "autopilot.json"
+POOL = PATHS.out / "autopilot_pool.json"
+DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 2,
+            "variety": 0.6, "min_stars": 3.6, "include_watchlist": True}
+CHECK_EVERY = 5 * 60
+_LOCK = threading.RLock()
+_T = {"thread": None, "last_run": None, "last_msg": "", "lib": None, "lib_t": 0.0}
+
+
+# ---------------------------------------------------------------------------------------------- state
+def _read() -> dict:
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def state() -> dict:
+    s = _read()
+    return {"settings": {**DEFAULTS, **(s.get("settings") or {})}, "history": s.get("history") or []}
+
+
+def _write(st: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1), encoding="utf-8")
+    tmp.replace(STATE)
+
+
+def update_settings(new: dict) -> dict:
+    with _LOCK:
+        st = state()
+        cur = st["settings"]
+        for k, v in (new or {}).items():
+            if k not in DEFAULTS:
+                continue
+            d = DEFAULTS[k]
+            cur[k] = bool(v) if isinstance(d, bool) else type(d)(v)
+        cur.pop("per_day", None)
+        cur["shelf"] = max(0, min(40, int(cur["shelf"])))
+        cur["variety"] = max(0.0, min(1.0, float(cur["variety"])))
+        cur["max_active"] = max(1, min(4, int(cur["max_active"])))
+        _write(st)
+        return st
+
+
+# ---------------------------------------------------------------------------------------------- inputs
+def _pool() -> list[dict]:
+    rows = _pool_raw()
+    for r in rows:                      # years arrive as text from some sources
+        try:
+            r["y"] = int(str(r.get("y") or "")[:4]) if r.get("y") else None
+        except ValueError:
+            r["y"] = None
+    return rows
+
+
+def _pool_raw() -> list[dict]:
+    if POOL.exists():
+        try:
+            return json.loads(POOL.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    # older bundles: build it from the app bundle (top unseen pool) plus cached TMDB details
+    if not PATHS.bundle.exists():
+        return []
+    b = json.loads(PATHS.bundle.read_text(encoding="utf-8"))
+    P = (b.get("device") or {}).get("pool") or {}
+    films = b.get("films") or {}
+    wl = {it["id"] for it in (b.get("feed") or {}).get("your_watchlist", [])}
+    rows = [{"id": i, "t": t, "y": y, "p": p, "mu": mu, "lo": lo, "hi": hi, "wl": i in wl}
+            for i, t, y, p, mu, lo, hi in zip(P.get("ids", []), P.get("t", []), P.get("y", []), P.get("p", []),
+                                              P.get("mu", []), P.get("lo", []), P.get("hi", []))]
+    rows.sort(key=lambda r: -r["mu"])
+    rows = rows[:600]
+    tm = None
+    for r in rows:
+        f = films.get(str(r["id"])) or films.get(r["id"])
+        if f:
+            r.update(g=f.get("g") or [], c=f.get("c") or [], l=f.get("l"), rt=f.get("rt"), ot=f.get("ot"),
+                     dir=(f.get("crew") or {}).get("director", [])[:2])
+            continue
+        try:
+            if tm is None:
+                from ..tmdb import TMDB
+                tm = TMDB()
+            d = tm.get(f"/movie/{r['id']}", append_to_response="credits") or {}
+            r.update(g=[g["name"] for g in d.get("genres", [])][:4],
+                     c=[c["iso_3166_1"] for c in d.get("production_countries", [])][:3],
+                     l=d.get("original_language"), rt=d.get("runtime"), ot=d.get("original_title"),
+                     dir=[c["name"] for c in (d.get("credits") or {}).get("crew", []) if c.get("job") == "Director"][:2])
+        except Exception:
+            r.update(g=[], c=[], l=None, dir=[])
+    return rows
+
+
+def _excluded_ids() -> set[int]:
+    out = set()
+    fb = PATHS.state / "feedback.jsonl"
+    if fb.exists():
+        for ln in fb.read_text(encoding="utf-8").splitlines():
+            try:
+                e = json.loads(ln)
+                if e.get("type") in ("not_interested", "seen", "rate") and e.get("tmdb_id"):
+                    out.add(int(e["tmdb_id"]))
+            except Exception:
+                pass
+    return out
+
+
+def library(force: bool = False) -> dict:
+    """What's in the Plex movie libraries: TMDB/IMDb ids, title+year keys and the country/decade/genre mix."""
+    if _T["lib"] and not force and time.time() - _T["lib_t"] < 1800:
+        return _T["lib"]
+    s = load()
+    from .plex import Plex
+    plex = Plex(s.plex_url, s.plex_token)
+    tm, keys, watched = set(), set(), set()
+    countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
+    n = 0
+    for sec in [x for x in plex.sections() if x["type"] == "movie"]:
+        d = plex._get(f"/library/sections/{sec['id']}/all", type=1, includeGuids=1) or {}
+        for m in (d.get("MediaContainer") or {}).get("Metadata", []):
+            n += 1
+            for g in m.get("Guid", []):
+                gid = g.get("id", "")
+                if gid.startswith("tmdb://") and gid[7:].isdigit():
+                    tm.add(int(gid[7:]))
+                    if m.get("viewCount"):
+                        watched.add(int(gid[7:]))
+            keys.add(((m.get("title") or "").lower(), m.get("year")))
+            for c in m.get("Country", []):
+                countries[c.get("tag")] += 1
+            for g in m.get("Genre", []):
+                genres[g.get("tag")] += 1
+            if m.get("year"):
+                decades[m["year"] // 10 * 10] += 1
+    lib = {"n": n, "tmdb": tm, "keys": keys, "countries": countries, "decades": decades, "genres": genres,
+           "watched": watched}
+    _T.update(lib=lib, lib_t=time.time())
+    return lib
+
+
+# ---------------------------------------------------------------------------------------------- choosing
+COUNTRY_NAMES = {"US": "United States of America", "GB": "United Kingdom", "FR": "France", "DE": "Germany",
+                 "IT": "Italy", "ES": "Spain", "JP": "Japan", "KR": "South Korea", "CN": "China", "HK": "Hong Kong",
+                 "TW": "Taiwan", "IN": "India", "IR": "Iran", "SE": "Sweden", "DK": "Denmark", "NO": "Norway",
+                 "FI": "Finland", "PL": "Poland", "RU": "Russia", "SU": "Soviet Union", "BR": "Brazil",
+                 "MX": "Mexico", "AR": "Argentina", "CA": "Canada", "AU": "Australia", "PT": "Portugal",
+                 "BE": "Belgium", "NL": "Netherlands", "AT": "Austria", "CH": "Switzerland", "TH": "Thailand",
+                 "PH": "Philippines", "SN": "Senegal", "TR": "Turkey", "GR": "Greece", "HU": "Hungary",
+                 "CZ": "Czech Republic", "RO": "Romania", "IE": "Ireland", "CL": "Chile", "CO": "Colombia"}
+
+
+def _cname(c: str) -> str:
+    return COUNTRY_NAMES.get(c, c)
+
+
+def _lib_share(lib: dict, kind: str, key) -> float:
+    C = lib[kind]
+    tot = sum(C.values()) or 1
+    if kind == "countries":
+        v = max(C.get(key, 0), C.get(_cname(key), 0))
+    else:
+        v = C.get(key, 0)
+    return v / tot
+
+
+def _sim(a: dict, b: dict) -> float:
+    s = 0.0
+    if set(a.get("dir") or []) & set(b.get("dir") or []):
+        s += 1.0
+    ca, cb = (a.get("c") or [None])[0], (b.get("c") or [None])[0]
+    if ca and ca == cb:
+        s += 0.45
+    if a.get("y") and b.get("y") and a["y"] // 10 == b["y"] // 10:
+        s += 0.3
+    if a.get("l") and a.get("l") == b.get("l"):
+        s += 0.2
+    ga, gb = set(a.get("g") or []), set(b.get("g") or [])
+    if ga and gb:
+        s += 0.5 * len(ga & gb) / len(ga | gb)
+    return s
+
+
+def _why(f: dict, lib: dict, picked: list[dict]) -> str:
+    bits = [f"predicted {f['mu']:.1f}★"]
+    if f.get("wl"):
+        bits.append("on your watchlist")
+    c = (f.get("c") or [None])[0]
+    if c:
+        have = max(lib["countries"].get(c, 0), lib["countries"].get(_cname(c), 0))
+        bits.append(f"{_cname(c)}: {'none in your Plex yet' if have == 0 else f'only {have} in your Plex' if have < 5 else f'{have} in your Plex'}")
+    if f.get("y"):
+        dec = f["y"] // 10 * 10
+        have = lib["decades"].get(dec, 0)
+        bits.append(f"{dec}s" + (" (rare in your Plex)" if have < 5 else ""))
+    if f.get("dir"):
+        bits.append("dir. " + ", ".join(f["dir"][:1]))
+    bits += [r.split(": ", 1)[-1] for r in (f.get("rules") or [])[:1]]
+    return " · ".join(bits)
+
+
+def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
+    st = state()
+    S = settings or st["settings"]
+    lib = library()
+    tried = {h["tmdb"] for h in st["history"]}
+    active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or j["status"] in ("done", "in_plex")}
+    skip = tried | active | _excluded_ids() | lib["tmdb"]
+    cands = [f for f in _pool() if f["id"] not in skip and (f.get("t") or "").lower() and
+             ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
+             f["mu"] >= S["min_stars"] - 1.6]          # loose here: your Profile rules can lift a film over the floor
+    try:
+        from .. import taste
+        T = taste.pool_adjustments([f["id"] for f in _pool()])
+        blocked = set(T["blocked"])
+        cands = [{**f, "mu": f["mu"] + T["adj"].get(f["id"], [0.0])[0], "rules": T["adj"].get(f["id"], [0, []])[1]}
+                 for f in cands if f["id"] not in blocked]
+    except Exception:
+        pass
+    cands = [f for f in cands if f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
+    cands.sort(key=lambda f: -f["mu"])
+    if not cands:
+        return []
+    recent = [h for h in st["history"] if h.get("t", 0) > time.time() - 30 * 86400]
+    mus = [f["mu"] for f in cands]
+    lo_, hi_ = min(mus), max(mus)
+    span = max(0.25, hi_ - lo_)
+    lam = S["variety"]
+    picked: list[dict] = []
+    pool = cands[:400]
+    for _ in range(min(n, len(pool))):
+        best, best_s = None, -math.inf
+        for f in pool:
+            if f in picked:
+                continue
+            rel = (f["mu"] - lo_) / span
+            red = max([_sim(f, p) for p in picked + recent] or [0.0])
+            c = (f.get("c") or [None])[0]
+            nov = (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
+            dnov = (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
+            s = (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") else 0)
+            if s > best_s:
+                best, best_s = f, s
+        if best is None:
+            break
+        picked.append(best)
+    return [{**{k: f.get(k) for k in ("id", "t", "y", "p", "mu", "lo", "hi", "c", "g", "dir", "l", "wl")},
+             "why": _why(f, lib, picked[:i])} for i, f in enumerate(picked)]
+
+
+# ---------------------------------------------------------------------------------------------- running
+def _free_gb() -> float | None:
+    s = load()
+    try:
+        return shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free / 1e9
+    except Exception:
+        return None
+
+
+def shelf(st: dict | None = None, lib: dict | None = None) -> dict:
+    """The autopilot's films that are waiting for you: in Plex (or on their way) and not watched yet.
+    Watched or deleted ones leave the shelf, which is what makes room for the next pick."""
+    st = st or state()
+    lib = lib or library()
+    by = {j["id"]: j for j in jobs.list_jobs()}
+    waiting, coming, watched, gone = [], [], [], []
+    for h in st["history"]:
+        j = by.get(h.get("job")) or {}
+        if j.get("status") in jobs.ACTIVE:
+            coming.append(h)
+        elif h["tmdb"] in lib["watched"]:
+            watched.append(h)
+        elif h["tmdb"] in lib["tmdb"] or j.get("status") in ("done", "in_plex") and h.get("t", 0) > time.time() - 3600:
+            waiting.append(h)      # (a film added in the last hour may not carry its TMDB id in Plex yet)
+        else:
+            gone.append(h)
+    return {"waiting": waiting, "coming": coming, "watched": watched, "gone": gone}
+
+
+def status() -> dict:
+    st = state()
+    S = st["settings"]
+    try:
+        sh = shelf(st)
+        counts = {k: len(v) for k, v in sh.items()}
+    except Exception:
+        counts = {}
+    by = {j["id"]: j for j in jobs.list_jobs()}
+    hist = []
+    for h in reversed(st["history"][-60:]):
+        j = by.get(h.get("job")) or {}
+        hist.append({**h, "status": j.get("status"), "progress": j.get("progress"), "chosen": (j.get("chosen") or {}).get("title"),
+                     "error": j.get("error")})
+    return {"settings": S, "shelf": counts, "active": counts.get("coming", 0), "free_gb": _free_gb(),
+            "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
+            "library_size": (_T["lib"] or {}).get("n")}
+
+
+def step(force: bool = False) -> str:
+    """One autopilot decision. ``force`` = 'add one now' from the app (still respects disk space)."""
+    with _LOCK:
+        st = state()
+        S = st["settings"]
+        _T["last_run"] = time.time()
+        if not (S["enabled"] or force):
+            return _msg("autopilot is off")
+        s = load()
+        if s.missing():
+            return _msg("Add to Plex isn't set up: " + ", ".join(s.missing()))
+        today = time.strftime("%Y-%m-%d")
+        sh = shelf(st, library(force=True))
+        n_shelf = len(sh["waiting"]) + len(sh["coming"])
+        if not force and n_shelf >= S["shelf"]:
+            return _msg(f"shelf full: {len(sh['waiting'])} unwatched in Plex + {len(sh['coming'])} on the way "
+                        f"(target {S['shelf']}); watch or delete one to make room")
+        act = sh["coming"]
+        if len(act) >= S["max_active"]:
+            return _msg(f"waiting: {len(act)} autopilot download(s) still running")
+        free = _free_gb()
+        if free is not None and free - S["max_gb"] < S["min_free_gb"]:
+            return _msg(f"paused: only {free:.0f} GB free on the movies drive (keeping {S['min_free_gb']:.0f} GB free)")
+        nxt = plan(1, S)
+        if not nxt:
+            return _msg("nothing left to add above your quality floor")
+        f = nxt[0]
+        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=S["max_gb"], origin="autopilot", why=f["why"])
+        st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
+                              "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),
+                              "l": f.get("l"), "y": f.get("y"), "p": f.get("p"), "mu": f.get("mu")})
+        _write(st)
+        return _msg(f"adding {f['t']} ({f.get('y')}) [{n_shelf + 1}/{S['shelf']}]: {f['why']}")
+
+
+def _msg(m: str) -> str:
+    _T["last_msg"] = m
+    return m
+
+
+def _loop() -> None:
+    time.sleep(60)            # let the server settle first
+    while True:
+        try:
+            step()
+        except Exception as e:
+            _msg(f"error: {e}")
+        time.sleep(CHECK_EVERY)
+
+
+def start() -> None:
+    if not _T["thread"]:
+        _T["thread"] = threading.Thread(target=_loop, name="plex-autopilot", daemon=True)
+        _T["thread"].start()

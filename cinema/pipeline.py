@@ -368,6 +368,21 @@ def run(validate_model: bool = True, log=print) -> dict:
                        "y": [feed["pool_films"][i]["year"] for i in pool_sel],
                        "p": [feed["pool_films"][i].get("poster") for i in pool_sel]}}
 
+    # ---------------- Plex autopilot payload: the ranked unseen pool with what variety needs
+    try:
+        auto_pool = []
+        for i in order[:1500]:
+            f = feed["pool_films"][i]
+            auto_pool.append({"id": f["id"], "t": f["title"], "ot": f.get("original_title"), "y": f.get("year"),
+                              "p": f.get("poster"), "g": f["genres"][:4], "c": f["countries"][:3], "l": f.get("lang"),
+                              "rt": f.get("runtime"), "dir": [p[1] for p in f["crew"].get("director", [])][:2],
+                              "vc": f.get("vote_count"), "mu": round(float(feed["all"]["mu"][i]), 3),
+                              "lo": round(float(feed["all"]["lo"][i]), 3), "hi": round(float(feed["all"]["hi"][i]), 3),
+                              "wl": f["id"] in wl_ids})
+        (PATHS.out / "autopilot_pool.json").write_text(json.dumps(clean(auto_pool), ensure_ascii=False), encoding="utf-8")
+    except Exception as e:   # never block a retrain on it
+        log(f"autopilot pool skipped: {e}")
+
     referenced = {}
     by_id = {f["id"]: f for f in feed["pool_films"]}
     by_id.update({f["id"]: f for f in films})

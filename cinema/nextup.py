@@ -1,0 +1,724 @@
+"""'Next': ten films to consider after the last thing you watched.
+
+What you watched last is the most recent of:
+  * the Letterboxd RSS feed (checked live, cached for 10 minutes),
+  * Plex's watch history (films you finished on any Plex player),
+  * ratings and *seen* marks you log in this app,
+  * what you typed yourself ("I just watched…"), which wins until you watch something newer.
+
+The ten picks come from the same unseen pool the recommender scores (predicted rating ``mu``). Each film's
+position in *theme space* (the model's 64-dimension embedding of keywords, genres, mood and form, country, era
+and synopsis; people are left out) says how close it sits to the film you just finished:
+Thirty picks in three tiers of ten:
+  * Tier 1, close in theme, style, pacing and tone (theme embedding, the pace register, mood and colour palette);
+  * Tier 2, a clear 180: little shared in theme and flipped on at least two of pace, tone, colour and genre;
+  * Tier 3, inspired follow-ups, each with its own written reason: the same people behind the camera, a rare
+    shared motif, a film you loved that sits between them, the same theme in the opposite register, the crowd
+    pairing them, or the same year a world apart.
+How it landed for you (your rating, or the overall score in "Tell me more", against your average) sets the order:
+loved it, Tier 1 first; middling or missed, the 180 and inspired tiers lead, Tier 1 shrinks to films predicted well
+above it, and nothing by the same director. The pace register (``register``) runs from contemplative art cinema to
+kinetic genre cinema, so a slow film's 180 is a fast one, not another slow film from elsewhere.
+One film per director. Every pick says what it shares with the film you watched (from TMDB keywords and genres).
+A film outside the model's pool (something brand new) is placed in theme space by averaging the films TMDB
+recommends alongside it.
+"""
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import threading
+import time
+from datetime import datetime, timezone
+
+import numpy as np
+
+from .config import PATHS
+
+STATE = PATHS.state / "last_watch.json"
+_C = {"bundle_t": None, "emb": None, "rss": None, "rss_t": 0.0, "cat": None}
+_LOCK = threading.Lock()
+
+
+# ------------------------------------------------------------------------------------------ data
+def _embeddings():
+    """id -> unit vector, for the rated films and the unseen pool, from the app bundle."""
+    t = PATHS.bundle.stat().st_mtime
+    if _C["bundle_t"] == t and _C["emb"]:
+        return _C["emb"]
+    b = json.loads(PATHS.bundle.read_text(encoding="utf-8"))
+    d = b["device"]
+    k = d["dims"]
+
+    def dec(s):
+        a = np.frombuffer(base64.b64decode(s), dtype=np.int8).astype(np.float32) / 127
+        a = a.reshape(-1, k)
+        return a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-6)
+    P, R = dec(d["pool"]["E"]), dec(d["rated"]["E"])
+    pool = {"ids": d["pool"]["ids"], "E": P, "mu": np.array(d["pool"]["mu"]), "lo": d["pool"]["lo"], "hi": d["pool"]["hi"],
+            "t": d["pool"]["t"], "y": d["pool"]["y"], "p": d["pool"]["p"]}
+    vec = {i: R[n] for n, i in enumerate(d["rated"]["ids"])}
+    vec.update({i: P[n] for n, i in enumerate(d["pool"]["ids"])})
+    rated = {r["id"]: r for r in b["rated"]}
+    recent = (b.get("recent") or {}).get("films") or []
+    emb = {"pool": pool, "vec": vec, "rated": rated, "recent": recent, "b_now": b["meta"].get("b_now"),
+           "pidx": {i: n for n, i in enumerate(d["pool"]["ids"])}}
+    _C.update(bundle_t=t, emb=emb)
+    return emb
+
+
+def _cat() -> dict:
+    if _C["cat"] is None:
+        from .catalog import load_catalog
+        _C["cat"] = load_catalog()
+    return _C["cat"]
+
+
+def _lit(v, default):
+    if isinstance(v, (list, dict)):
+        return v
+    try:
+        return ast.literal_eval(v) if isinstance(v, str) and v[:1] in "[{" else default
+    except Exception:
+        return default
+
+
+def details(tmdb_id: int) -> dict:
+    """Title, year, genres, countries, keywords, director, poster: catalog first, then TMDB."""
+    c = _cat().get(f"m{tmdb_id}")
+    if c:
+        crew = _lit(c.get("crew"), {})
+        return {"id": tmdb_id, "t": c.get("title"), "y": int(str(c.get("year") or 0)[:4] or 0) or None,
+                "p": c.get("poster") if c.get("poster") not in (None, "None") else None,
+                "g": _lit(c.get("genres"), []), "c": _lit(c.get("countries"), []), "kw": _lit(c.get("keywords"), []),
+                "l": c.get("lang"), "dir": [p[1] for p in crew.get("director", [])][:2],
+                "ov": (c.get("overview") or "")[:260], "rt": c.get("runtime")}
+    try:
+        from .tmdb import TMDB
+        d = TMDB().get(f"/movie/{tmdb_id}", append_to_response="credits,keywords") or {}
+        return {"id": tmdb_id, "t": d.get("title"), "y": int((d.get("release_date") or "0")[:4]) or None,
+                "p": d.get("poster_path"), "g": [g["name"] for g in d.get("genres", [])],
+                "c": [c["iso_3166_1"] for c in d.get("production_countries", [])], "l": d.get("original_language"),
+                "kw": [k["name"] for k in (d.get("keywords") or {}).get("keywords", [])],
+                "dir": [c["name"] for c in (d.get("credits") or {}).get("crew", []) if c.get("job") == "Director"][:2]}
+    except Exception:
+        return {"id": tmdb_id, "t": None, "y": None, "g": [], "c": [], "kw": [], "dir": []}
+
+
+# ------------------------------------------------------------------------------------------ last watch
+def _ts(s: str | None) -> float:
+    if not s:
+        return 0.0
+    for fmt in ("%Y-%m-%d", "%a, %d %b %Y %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            d = datetime.strptime(s, fmt)
+            if not d.tzinfo:
+                d = d.replace(tzinfo=timezone.utc)
+            return d.timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _from_rss() -> dict | None:
+    if _C["rss"] is not None and time.time() - _C["rss_t"] < 600:
+        return _C["rss"]
+    best = None
+    try:
+        from .rss import fetch
+        for e in fetch():
+            if e.get("tmdb_id") and e.get("media_type") == "movie":
+                t = max(_ts(e.get("published")), _ts(e.get("watched_date")))
+                if not best or t > best["at"]:
+                    best = {"id": int(e["tmdb_id"]), "t": e["name"], "y": e.get("year"), "at": t, "rating": e.get("rating"),
+                            "source": "Letterboxd", "when": e.get("watched_date")}
+    except Exception:
+        best = None
+    _C.update(rss=best, rss_t=time.time())
+    return best
+
+
+def _from_plex() -> dict | None:
+    try:
+        from .acquire.settings import load
+        from .acquire.plex import Plex
+        s = load()
+        p = Plex(s.plex_url, s.plex_token)
+        d = p._get("/status/sessions/history/all", sort="viewedAt:desc", **{"X-Plex-Container-Size": 25,
+                                                                           "X-Plex-Container-Start": 0}) or {}
+        for m in (d.get("MediaContainer") or {}).get("Metadata", []):
+            if m.get("type") != "movie":
+                continue
+            key = m.get("ratingKey")
+            md = ((p._get(f"/library/metadata/{key}", includeGuids=1) or {}).get("MediaContainer") or {}).get("Metadata", [{}])[0]
+            tm = next((int(g["id"][7:]) for g in md.get("Guid", []) if g.get("id", "").startswith("tmdb://")), None)
+            if tm:
+                return {"id": tm, "t": m.get("title"), "y": m.get("year") or md.get("year"), "at": float(m.get("viewedAt") or 0),
+                        "source": "Plex", "when": datetime.fromtimestamp(float(m.get("viewedAt") or 0)).strftime("%Y-%m-%d")}
+    except Exception:
+        return None
+    return None
+
+
+def _from_app() -> dict | None:
+    fb = PATHS.state / "feedback.jsonl"
+    best = None
+    if fb.exists():
+        for ln in fb.read_text(encoding="utf-8").splitlines()[-400:]:
+            try:
+                e = json.loads(ln)
+            except Exception:
+                continue
+            if e.get("type") in ("rate", "seen") and e.get("tmdb_id"):
+                t = _ts((e.get("ts") or "")[:19] + "Z") or _ts(e.get("date"))
+                if not best or t >= best["at"]:
+                    best = {"id": int(e["tmdb_id"]), "t": e.get("title"), "y": e.get("year"), "at": t,
+                            "rating": e.get("rating"), "source": "this app", "when": e.get("date")}
+    return best
+
+
+def _manual() -> dict | None:
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def set_last(tmdb_id: int | None, title: str = "", year=None) -> dict | None:
+    if not tmdb_id:
+        STATE.unlink(missing_ok=True)
+        return None
+    rec = {"id": int(tmdb_id), "t": title, "y": year, "at": time.time(), "source": "you",
+           "when": time.strftime("%Y-%m-%d")}
+    STATE.write_text(json.dumps(rec), encoding="utf-8")
+    return rec
+
+
+def last_watch() -> dict | None:
+    cands = [c for c in (_manual(), _from_rss(), _from_plex(), _from_app()) if c]
+    if not cands:
+        emb = _embeddings()
+        r = (emb["recent"] or [None])[0]
+        return {"id": r["id"], "t": r["t"], "y": r.get("y"), "at": _ts(r.get("d")), "rating": r.get("r"),
+                "source": "your last export", "when": r.get("d")} if r else None
+    best = max(cands, key=lambda c: c["at"])
+    best["others"] = [{"source": c["source"], "t": c["t"], "when": c.get("when")} for c in cands if c is not best]
+    return best
+
+
+# ------------------------------------------------------------------------------------------ picks
+def _vector(tmdb_id: int):
+    emb = _embeddings()
+    v = emb["vec"].get(tmdb_id)
+    if v is not None:
+        return v, "model"
+    try:
+        from .tmdb import TMDB
+        api = TMDB()
+        ids = [r["id"] for path in (f"/movie/{tmdb_id}/recommendations", f"/movie/{tmdb_id}/similar")
+               for r in (api.get(path) or {}).get("results", [])]
+        vs = [emb["vec"][i] for i in ids if i in emb["vec"]]
+        if len(vs) >= 3:
+            m = np.mean(vs, axis=0)
+            return m / max(np.linalg.norm(m), 1e-6), f"placed via {len(vs)} related films"
+    except Exception:
+        pass
+    return None, "unknown"
+
+
+def _seen() -> set[int]:
+    emb = _embeddings()
+    out = set(emb["rated"])
+    fb = PATHS.state / "feedback.jsonl"
+    if fb.exists():
+        for ln in fb.read_text(encoding="utf-8").splitlines():
+            try:
+                e = json.loads(ln)
+                if e.get("type") in ("rate", "seen", "not_interested") and e.get("tmdb_id"):
+                    out.add(int(e["tmdb_id"]))
+            except Exception:
+                pass
+    return out
+
+
+def _concepts(d: dict) -> dict:
+    """Mood / theme / form concepts the recommender's lexicon reads from a film's keywords and genres."""
+    if "_con" not in d:
+        try:
+            from . import lexicon
+            sc = lexicon.score(d.get("kw") or [], d.get("g") or [])
+            d["_con"] = {k[1].replace("_", " "): v for k, v in sc.items() if v > 0.25}
+        except Exception:
+            d["_con"] = {}
+    return d["_con"]
+
+
+def _shared(a: dict, b: dict) -> list[str]:
+    ca, cb = _concepts(a), _concepts(b)
+    con = sorted((k for k in ca if k in cb), key=lambda k: -min(ca[k], cb[k]))[:3]
+    kw = [k for k in b.get("kw", []) if k in set(a.get("kw", []))][:2]
+    g = [x.lower() for x in b.get("g", []) if x in set(a.get("g", []))][:2]
+    out = []
+    for x in con + kw + g:
+        if x not in out:
+            out.append(x)
+    return out[:4]
+
+
+# ------------------------------------------------------------------------------------------ register (pace & style)
+GENRE_PACE = {"Action": 1.0, "Thriller": 0.6, "Horror": 0.5, "Science Fiction": 0.6, "Crime": 0.35, "Adventure": 0.6,
+              "Comedy": 0.35, "Animation": 0.2, "Fantasy": 0.3, "War": 0.3, "Western": 0.2, "Drama": -0.35,
+              "Documentary": -0.5, "History": -0.2, "Romance": -0.1, "Family": 0.1, "Mystery": 0.15}
+
+
+def register(tmdb_id: int) -> float | None:
+    """Where a film sits between contemplative art cinema (negative, e.g. Sátántangó -1.6, Erice ~0) and kinetic
+    genre cinema (positive, e.g. Gamer 2.3, Hardcore Henry 3.0): genres, action/minimalism/long-take moods,
+    runtime, English-language, how widely seen and how expensive it was."""
+    import math
+    c = _cat().get(f"m{tmdb_id}")
+    if not c:
+        return None
+    g, kw = _lit(c.get("genres"), []), _lit(c.get("keywords"), [])
+    try:
+        from . import lexicon
+        sc = lexicon.score(kw, g)
+    except Exception:
+        sc = {}
+    k = sum(GENRE_PACE.get(x, 0) for x in g) / max(1, len(g)) ** 0.5
+    k += (1.2 * sc.get(("intensity", "spectacle_action"), 0) - 0.9 * sc.get(("formal", "minimalism"), 0)
+          - 0.8 * sc.get(("formal", "long_take"), 0) - 0.4 * sc.get(("atmosphere", "melancholy"), 0)
+          - 0.3 * sc.get(("thematic", "existential"), 0) + 0.3 * sc.get(("thematic", "violence_brutality"), 0))
+
+    def num(v, d=0.0):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return d
+    k += 0.004 * (110 - num(c.get("runtime"), 110)) + 0.25 * (c.get("lang") == "en")
+    k += 0.08 * (math.log10(num(c.get("vote_count")) + 1) - 2.5)
+    b = num(c.get("budget"))
+    k += 0.1 * (math.log10(b + 1) - 6) if b > 0 else 0
+    return round(k, 2)
+
+
+def _registers():
+    emb = _embeddings()
+    if emb.get("K") is None:
+        emb["K"] = np.array([register(int(i)) if register(int(i)) is not None else np.nan for i in emb["pool"]["ids"]])
+    return emb["K"]
+
+
+# ------------------------------------------------------------------------------------------ "tell me more"
+TELL = PATHS.state / "tell_more.json"
+ASPECTS = {"craft": "Technical craft", "acting": "Acting", "style": "Style", "plot": "Story", "score": "Score",
+           "overall": "Overall enjoyment"}
+
+
+def tell_get(tmdb_id: int) -> dict | None:
+    try:
+        return json.loads(TELL.read_text(encoding="utf-8")).get(str(tmdb_id))
+    except Exception:
+        return None
+
+
+def tell_set(tmdb_id: int, title: str, aspects: dict) -> dict:
+    """Save how you felt about a film, aspect by aspect (0.5-5). Strong feelings about its music or its actors
+    become Profile rules (so they shape every list, and you can undo them there)."""
+    try:
+        allv = json.loads(TELL.read_text(encoding="utf-8"))
+    except Exception:
+        allv = {}
+    a = {k: max(0.5, min(5.0, float(v))) for k, v in aspects.items() if k in ASPECTS and v not in (None, "")}
+    allv[str(tmdb_id)] = {**a, "t": title, "at": time.time()}
+    TELL.write_text(json.dumps(allv, indent=1), encoding="utf-8")
+    from . import taste
+    c = _cat().get(f"m{tmdb_id}") or {}
+    crew, cast = _lit(c.get("crew"), {}), _lit(c.get("cast"), [])
+    people = {"score": [p[1] for p in crew.get("composer", [])[:1]], "acting": [p[1] for p in cast[:2]],
+              "craft": [p[1] for p in crew.get("dop", [])[:1]]}
+    for asp, names in people.items():
+        v = a.get(asp)
+        for nm in names:
+            key = f"person:{nm}"
+            cur = taste.rule_of(key)
+            if v is not None and (v >= 4.5 or v <= 1.5) and not (cur and cur.get("src") == "you"):
+                taste.add_rule(key, 1 if v >= 4.5 else -1, nm, f"{ASPECTS[asp].lower()} in {title}: {v:g}★", f"Tell me more · {title}")
+    return allv[str(tmdb_id)]
+
+
+FAMILIES = {"style": ("concept:formal.", "concept:atmosphere."), "plot": ("concept:thematic.", "kw:"),
+            "craft": ("concept:formal.",), "acting": ("person:",), "score": ("person:",)}
+
+
+def _aspect_bonus(last_id: int, cand_id: int, tell: dict) -> float:
+    """Pull toward what you liked about the last film and away from what you didn't, via shared traits."""
+    if not tell:
+        return 0.0
+    from . import taste
+    A, B = taste.features(last_id), taste.features(cand_id)
+    out = 0.0
+    for asp, pre in FAMILIES.items():
+        v = tell.get(asp)
+        if v is None:
+            continue
+        fa = {f for f in A if f.startswith(pre)}
+        if not fa:
+            continue
+        ov = len(fa & B) / len(fa)
+        out += (v - 3.0) / 2.0 * ov * 0.5
+    return out
+
+
+# ------------------------------------------------------------------------------------------ picks
+def _mode(rating: float | None, mean: float) -> str:
+    if rating is None:
+        return "unrated"
+    if rating >= max(4.0, mean + 0.6):
+        return "loved"
+    if rating <= mean - 0.25:
+        return "missed"
+    return "mixed"
+
+
+MODE_TEXT = {
+    "loved": "You loved it, so the closest matches come first, then inspired follow-ups, then a full change of direction.",
+    "mixed": "It was middling for you, so inspired follow-ups lead, then a clear 180; close matches are last and limited to ones you're predicted to like a lot more.",
+    "missed": "It didn't land for you, so a clear 180 leads and nothing is by the same director; close matches are last and only the ones predicted well above it.",
+    "unrated": "You haven't rated it yet. Rate it in Tell me more and the order of these tiers follows how it landed.",
+}
+ORDER = {"loved": ["similar", "inspired", "flip"], "unrated": ["similar", "inspired", "flip"],
+         "mixed": ["inspired", "flip", "similar"], "missed": ["flip", "inspired", "similar"]}
+TIERS = {"similar": "Tier 1 · Close in theme, style, pacing and tone",
+         "flip": "Tier 2 · A clear 180",
+         "inspired": "Tier 3 · Inspired follow-ups"}
+DARK = ("dread", "melancholy", "grief_loss", "tragedy", "isolation", "alienation", "psychological_unease", "existential",
+        "violence_brutality")
+LIGHT = ("humor_warmth", "spectacle_action", "love_romance")
+
+
+def _colours() -> dict:
+    if _C.get("col") is None:
+        try:
+            _C["col"] = json.loads((PATHS.cache / "colors.json").read_text(encoding="utf-8"))
+        except Exception:
+            _C["col"] = {}
+    return _C["col"]
+
+
+def _tone(fe: set) -> float:
+    d = sum(1 for k in DARK if any(f.endswith("." + k) for f in fe))
+    l = sum(1 for k in LIGHT if any(f.endswith("." + k) for f in fe))
+    return (l - d) / 3.0
+
+
+def _kw_df() -> dict:
+    if _C.get("df") is None:
+        from collections import Counter
+        df = Counter()
+        for c in _cat().values():
+            df.update(set(_lit(c.get("keywords"), [])))
+        _C["df"] = df
+    return _C["df"]
+
+
+def _people(tmdb_id: int) -> dict:
+    c = _cat().get(f"m{tmdb_id}") or {}
+    crew, cast = _lit(c.get("crew"), {}), _lit(c.get("cast"), [])
+    out = {role: [p[1] for p in crew.get(role, [])[:2]] for role in ("dop", "composer", "editor", "writer", "production_design")}
+    out["cast"] = [p[1] for p in cast[:6]]
+    out["director"] = [p[1] for p in crew.get("director", [])[:2]]
+    return out
+
+
+ROLE = {"dop": "shot", "composer": "scored", "editor": "cut", "writer": "wrote", "production_design": "designed", "cast": "acts in"}
+
+
+def _crowd_recs(tmdb_id: int) -> list[int]:
+    key = f"recs{tmdb_id}"
+    if key not in _C:
+        try:
+            from .tmdb import TMDB
+            _C[key] = [r["id"] for r in (TMDB().get(f"/movie/{tmdb_id}/recommendations") or {}).get("results", [])][:40]
+        except Exception:
+            _C[key] = []
+    return _C[key]
+
+
+def _first_sentence(t: str | None) -> str:
+    t = (t or "").strip()
+    if not t:
+        return ""
+    parts = t.split(". ")
+    cut = parts[0].rstrip(".")
+    if len(cut) < 70 and len(parts) > 1:
+        cut += ". " + parts[1].rstrip(".")
+    return cut[:240] + ("…" if len(cut) > 240 else "")
+
+
+PACE_W = lambda k: ("fast and kinetic" if k > 1.4 else "genre-paced" if k > 0.7 else "measured" if k > 0.15
+                     else "slow and contemplative")
+
+
+def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: tuple, used_types: dict) -> tuple[str, str, float] | None:
+    """The most surprising, concrete link between the last film and a candidate, written out in full.
+    Kinds: the same hands (crew), a rare shared motif, a film you loved that bridges them, a mirrored theme
+    in the opposite register, the crowd pairing them, and two films made the same year a world apart."""
+    lt, ct = X.get("t") or "it", d.get("t") or "this"
+    where = lambda f: f"{', '.join((f.get('c') or ['elsewhere'])[:1])}, {f.get('y') or ''}"
+    ov = _first_sentence(d.get("ov"))
+    shift = kreg[1] - kreg[0]
+    reg = ("much faster and louder" if shift > 1.2 else "faster, more genre-driven" if shift > 0.6 else
+           "much slower and quieter" if shift < -1.2 else "slower, more art-house" if shift < -0.6 else "a similar register")
+    opts: list[tuple[str, str, float]] = []
+    # 1. the same hands, a different film
+    A, B = _people(X["id"]), _people(d["id"])
+    dirs = set(A.get("director") or []) | set(B.get("director") or [])
+    shared = [(role, nm) for role in ("cast", "dop", "composer", "editor", "writer", "production_design")
+              for nm in A.get(role, []) if nm in B.get(role, []) and nm not in dirs]
+    if shared:
+        said = "; ".join(f"{nm} {ROLE[role]} both" for role, nm in shared[:3])
+        lead = shared[0][1]
+        opts.append(("hands", f"{said}. In {ct} ({where(d)}, directed by {', '.join(d.get('dir') or ['someone else'])}) "
+                     f"{'the same face' if shared[0][0] == 'cast' else 'the same craft'} turns up in "
+                     f"{'a ' + reg + ' film' if reg != 'a similar register' else 'another key entirely'}, so back to back you can feel exactly how much of "
+                     f"{lt} was {lead}'s doing. {ov}.", 2.1 + 0.3 * len(shared) + (0.4 if shared[0][0] == "cast" else 0)))
+    # 2. a rare motif only a handful of films share
+    df = _kw_df()
+    rare = sorted((k for k in set(X.get("kw") or []) & set(d.get("kw") or []) if df.get(k, 999) <= 60), key=lambda k: df[k])
+    if rare:
+        k = rare[0]
+        more = [x for x in rare[1:3]]
+        opts.append(("motif", f"Both are built around {k}{(' and ' + ', '.join(more)) if more else ''}, which only {df[k]} of the "
+                     f"{len(_cat()):,} films in your catalogue share. {lt} comes at it {PACE_W(kreg[0])}; {ct} ({where(d)}) "
+                     f"takes it somewhere {reg if reg != 'a similar register' else 'else entirely'}. {ov}.", 1.7 + 0.6 * (60 - df[k]) / 60))
+    # 3. the same question, answered in the opposite register
+    from . import taste
+    FA, FB = taste.features(X["id"]), taste.features(d["id"])
+    th = [f.split(".", 1)[1].replace("_", " ") for f in FA & FB if f.startswith("concept:thematic.")]
+    if th and abs(shift) > 0.9:
+        opts.append(("mirror", f"Same question, opposite answer. Both are about {' and '.join(th[:2])}, but where {lt} is "
+                     f"{PACE_W(kreg[0])}, {ct} ({where(d)}) is {PACE_W(kreg[1])}: it shows what that feeling looks like "
+                     f"when nobody holds back. {ov}.", 1.3))
+    # 4. a film you loved that sits between them
+    R = emb["rated"]
+    best = None
+    for rid, r in R.items():
+        if (r.get("r") or 0) < 4.5 or rid in (X["id"], d["id"]):
+            continue
+        rv = emb["vec"].get(rid)
+        if rv is None:
+            continue
+        a, b = float(rv @ last_vec), float(rv @ cand_vec)
+        if best is None or min(a, b) > best[0]:
+            best = (min(a, b), r, a, b)
+    s1 = s2 = []
+    if best and best[0] <= 0.5:
+        best = None
+    if best:
+        _, r, a, b = best
+        RB = details(r["id"])
+        generic = {g.lower() for g in GENRE_PACE} | {"science fiction", "romance", "music"}
+        s1 = [x for x in _shared(X, RB) if x not in generic][:2]
+        s2 = [x for x in _shared(RB, d) if x not in generic][:2]
+        if not (s1 and s2):
+            best = None
+    if best:
+        _, r, a, b = best
+        opts.append(("bridge", f"The bridge is {r['t']}, which you gave {r['r']:g}★. It shares "
+                     f"{', '.join(s1) or 'its mood'} with {lt} and {', '.join(s2) or 'its mood'} with {ct}, and sits almost exactly "
+                     f"between them in your taste ({round(100 * a)}% and {round(100 * b)}%). If {r['t']} is a hinge for you, {ct} "
+                     f"({where(d)}) is the door on the other side. {ov}.", 1.0 + best[0]))
+    # 5. the crowd pairs them, though on paper they share little
+    if d["id"] in _crowd_recs(X["id"]) and i_sim < 0.55:
+        opts.append(("crowd", f"People who love {lt} keep pairing it with {ct} ({where(d)}), even though on paper they share very little. "
+                     f"The link is in how it feels rather than what happens. {ov}.", 1.0))
+    # 6. made in the same year, a world apart
+    if X.get("y") and d.get("y") == X.get("y") and (d.get("c") or [None])[0] != (X.get("c") or [None])[0]:
+        opts.append(("year", f"Made the same year as {lt} ({X['y']}), but in {', '.join((d.get('c') or ['another country'])[:1])} and "
+                     f"{reg if reg != 'a similar register' else 'with a different temperament'}: two filmmakers answering the same moment "
+                     f"in opposite ways. {ov}.", 0.6))
+    if not opts:
+        return None
+    opts.sort(key=lambda o: -(o[2] - 0.7 * used_types.get(o[0], 0)))
+    return opts[0]
+
+
+def picks(last: dict, n: int = 10) -> dict:
+    emb = _embeddings()
+    v, how = _vector(last["id"])
+    if v is None:
+        return {"items": [], "note": "Couldn't place this film in your taste space yet (too new or too obscure)."}
+    P = emb["pool"]
+    sims = P["E"] @ v
+    seen = _seen() | {last["id"]}
+    from . import taste
+    T = taste.pool_adjustments(list(P["ids"]))
+    blocked = set(T["blocked"])
+    mu = P["mu"] + np.array([T["adj"].get(int(i), [0.0])[0] for i in P["ids"]])
+    ok = np.array([i not in seen and int(i) not in blocked for i in P["ids"]])
+    base = float(emb["b_now"] or np.median(mu))
+    z = (mu - base) / max(mu.std(), 1e-6)
+    zc = np.clip(z, -2, 3) / 3
+    X = details(last["id"])
+    pids = [int(i) for i in P["ids"]]
+    K = np.nan_to_num(_registers(), nan=0.0)
+    xk = register(last["id"]) or 0.0
+    far_dir = 1.0 if xk < 0.6 else -1.0
+    tell = tell_get(last["id"]) or {}
+    rating = tell.get("overall", last.get("rating"))
+    mean = float(np.mean([r["r"] for r in emb["rated"].values() if r.get("r") is not None]) or 3.4)
+    mode = _mode(None if rating is None else float(rating), mean)
+    last_dirs = set(X.get("dir") or [])
+    smax = max(float(sims.max()), 1e-6)
+    simn = sims / smax
+    q = lambda p: float(np.quantile(sims[ok], p))
+    col = _colours()
+    xc = col.get(str(last["id"]))
+    XF = taste.features(last["id"])
+    xt = _tone(XF)
+    taken: set[int] = set()
+    used_dirs = set(last_dirs) if mode in ("mixed", "missed") else set()
+    out: dict[str, list] = {"similar": [], "flip": [], "inspired": []}
+
+    def item(i, d, tier, why):
+        return {"id": pids[i], "t": P["t"][i], "y": P["y"][i], "p": P["p"][i], "mu": round(float(P["mu"][i]), 2),
+                "lo": P["lo"][i], "hi": P["hi"][i], "tadj": T["adj"].get(pids[i], [0])[0], "sim": round(float(sims[i]), 2),
+                "lane": tier, "dir": d.get("dir") or [], "c": d.get("c") or [], "g": d.get("g") or [],
+                "why": why + T["adj"].get(pids[i], [0, []])[1], "ov": d.get("ov"), "rt": d.get("rt"), "reg": round(float(K[i]), 2)}
+
+    def usable(i):
+        return ok[i] and pids[i] not in taken
+
+    def claim(i, d):
+        dirs = set(d.get("dir") or [])
+        if dirs & used_dirs:
+            return False
+        used_dirs.update(dirs)
+        taken.add(pids[i])
+        return True
+
+    def colour_word(c):
+        if not c:
+            return None
+        return {"mono": "black-and-white or near-monochrome", "shadow": "dark, low-key images", "amber": "warm amber and gold",
+                "crimson": "blood-red colour", "verdant": "earthy greens", "cold": "cold blues and teals", "neon": "neon violets",
+                "pastel": "bright, high-key images", "muted": "muted, washed-out colour"}.get(c.get("f"), "its own palette")
+
+    def tone_word(t):
+        return "warm, funny or thrilling" if t > 0.2 else "heavy and melancholic" if t < -0.2 else "even-tempered"
+
+    pace_word = PACE_W
+
+    # ---- Tier 1: close in theme, style, pacing, tone (and colour, where we've read the stills)
+    def s_similar(i):
+        c = col.get(str(pids[i]))
+        cs = 0.0 if not (xc and c) else 1 - min(1.0, abs(c["s"] - xc["s"]) * 4 + abs(c["l"] - xc["l"]) * 2)
+        f = taste.features(pids[i]) if simn[i] > 0.5 else set()
+        ts = 1 - min(1.0, abs(_tone(f) - xt)) if f else 0.5
+        return 0.5 * simn[i] + 0.2 * (1 - min(1.0, abs(K[i] - xk) / 1.5)) + 0.1 * cs + 0.1 * ts + 0.25 * zc[i] + _aspect_bonus(last["id"], pids[i], tell)
+    cand = [i for i in np.argsort(-sims)[:400] if usable(i)]
+    if mode in ("mixed", "missed"):
+        cand = [i for i in cand if mu[i] >= np.quantile(mu[ok], 0.75)]
+    for i in sorted(cand, key=s_similar, reverse=True):
+        if len(out["similar"]) >= n:
+            break
+        d = details(pids[i])
+        if not claim(i, d):
+            continue
+        sh = _shared(X, d)
+        c = col.get(str(pids[i]))
+        bits = [f"{round(100 * simn[i])}% theme match" + (f": {', '.join(sh)}" if sh else "")]
+        same = [w for w, a, b in (("pacing", pace_word(K[i]), pace_word(xk)), ("tone", tone_word(_tone(taste.features(pids[i]))), tone_word(xt)),
+                                  ("look", colour_word(c), colour_word(xc))) if a and a == b]
+        if same:
+            bits.append("same " + ", ".join(same) + f" ({pace_word(xk)}, {tone_word(xt)}" + (f", {colour_word(xc)}" if "look" in same else "") + ")")
+        if set(d.get("dir") or []) & last_dirs:
+            bits.append("same director")
+        out["similar"].append(item(i, d, "similar", ["; ".join(bits)]))
+
+    # ---- Tier 2: a clear 180 in pace, tone and look, and little shared in theme
+    flips = []
+    for i in np.where(ok & (sims <= q(0.3)))[0]:
+        if not usable(i):
+            continue
+        f = taste.features(pids[i])
+        axes = []
+        dk = (K[i] - xk) * far_dir
+        if dk >= 0.8:
+            axes.append(("pace", f"{pace_word(xk)} → {pace_word(K[i])}"))
+        t = _tone(f)
+        if abs(t - xt) >= 0.6 and np.sign(t - xt) != 0:
+            axes.append(("tone", f"{tone_word(xt)} → {tone_word(t)}"))
+        c = col.get(str(pids[i]))
+        if xc and c and (abs(c["s"] - xc["s"]) >= 0.1 or abs(c["l"] - xc["l"]) >= 0.18) and colour_word(c) != colour_word(xc):
+            axes.append(("look", f"{colour_word(xc)} → {colour_word(c)}"))
+        gx, gc = set(X.get("g") or []), set(_lit((_cat().get(f"m{pids[i]}") or {}).get("genres"), []))
+        if gc and not (gx & gc):
+            axes.append(("genre", f"{', '.join(sorted(gx)[:2]).lower() or 'its genre'} → {', '.join(sorted(gc)[:2]).lower()}"))
+        if len(axes) >= 2 and any(a[0] == "pace" for a in axes) or len(axes) >= 3:
+            flips.append((zc[i] + 0.08 * len(axes), i, axes))
+    flips.sort(key=lambda x: -x[0])
+    for _, i, axes in flips:
+        if len(out["flip"]) >= n:
+            break
+        d = details(pids[i])
+        if not claim(i, d):
+            continue
+        out["flip"].append(item(i, d, "flip", ["flips it: " + " · ".join(a[1] for a in axes),
+                                                f"almost nothing in common in theme, and predicted {mu[i]:.1f}★ for you"]))
+
+    # ---- Tier 3: inspired follow-ups, each with its own reason
+    used_types: dict[str, int] = {}
+    df = _kw_df()
+    xkw = {k for k in (X.get("kw") or []) if df.get(k, 999) <= 60}
+    xp = {n for r, ns in _people(last["id"]).items() if r != "director" for n in ns}
+    special = []
+    for i in np.where(ok & (z > -0.8))[0]:
+        c = _cat().get(f"m{pids[i]}") or {}
+        if xkw & set(_lit(c.get("keywords"), [])) or xp & {n for r, ns in _people(pids[i]).items() if r != "director" for n in ns}:
+            special.append(i)
+    mid = np.where(ok & (sims >= q(0.25)) & (sims <= q(0.97)))[0]
+    pool = list(dict.fromkeys(special + sorted((i for i in mid if usable(i)), key=lambda i: -(zc[i] + 0.3 * simn[i]))[:220]))
+    pool = [i for i in pool if usable(i)]
+    scored = []
+    for i in pool:
+        d = details(pids[i])
+        con = _connection({**X, "id": last["id"]}, {**d, "id": pids[i]}, float(simn[i]), emb, v, P["E"][i], (xk, float(K[i])), {})
+        if con:
+            scored.append((con[2] + zc[i], i, d))
+    scored.sort(key=lambda x: -x[0])
+    for _, i, d in scored + [(None, i, d) for _, i, d in scored]:   # second pass relaxes the per-kind caps
+        if len(out["inspired"]) >= n:
+            break
+        relax = _ is None
+        if not usable(i):
+            continue
+        con = _connection({**X, "id": last["id"]}, {**d, "id": pids[i]}, float(simn[i]), emb, v, P["E"][i], (xk, float(K[i])), used_types)
+        cap = ({"year": 1, "crowd": 2, "bridge": 3}.get(con[0], 4) + (3 if relax else 0)) if con else 0
+        if not con or used_types.get(con[0], 0) >= cap or not claim(i, d):
+            continue
+        used_types[con[0]] = used_types.get(con[0], 0) + 1
+        out["inspired"].append(item(i, d, "inspired", [con[1]]))
+    items = [x for tier in ORDER[mode] for x in out[tier]]
+    return {"items": items, "tiers": [[t, TIERS[t]] for t in ORDER[mode]], "placed": how, "film": X, "mode": mode,
+            "mode_text": MODE_TEXT[mode], "rating": rating, "mean": round(mean, 2), "register": xk, "tell": tell}
+
+
+def report(force: bool = False) -> dict:
+    with _LOCK:
+        if force:
+            _C["rss_t"] = 0.0
+        last = last_watch()
+        if not last:
+            return {"last": None, "items": []}
+        r = picks(last)
+        d = r.get("film") or {}
+        last.update(p=last.get("p") or d.get("p"), dir=d.get("dir"), g=d.get("g"), c=d.get("c"),
+                    t=last.get("t") or d.get("t"), y=last.get("y") or d.get("y"))
+        rated = _embeddings()["rated"].get(last["id"])
+        if rated and last.get("rating") is None:
+            last["rating"] = rated.get("r")
+        return {"last": last, "items": r["items"], "placed": r.get("placed"), "note": r.get("note"), "mode": r.get("mode"),
+                "mode_text": r.get("mode_text"), "mean": r.get("mean"), "tiers": r.get("tiers"), "tell": r.get("tell") or {}, "aspects": ASPECTS}

@@ -30,7 +30,13 @@ class TMDB:
         self.min_interval = 1.0 / (rps or SETTINGS.tmdb_rps)
         self._lock = threading.Lock()
         self._last = 0.0
-        self.db = sqlite3.connect(PATHS.cache / "tmdb.sqlite", check_same_thread=False)
+        # timeout + WAL: the server (Add to Plex) and a retrain share this cache; without them a lookup
+        # fails with "database is locked" while the other process writes.
+        self.db = sqlite3.connect(PATHS.cache / "tmdb.sqlite", check_same_thread=False, timeout=30)
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         self.db.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, v TEXT, t REAL)")
         self._dblock = threading.Lock()
         self.calls = 0

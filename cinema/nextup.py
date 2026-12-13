@@ -483,7 +483,7 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
         opts.append(("hands", f"{said}. In {ct} ({where(d)}, directed by {', '.join(d.get('dir') or ['someone else'])}) "
                      f"{'the same face' if shared[0][0] == 'cast' else 'the same craft'} turns up in "
                      f"{'a ' + reg + ' film' if reg != 'a similar register' else 'another key entirely'}, so back to back you can feel exactly how much of "
-                     f"{lt} was {lead}'s doing. {ov}.", 2.1 + 0.3 * len(shared) + (0.4 if shared[0][0] == "cast" else 0)))
+                     f"{lt} was {lead}'s doing. {ov}.", 1.5 + 0.3 * len(shared) + {"cast": 1.0, "dop": 0.8, "composer": 0.8, "writer": 0.6, "editor": 0.4}.get(shared[0][0], 0.1)))
     # 2. a rare motif only a handful of films share
     df = _kw_df()
     rare = sorted((k for k in set(X.get("kw") or []) & set(d.get("kw") or []) if df.get(k, 999) <= 60), key=lambda k: df[k])

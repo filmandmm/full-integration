@@ -13,9 +13,10 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+desktop = ["pywebview>=5"]
 
 [project.scripts]
 cinema = "cinema.cli:main"
 
 [tool.setuptools]
-packages = ["cinema", "cinema.plugins"]
+packages = ["cinema", "cinema.plugins", "cinema.acquire"]

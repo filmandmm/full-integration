@@ -1,4 +1,21 @@
-# cinema-intelligence-learning
+# Cinematic Intelligence + Add to Plex
+
+**One app for what to watch next and for getting it onto Plex.** It is the Cinematic Intelligence
+recommender, imported from `cinema-intelligence-learning` @ `fb1bce5`, with an **Add to Plex** button on
+every film. Press the button and the app does the rest:
+
+1. It finds the best release (remux first, trusted groups, seeders) across TorrentLeech (via Prowlarr), seedpool, Torrentio, TorBox search and Debrid Media Manager hashlists (via Zilean).
+2. It sends that release to TorBox.
+3. When TorBox has it, it downloads the film straight into your Plex folder on `D:`.
+4. It tells Plex to scan the folder.
+
+There is no clicking between sites. See **[docs/ADD_TO_PLEX.md](docs/ADD_TO_PLEX.md)**.
+
+- **Desktop app:** `python -m cinema app`, or double-click `scripts\windows-app.bat`. `scripts\windows-shortcut.bat` adds a Desktop and Start-menu icon.
+- **Phone app:** the same app over Tailscale, added to the Home Screen (below). The Plex button works from the phone, and the download runs on the PC.
+- **Keys:** keys and tokens live only in `.env`, which is git-ignored. This repository is public. `.env.example` lists every setting.
+
+---
 
 A personal cinematic intelligence system built from your Letterboxd history. It models *your* taste with
 interpretable statistics, predicts ratings for unseen films with calibrated uncertainty, explains every

@@ -1,0 +1,291 @@
+"""Add to Plex jobs: one per film, run in a background thread, saved to data/state/plex_jobs.json so they
+survive a restart (a job that was waiting on TorBox or downloading picks up where it left off).
+
+Steps and statuses shown in the app:
+  queued -> looking (film details, Plex check, source search) -> adding (to TorBox) -> torbox (TorBox downloading)
+  -> downloading (to your Plex folder) -> scanning (Plex) -> done            | in_plex | failed | cancelled
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+from ..config import PATHS
+from . import release, sources
+from .http import download, request
+from .plex import Plex, folder_name, plex_path, safe_name
+from .settings import AcquireSettings, load
+from .torbox import TorBox
+
+FILE = PATHS.state / "plex_jobs.json"
+_LOCK = threading.RLock()
+_JOBS: dict[str, dict] = {}
+_STOP: set[str] = set()
+_WORKERS = threading.BoundedSemaphore(3)        # at most 3 films moving at once
+ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
+
+
+def _save() -> None:
+    with _LOCK:
+        tmp = FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(list(_JOBS.values()), indent=1, default=str), encoding="utf-8")
+        os.replace(tmp, FILE)
+
+
+def _load() -> None:
+    if _JOBS or not FILE.exists():
+        return
+    try:
+        for j in json.loads(FILE.read_text(encoding="utf-8")):
+            _JOBS[j["id"]] = j
+    except Exception:
+        pass
+
+
+def _upd(j: dict, **kw) -> None:
+    with _LOCK:
+        j.update(kw, updated=time.time())
+        if "msg" in kw:
+            j.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {kw['msg']}")
+            del j["log"][:-40]
+        _save()
+
+
+def list_jobs() -> list[dict]:
+    with _LOCK:
+        _load()
+        return sorted(({k: v for k, v in j.items() if k not in ("candidates",)} for j in _JOBS.values()),
+                      key=lambda j: j.get("created", 0), reverse=True)
+
+
+def get(job_id: str) -> dict | None:
+    with _LOCK:
+        _load()
+        return _JOBS.get(job_id)
+
+
+def cancel(job_id: str) -> bool:
+    with _LOCK:
+        j = _JOBS.get(job_id)
+        if not j or j["status"] not in ACTIVE:
+            return False
+        _STOP.add(job_id)
+        _upd(j, status="cancelled", msg="cancelled from the app")
+        return True
+
+
+def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None) -> dict:
+    with _LOCK:
+        _load()
+        for j in _JOBS.values():
+            if j["tmdb"] == tmdb_id and j["status"] in ACTIVE:
+                return j
+        j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
+             "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": []}
+        _JOBS[j["id"]] = j
+        _save()
+    threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
+    return j
+
+
+def resume_unfinished() -> int:
+    """Called at server start: continue jobs that were running when the server stopped."""
+    with _LOCK:
+        _load()
+        todo = [j["id"] for j in _JOBS.values() if j["status"] in ACTIVE]
+    for jid in todo:
+        threading.Thread(target=_run, args=(jid,), daemon=True).start()
+    return len(todo)
+
+
+# ------------------------------------------------------------------ the pipeline
+_CAT: dict = {}
+
+
+def _catalog() -> dict:
+    if not _CAT:
+        from ..catalog import load_catalog
+        _CAT.update(load_catalog())
+    return _CAT
+
+
+def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
+    """Title, year, IMDb id and alternative titles from TMDB (the recommender's own cached client)."""
+    film = {"tmdb": tmdb_id, "title": title, "year": year, "imdb": None, "alt": []}
+    try:   # the recommender's committed catalog already holds ~18k films with IMDb ids: no API call needed
+        c = _catalog().get(f"m{tmdb_id}")
+        if c and c.get("imdb_id"):
+            film.update(title=c.get("title") or title, year=c.get("year") or year, imdb=c["imdb_id"],
+                        alt=[c["original_title"]] if c.get("original_title") and c["original_title"] != c.get("title") else [])
+            return film
+    except Exception:
+        pass
+    try:
+        from ..tmdb import TMDB
+        api = TMDB()
+        d = api.get(f"/movie/{tmdb_id}", append_to_response="external_ids,alternative_titles") or {}
+        film["title"] = d.get("title") or title
+        film["year"] = int((d.get("release_date") or "0")[:4]) or year
+        film["imdb"] = d.get("imdb_id") or (d.get("external_ids") or {}).get("imdb_id")
+        alt = [d.get("original_title")] + [a.get("title") for a in (d.get("alternative_titles") or {}).get("titles", [])
+                                          if a.get("iso_3166_1") in ("US", "GB")]
+        film["alt"] = [a for a in alt if a and a != film["title"]]
+    except Exception as e:
+        film["tmdb_error"] = str(e)[:200]
+    return film
+
+
+def find_candidates(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], dict]:
+    cands, report = sources.search_all(s, film, log=log)
+    cands = [c for c in cands if c.get("hash") or c.get("magnet") or c.get("torrent_url")]
+    if s.torbox_key:
+        try:
+            hs = [c["hash"] for c in cands if c.get("hash") and not c.get("cached")]
+            got = TorBox(s.torbox_key).cached(hs) if hs else set()
+            for c in cands:
+                if c.get("hash") in got:
+                    c["cached"] = True
+        except Exception as e:
+            log(f"  TorBox cache check failed: {e}")
+    if s.min_seeders:
+        cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
+    return release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb), report
+
+
+def _stopped(j: dict) -> bool:
+    return j["id"] in _STOP
+
+
+def _run(job_id: str) -> None:
+    j = get(job_id)
+    if not j:
+        return
+    with _WORKERS:
+        try:
+            _pipeline(j)
+        except InterruptedError:
+            _upd(j, status="cancelled")
+        except Exception as e:
+            _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
+
+
+def _pipeline(j: dict) -> None:
+    s = load()
+    if s.missing():
+        raise RuntimeError("Add to Plex isn't set up yet: add " + ", ".join(s.missing()) + " to .env (see docs/ADD_TO_PLEX.md)")
+    tb = TorBox(s.torbox_key)
+    plex = Plex(s.plex_url, s.plex_token)
+    # 1. film + Plex check -------------------------------------------------------------
+    if j["status"] in ("queued", "looking"):
+        _upd(j, status="looking", msg="looking up the film")
+        film = film_info(j["tmdb"], j.get("title", ""), j.get("year"))
+        _upd(j, title=film["title"], year=film["year"], imdb=film["imdb"])
+        try:
+            sec = plex.section_for(s.movies_dir, s.plex_section)
+            if sec:
+                j["section"] = sec["id"]
+                hit = plex.find(sec["id"], film["tmdb"], film["imdb"], film["title"], film["year"])
+                if hit:
+                    return _upd(j, status="in_plex", progress=1.0, msg=f"already in Plex: {hit['title']} ({hit.get('year')})")
+        except Exception as e:
+            _upd(j, msg=f"Plex check skipped: {e}")
+        _upd(j, msg="searching " + ", ".join(s.sources()))
+        cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m))
+        good = [c for c in cands if c["score"] != float("-inf")]
+        _upd(j, sources=report, n_found=len(cands))
+        if j.get("pick"):
+            good = [c for c in good if c.get("hash") == j["pick"]] + [c for c in good if c.get("hash") != j["pick"]]
+        if not good:
+            raise RuntimeError(f"no usable release found ({len(cands)} seen)")
+        j["candidates"] = good[:8]
+        _upd(j, status="adding")
+    # 2. add to TorBox (falls back to the next release if one is refused) ---------------
+    if j["status"] == "adding":
+        last = None
+        for c in j.get("candidates", []):
+            if _stopped(j):
+                raise InterruptedError
+            try:
+                _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
+                if c.get("private") and c.get("torrent_url"):
+                    blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+                    r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
+                else:
+                    r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"])
+                _upd(j, status="torbox", torbox_id=r.get("torrent_id"), chosen={k: c.get(k) for k in
+                     ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
+                     msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
+                break
+            except Exception as e:
+                last = e
+                _upd(j, msg=f"TorBox refused it ({e}); trying the next release")
+        else:
+            raise RuntimeError(f"TorBox refused every release: {last}")
+    # 3. wait for TorBox --------------------------------------------------------------------
+    if j["status"] == "torbox":
+        t0 = time.time()
+        while True:
+            if _stopped(j):
+                raise InterruptedError
+            t = tb.info(j["torbox_id"])
+            if TorBox.ready(t):
+                j["files"] = t["files"]
+                break
+            p = float(t.get("progress") or 0)
+            _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
+                 speed=t.get("download_speed"))
+            if time.time() - t0 > s.wait_hours * 3600:
+                raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
+            time.sleep(15 if p < 0.98 else 5)
+        _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
+    # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
+    if j["status"] == "downloading":
+        files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
+        if not files:
+            raise RuntimeError("the torrent has no video file")
+        name = folder_name(j["title"], j.get("year"), j["tmdb"])
+        folder = Path(s.movies_dir) / name
+        total = sum(f.get("size") or 0 for f in files) or 1
+        done_before = 0
+        main_ext = os.path.splitext(files[0]["name"])[1].lower()
+        for i, f in enumerate(files):
+            ext = os.path.splitext(f["name"])[1].lower()
+            if i == 0:
+                dest = folder / (name + ext)
+            else:   # keep subtitle language hints: 'Movie (2014) {tmdb-1}.en.srt'
+                stem = os.path.splitext(os.path.basename(f.get("short_name") or f["name"]))[0]
+                lang = stem.rsplit(".", 1)[-1] if "." in stem and len(stem.rsplit(".", 1)[-1]) <= 12 else safe_name(stem)[:30]
+                dest = folder / f"{name}.{lang}{ext}"
+            if dest.exists() and dest.stat().st_size == (f.get("size") or -1):
+                done_before += f.get("size") or 0
+                continue
+            url = tb.link(j["torbox_id"], f["id"])
+            base = done_before
+            last_save = [0.0]
+
+            def prog(done, tot, base=base):
+                if time.time() - last_save[0] > 2:
+                    last_save[0] = time.time()
+                    _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
+            download(url, dest, progress=prog, should_stop=lambda: _stopped(j))
+            done_before += f.get("size") or 0
+        _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, msg=f"saved to {folder}")
+    # 5. tell Plex -------------------------------------------------------------------------
+    if j["status"] == "scanning":
+        sec = j.get("section") or (plex.section_for(s.movies_dir, s.plex_section) or {}).get("id")
+        if sec:
+            plex.scan(sec, plex_path(j["folder"], s.movies_dir, s.plex_path_as_seen_by_plex))
+            _upd(j, msg="Plex is scanning the folder")
+        else:
+            _upd(j, msg="couldn't tell which Plex library holds that folder; set PLEX_SECTION_ID")
+        if s.torbox_delete_after and not (j.get("chosen") or {}).get("private"):
+            try:
+                tb.delete(j["torbox_id"])
+            except Exception:
+                pass
+        _upd(j, status="done", progress=1.0, msg="done: it's in Plex")

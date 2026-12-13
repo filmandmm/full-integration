@@ -55,6 +55,16 @@ class Handler(SimpleHTTPRequestHandler):
         tok = os.environ.get("CINEMA_TOKEN")
         return not tok or self.headers.get("X-Cinema-Token") == tok
 
+    def _same_origin(self) -> bool:
+        """Downloads are triggered by POST, so refuse requests another website makes from your browser:
+        they must be JSON (which forces a CORS preflight this server never approves) and, when the browser
+        names an origin, it must be this server's own."""
+        from urllib.parse import urlsplit
+        if "application/json" not in (self.headers.get("Content-Type") or ""):
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or urlsplit(origin).netloc == (self.headers.get("Host") or "")
+
     def _json(self, code: int, obj) -> None:
         b = json.dumps(obj).encode()
         self.send_response(code)
@@ -101,6 +111,26 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, film_detail(compact_movie(d)) if d else {"error": "not found"})
             except Exception as e:
                 return self._json(502, {"error": str(e)})
+        if u.path == "/api/plex/status":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from .acquire import jobs
+            from .acquire.settings import load
+            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60]})
+        if u.path == "/api/plex/releases":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .acquire import jobs
+                from .acquire.settings import load
+                tid = int((parse_qs(u.query).get("tmdb") or ["0"])[0])
+                film = jobs.film_info(tid)
+                cands, report = jobs.find_candidates(load(), film, log=lambda m: None)
+                keep = ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "score", "private")
+                out = [{k: c.get(k) for k in keep} for c in cands if c["score"] != float("-inf")][:25]
+                return self._json(200, {"film": film, "releases": out, "sources": report})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if self.path.startswith("/api/status"):
             return self._json(200, {"server": True, "running": STATE["running"], "last": STATE["last"],
                                     "log": STATE["log"][-30:]})
@@ -121,6 +151,21 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/feedback":
             evs = body.get("events", [])
             return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
+        if self.path.startswith("/api/plex/") and not self._same_origin():
+            return self._json(403, {"error": "cross-site request refused"})
+        if self.path == "/api/plex/add":
+            from .acquire import jobs
+            try:
+                tid = int(body.get("tmdb_id"))
+            except (TypeError, ValueError):
+                return self._json(400, {"error": "tmdb_id required"})
+            y = body.get("year")
+            j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
+                            body.get("hash") or None)
+            return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
+        if self.path == "/api/plex/cancel":
+            from .acquire import jobs
+            return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})
         if self.path in ("/api/retrain", "/api/sync", "/api/full"):
             if STATE["running"]:
                 return self._json(409, {"error": "a job is already running"})
@@ -133,6 +178,18 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
 
+def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), Handler)
+    try:
+        from .acquire import jobs
+        n = jobs.resume_unfinished()
+        if n:
+            print(f"Resuming {n} unfinished Add to Plex job(s)")
+    except Exception as e:  # never stop the app from starting
+        print("Add to Plex resume skipped:", e)
+    return srv
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
     print(f"Serving {PATHS.web} on http://{host}:{port}")
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    make_server(host, port).serve_forever()

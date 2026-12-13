@@ -1,0 +1,151 @@
+"""Parse release names and rank them.
+
+A release name like ``Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe`` is turned into
+resolution / source / group / extras, then scored with the weights in config/release_prefs.json.
+Every score comes with the reasons behind it, so the app can show *why* a release was picked.
+"""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+
+from .settings import release_prefs
+
+VIDEO_EXT = (".mkv", ".mp4", ".m2ts", ".avi", ".m4v", ".ts", ".mov", ".wmv")
+SUB_EXT = (".srt", ".ass", ".ssa", ".sub", ".idx", ".sup")
+
+
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    s = s.replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def parse(name: str) -> dict:
+    n = name or ""
+    low = n.lower()
+    tok = re.sub(r"[\[\]().,_+]", " ", low)
+    out: dict = {"name": n}
+    m = re.search(r"\b(2160|1080|720|576|480)[pi]\b", tok)
+    out["res"] = int(m.group(1)) if m else (2160 if re.search(r"\b(4k|uhd)\b", tok) else None)
+    if re.search(r"\bremux\b", tok):
+        src = "remux"
+    elif re.search(r"\b(bluray|blu ray|bdrip|brrip|bd25|bd50|uhd bluray)\b", tok):
+        src = "bluray"
+    elif re.search(r"\b(web[ .-]?dl|webdl|amzn|nf|dsnp|atvp|hmax|max|itunes)\b", tok) and not re.search(r"\bwebrip\b", tok):
+        src = "web-dl"
+    elif re.search(r"\b(webrip|web)\b", tok):
+        src = "webrip"
+    elif re.search(r"\bhdtv\b", tok):
+        src = "hdtv"
+    elif re.search(r"\b(dvdrip|dvd|dvd5|dvd9)\b", tok):
+        src = "dvd"
+    elif re.search(r"\b(cam|hdcam|ts|telesync|hdts|tc|telecine|scr|screener)\b", tok):
+        src = "cam"
+    else:
+        src = None
+    out["source"] = src
+    ex = []
+    if re.search(r"\b(hdr|hdr10|hdr10plus|hdr10\+)\b", low):
+        ex.append("hdr")
+    if re.search(r"\b(dv|dovi|dolby ?vision)\b", tok):
+        ex.append("dv")
+    if "atmos" in low:
+        ex.append("atmos")
+    if "truehd" in low:
+        ex.append("truehd")
+    if re.search(r"dts[ .-]?(hd|x)", low):
+        ex.append("dts-hd")
+    if "criterion" in low:
+        ex.append("criterion")
+    out["extras"] = ex
+    g = re.search(r"-\s*([A-Za-z0-9][A-Za-z0-9._]{1,24})\s*(?:\.(?:mkv|mp4|avi|m2ts))?\s*(?:\[[^\]]*\])?\s*$", n)
+    out["group"] = g.group(1) if g else None
+    y = re.findall(r"(?<!\d)(19[0-9]{2}|20[0-9]{2})(?!\d)", n)
+    out["year"] = int(y[0]) if y else None
+    out["tv"] = bool(re.search(r"\bs\d{1,2}e\d{1,3}\b|\bs\d{1,2}\b.*\bcomplete\b|\bseason\b", tok))
+    return out
+
+
+def title_matches(release: str, title: str, year: int | None, alt_titles: list[str] | None = None) -> bool:
+    """Used for sources searched by text (not by IMDb id): the release must start with the film's title
+    and carry the right year (±1, release-year disagreements are common)."""
+    r = norm(release)
+    p = parse(release)
+    if year and p["year"] and abs(p["year"] - year) > 1:
+        return False
+    for t in [title, *(alt_titles or [])]:
+        nt = norm(t)
+        if nt and (r.startswith(nt + " ") or r == nt):
+            return True
+    return False
+
+
+def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float = 120) -> tuple[float, list[str]]:
+    """Return (score, reasons). Score is -inf for releases that must never be picked."""
+    P = prefs or release_prefs()
+    p = parse(c.get("title", ""))
+    why: list[str] = []
+    low = norm(c.get("title", ""))
+    words = set(low.split())
+    for w in P.get("reject_words", []):
+        if (" " in w and w in low) or w in words:
+            return -math.inf, [f"rejected: '{w}' in name"]
+    if p["tv"]:
+        return -math.inf, ["rejected: TV episode/season"]
+    if p["res"] and p["res"] > max_res:
+        return -math.inf, [f"rejected: {p['res']}p is above your {max_res}p limit"]
+    size_gb = (c.get("size") or 0) / 1e9
+    if size_gb and size_gb > max_gb:
+        return -math.inf, [f"rejected: {size_gb:.0f} GB is above your {max_gb:.0f} GB limit"]
+    if size_gb and size_gb < 0.3:
+        return -math.inf, ["rejected: too small to be a feature film"]
+    s = 0.0
+    if p["res"]:
+        v = P["resolution"].get(str(p["res"]), 0); s += v; why.append(f"{p['res']}p {v:+.0f}")
+    if p["source"]:
+        v = P["source"].get(p["source"], 0)
+        if v <= -500:
+            return -math.inf, ["rejected: cam/telesync"]
+        s += v; why.append(f"{p['source']} {v:+.0f}")
+    for e in p["extras"]:
+        v = P["extras"].get(e, 0); s += v
+        if v:
+            why.append(f"{e} {v:+.0f}")
+    g = (p["group"] or "").lower()
+    if g:
+        for tier in ("top", "good", "avoid"):
+            if g in {x.lower() for x in P["groups"].get(tier, [])}:
+                v = P["group_points"][tier]; s += v; why.append(f"group {p['group']} ({tier}) {v:+.0f}")
+                break
+    seeds = c.get("seeders")
+    if seeds is not None:
+        v = P.get("seeders_weight", 3.0) * math.log2(1 + max(0, seeds)); s += v; why.append(f"{seeds} seeders {v:+.1f}")
+    if c.get("cached"):
+        v = P.get("cached_bonus", 25); s += v; why.append(f"instant on TorBox {v:+.0f}")
+    if c.get("private"):
+        v = P.get("private_bonus", 0); s += v
+    return s, why
+
+
+def rank(cands: list[dict], **kw) -> list[dict]:
+    out = []
+    for c in cands:
+        sc, why = score(c, **kw)
+        c = {**c, "score": sc, "why": why, **{k: v for k, v in parse(c.get("title", "")).items() if k in ("res", "source", "group")}}
+        out.append(c)
+    out.sort(key=lambda c: (c["score"] != -math.inf, c["score"], c.get("seeders") or 0), reverse=True)
+    return out
+
+
+def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:
+    """From a finished torrent's file list choose the main video (largest non-sample) and its subtitles."""
+    vids = [f for f in files if str(f.get("name", "")).lower().endswith(VIDEO_EXT) and "sample" not in str(f.get("name", "")).lower()]
+    if not vids:
+        return []
+    main = max(vids, key=lambda f: f.get("size") or 0)
+    out = [main]
+    if subtitles:
+        out += [f for f in files if str(f.get("name", "")).lower().endswith(SUB_EXT)][:20]
+    return out

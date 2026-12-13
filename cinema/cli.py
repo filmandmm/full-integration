@@ -11,6 +11,9 @@
   doctor                check .env, TMDB key, Letterboxd feed and data, with fixes
   feedback <file.json>  import feedback copied from the phone app
   standalone <out.html> build a single self-contained HTML file (app + data)
+  app [--port --host]   desktop app: the app in its own window, server + Add to Plex running inside it
+  plex-check            test the Add to Plex settings: TorBox, Plex, folder, and every release source
+  plex-add <tmdb id|title> [--dry-run]  find the best release and add it to Plex (dry run: only show the ranking)
 """
 from __future__ import annotations
 
@@ -33,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("feedback"); p.add_argument("file", type=Path)
     p = sub.add_parser("standalone"); p.add_argument("out", type=Path); p.add_argument("--fragment", action="store_true")
     p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+    p = sub.add_parser("app"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+    sub.add_parser("plex-check")
+    p = sub.add_parser("plex-add"); p.add_argument("film", nargs="+"); p.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
 
     if a.cmd == "import":
@@ -74,6 +80,15 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "standalone":
         from .standalone import build
         print("wrote", build(a.out, fragment=a.fragment))
+    elif a.cmd == "app":
+        from .desktop import run
+        return run(a.port, a.host)
+    elif a.cmd == "plex-check":
+        from .acquire.check import run
+        return run()
+    elif a.cmd == "plex-add":
+        from .acquire.check import add
+        return add(" ".join(a.film), dry_run=a.dry_run)
     elif a.cmd == "doctor":
         from .doctor import run
         return run()

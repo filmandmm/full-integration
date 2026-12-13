@@ -1,0 +1,60 @@
+"""TorBox API v1 client (https://api.torbox.app, spec: https://api.torbox.app/openapi.json, checked 2026-12-13)."""
+from __future__ import annotations
+
+from .http import multipart, request
+
+BASE = "https://api.torbox.app/v1/api"
+
+
+class TorBox:
+    def __init__(self, key: str):
+        if not key:
+            raise ValueError("TORBOX_API_KEY is not set")
+        self.key = key
+        self.h = {"Authorization": f"Bearer {key}"}
+
+    def _ok(self, r):
+        if isinstance(r, dict) and r.get("success") is False:
+            raise RuntimeError(f"TorBox: {r.get('error') or ''} {r.get('detail') or ''}".strip())
+        return r.get("data") if isinstance(r, dict) else r
+
+    def me(self) -> dict:
+        return self._ok(request("GET", f"{BASE}/user/me", headers=self.h))
+
+    def cached(self, hashes: list[str]) -> set[str]:
+        """Hashes TorBox can serve instantly. Uncached hashes are simply absent from the answer."""
+        out: set[str] = set()
+        hs = [h.lower() for h in hashes if h]
+        for i in range(0, len(hs), 100):
+            d = self._ok(request("POST", f"{BASE}/torrents/checkcached", params={"format": "list", "list_files": "false"},
+                                 headers=self.h, json_body={"hashes": hs[i:i + 100]}))
+            for x in d or []:
+                if isinstance(x, dict) and x.get("hash"):
+                    out.add(x["hash"].lower())
+        return out
+
+    def add(self, *, magnet: str | None = None, torrent: bytes | None = None, name: str | None = None,
+            seed: int = 1) -> dict:
+        """seed: 1 auto, 2 always seed (use for private trackers), 3 never. Returns {hash, torrent_id, ...}."""
+        fields = {"seed": str(seed), "allow_zip": "false", "name": name}
+        if magnet:
+            fields["magnet"] = magnet
+        body, ct = multipart(fields, {"file": ("release.torrent", torrent)} if torrent else None)
+        return self._ok(request("POST", f"{BASE}/torrents/createtorrent", headers={**self.h, "Content-Type": ct},
+                                data=body, timeout=120))
+
+    def info(self, torrent_id: int) -> dict:
+        return self._ok(request("GET", f"{BASE}/torrents/mylist", params={"id": torrent_id, "bypass_cache": "true"},
+                                headers=self.h))
+
+    def link(self, torrent_id: int, file_id: int) -> str:
+        return self._ok(request("GET", f"{BASE}/torrents/requestdl",
+                                params={"token": self.key, "torrent_id": torrent_id, "file_id": file_id, "redirect": "false"}))
+
+    def delete(self, torrent_id: int) -> None:
+        self._ok(request("POST", f"{BASE}/torrents/controltorrent", headers=self.h,
+                         json_body={"operation": "delete", "torrent_id": torrent_id}))
+
+    @staticmethod
+    def ready(t: dict) -> bool:
+        return bool(t) and bool(t.get("download_finished") or t.get("download_present")) and bool(t.get("files"))

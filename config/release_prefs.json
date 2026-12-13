@@ -1,0 +1,16 @@
+{
+  "_comment": "How Add to Plex ranks releases. Higher total wins. Copy to data/state/release_prefs.json to customise without touching the repo. Group names are matched case-insensitively against the release group (the part after the last '-').",
+  "resolution": {"2160": 40, "1080": 30, "720": 8, "576": 0, "480": -10},
+  "source": {"remux": 60, "bluray": 30, "web-dl": 18, "webrip": 10, "hdtv": 0, "dvd": -5, "cam": -1000},
+  "extras": {"hdr": 4, "dv": 4, "atmos": 3, "truehd": 3, "dts-hd": 3, "criterion": 6},
+  "groups": {
+    "top": ["FraMeSToRe", "NAHOM", "EPSiLON", "BLURANiUM", "KRaLiMaRKo", "PmP", "SiCFoI", "TRiToN", "BHDStudio", "CtrlHD", "DON", "HiFi", "NTb", "ZQ", "decibeL", "W4NK3R", "playHD", "BiTOR", "TERMiNAL", "FoRM", "PTer", "ATELiER", "HQMUX", "SURFINBIRD"],
+    "good": ["FGT", "BenTheMen", "SPARKS", "AMIABLE", "GECKOS", "ROVERS", "DEFLATE", "TOMMY", "FLUX", "CMRG", "NTG", "SMURF", "MZABI", "TEPES", "BYNDR", "KOGi", "HONE", "PHOBOS", "VietHD", "HDS", "D-Z0N3", "SbR", "iFT", "NCmt", "W4F", "EbP", "Geek", "TayTO", "LoRD", "MTeam", "CHD", "WiKi"],
+    "avoid": ["YIFY", "YTS", "EVO", "MeGusta", "aXXo", "PSA", "Tigole", "QxR", "RARBG", "GalaxyRG", "TGx", "ION10", "HDCAM", "Pahe", "ShAaNiG"]
+  },
+  "group_points": {"top": 30, "good": 22, "avoid": -40},
+  "seeders_weight": 3.0,
+  "cached_bonus": 25,
+  "private_bonus": 4,
+  "reject_words": ["sample", "trailer", "3d", "hsbs", "h-sbs", "hou", "extras", "featurette", "telesync", "hdts", "hdcam", "camrip", "workprint"]
+}

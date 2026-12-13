@@ -17,7 +17,7 @@
   const S = {
     b: null, tab: store.get("cinema.tab2", "next"), disc: "pantheon", role: "director", taste: "pantheon",
     events: store.get("cinema.events.v1", []), server: false, adj: new Map(), q: "", open: {}, win: "30",
-    traitKind: "All", pantheonOnly: false, live: [], liveQ: "", fav: store.get("cinema.fav", "chart"), favDir: "top", favMin: 4,
+    traitKind: "All", pantheonOnly: false, plex: { cfg: null, by: new Map() }, live: [], liveQ: "", fav: store.get("cinema.fav", "chart"), favDir: "top", favMin: 4,
   };
 
   // ---------------------------------------------------------------- data
@@ -87,7 +87,7 @@
   async function detectServer() {
     if (window.__BUNDLE__) return;
     try { const r = await fetch("api/status", { cache: "no-store" }); S.server = r.ok && (await r.json()).server === true; } catch { S.server = false; }
-    if (S.server) pushEvents();
+    if (S.server) { pushEvents(); refreshPlex().then(render); }
   }
   // private cloud store when running as a claude.ai artifact (owner-only)
   const EF = ["type", "tmdb_id", "media_type", "rating", "reason", "ts", "title", "note", "rewatch", "date", "year"];
@@ -133,10 +133,85 @@
     const p = pred(it); const reasons = it.reasons || (it.explain?.for || []).slice(0, 2).map((r) => r.label);
     const prob = opts.p3 && it.p3 != null ? ` · ${pct(it.p3)} ≥3★` : "";
     return `<button class="pick" data-film="${it.id}">${poster(it, 64)}<div style="min-width:0"><div class="top"><b>${h(it.t)} <span class="muted">${h(it.y)}</span></b><span class="num">${fmt(p.mu, 1)}★</span></div>
-      <div class="sub small muted">${h((it.dir || [])[0] || S.b.films[it.id]?.crew?.director?.[0] || "")}${it.pantheon ? ` <span class="star">★ pantheon</span>` : ""}${prob}${p.upd ? ` · <span class="updated">${sgn(p.upd, 1)} on phone</span>` : ""}</div>
+      <div class="sub small muted">${h((it.dir || [])[0] || S.b.films[it.id]?.crew?.director?.[0] || "")}${it.pantheon ? ` <span class="star">★ pantheon</span>` : ""}${prob}${p.upd ? ` · <span class="updated">${sgn(p.upd, 1)} on phone</span>` : ""} ${plexBtn(it.id, it.t, it.y)}</div>
       ${strip(p.lo, p.hi, p.mu)}<ul class="why-list">${reasons.slice(0, 4).map((r) => `<li>${h(r)}</li>`).join("")}</ul></div></button>`;
   }
   const pickList = (items, opts) => `<div class="plain">${items.filter((it) => !excluded().has(it.id)).map((it) => pick(it, opts)).join("") || `<div class="empty">Nothing left here. Retrain to refresh.</div>`}</div>`;
+  // ---------------------------------------------------------------- Add to Plex
+  const PLEX_ACTIVE = new Set(["queued", "looking", "adding", "torbox", "downloading", "scanning"]);
+  function plexLabel(j) {
+    if (!j) return "＋ Plex";
+    const p = Math.round((j.progress || 0) * 100);
+    return ({ queued: "Queued…", looking: "Finding release…", adding: "Sending to TorBox…", torbox: `TorBox ${p}%`,
+      downloading: `To Plex ${p}%`, scanning: "Plex scanning…", done: "In Plex ✓", in_plex: "In Plex ✓",
+      failed: "Failed · retry", cancelled: "＋ Plex" })[j.status] || "＋ Plex";
+  }
+  function plexBtn(id, t, y) {
+    if (!S.server) return "";
+    const j = S.plex.by.get(id); const st = j ? j.status : "none";
+    return `<span class="plexbtn" role="button" tabindex="0" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}" data-st="${h(st)}" aria-label="Add ${h(t)} to Plex">${h(plexLabel(j))}</span>`;
+  }
+  function plexPanel(id, t, y) {
+    if (!S.server) return "";
+    const cfg = S.plex.cfg; const j = S.plex.by.get(id);
+    const ch = j?.chosen; const busy = j && PLEX_ACTIVE.has(j.status);
+    const setup = cfg && !cfg.ready ? `<p class="small muted" style="margin:0">Not set up yet: add ${h(cfg.missing.join(", "))} to <span class="mono">.env</span> on your PC (see docs/ADD_TO_PLEX.md).</p>` : "";
+    return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>
+      <div class="row">${busy ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : `<button class="btn primary" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}">${j && (j.status === "done" || j.status === "in_plex") ? "In Plex ✓" : "Add to Plex"}</button>`}
+      <button class="btn ghost" data-plexrel="${id}">Choose release</button></div>
+      ${j ? `<div class="small"><b>${h(plexLabel(j))}</b>${j.error ? ` · <span class="bad">${h(j.error)}</span>` : ""}</div>${j.progress != null && busy ? `<div class="plexbar"><i style="width:${Math.round((j.progress || 0) * 100)}%"></i></div>` : ""}` : ""}
+      ${ch ? `<div class="small muted mono" style="word-break:break-all">${h(ch.title)}${ch.size ? " · " + (ch.size / 1e9).toFixed(1) + " GB" : ""}${ch.source ? " · " + h(ch.source) : ""}</div>` : ""}
+      ${j?.log?.length ? `<details class="small muted"><summary>Log</summary><pre class="mono" style="white-space:pre-wrap;margin:4px 0 0">${h(j.log.slice(-12).join("\n"))}</pre></details>` : ""}
+      ${setup}<div data-plexlist></div></div>`;
+  }
+  let plexTimer = null, plexSig = "";
+  async function refreshPlex() {
+    clearTimeout(plexTimer);
+    if (!S.server) return;
+    try {
+      const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
+      if (r.ok) {
+        const d = await r.json(); S.plex.cfg = d.config;
+        const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by;
+        const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
+        if (sig !== plexSig) { plexSig = sig; paintPlex(); }
+      }
+    } catch { /* PC unreachable: try again later */ }
+    const active = [...S.plex.by.values()].some((j) => PLEX_ACTIVE.has(j.status));
+    plexTimer = setTimeout(refreshPlex, active ? 3000 : 30000);
+  }
+  function paintPlex() {
+    document.querySelectorAll("span.plexbtn[data-plex]").forEach((el) => {
+      const j = S.plex.by.get(Number(el.dataset.plex)); el.textContent = plexLabel(j); el.dataset.st = j ? j.status : "none"; });
+    const pp = document.querySelector("[data-plexpanel]");
+    if (pp) { const sh = pp.closest(".sheet"); const keep = pp.querySelector("[data-plexlist]")?.innerHTML || "";
+      pp.outerHTML = plexPanel(Number(pp.dataset.plexpanel), sh?.dataset.title, sh?.dataset.year);
+      const np = document.querySelector("[data-plexpanel] [data-plexlist]"); if (np) np.innerHTML = keep; }
+  }
+  async function plexAdd(id, t, y, hash) {
+    const j = S.plex.by.get(id);
+    if (j && (j.status === "done" || j.status === "in_plex") && !hash) return toast("Already in Plex");
+    if (j && PLEX_ACTIVE.has(j.status)) return toast("Already on its way");
+    try {
+      const r = await fetch("api/plex/add", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: id, title: t, year: y, hash }) });
+      const d = await r.json();
+      if (!r.ok) return toast(d.error || "Couldn't start");
+      S.plex.by.set(id, d); paintPlex(); toast(`Adding ${t} to Plex`); refreshPlex();
+    } catch { toast("Couldn't reach your PC"); }
+  }
+  async function plexReleases(id) {
+    const box = document.querySelector("[data-plexpanel] [data-plexlist]"); if (!box) return;
+    box.innerHTML = `<p class="small muted">Searching every source…</p>`;
+    try {
+      const r = await fetch("api/plex/releases?tmdb=" + id, { headers: tokenHeader() }); const d = await r.json();
+      if (!r.ok) { box.innerHTML = `<p class="small bad">${h(d.error || "Search failed")}</p>`; return; }
+      const errs = Object.entries(d.sources || {}).filter(([, v]) => v.error).map(([k]) => k);
+      box.innerHTML = (d.releases.length ? d.releases.map((c, i) => `<div class="relrow"><div style="min-width:0"><div class="mono small" style="word-break:break-all">${i === 0 ? "★ " : ""}${h(c.title)}</div>
+        <div class="small muted">${c.size ? (c.size / 1e9).toFixed(1) + " GB · " : ""}${c.seeders != null ? c.seeders + " seeders · " : ""}${c.cached ? "instant on TorBox · " : ""}${h(c.source)} · score ${Math.round(c.score)}</div></div>
+        <button class="chip" data-plexpick="${h(c.hash || "")}" ${c.hash ? "" : "disabled"} style="border:0">Use</button></div>`).join("") : `<p class="small muted">No usable release found.</p>`)
+        + (errs.length ? `<p class="small muted">Couldn't reach: ${h(errs.join(", "))}</p>` : "");
+    } catch { box.innerHTML = `<p class="small bad">Couldn't reach your PC</p>`; }
+  }
   function toast(msg) { const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; document.body.append(t); setTimeout(() => t.remove(), 2600); }
   const seg = (name, opts, cur) => `<div class="seg" role="group">${opts.map(([k, l]) => `<button data-${name}="${k}" aria-pressed="${cur === k}">${l}</button>`).join("")}</div>`;
 
@@ -511,6 +586,7 @@
     const reasons = it?.reasons || []; const ex = it?.explain; const crew = f?.crew || {};
     const html = `<div class="grab"><button aria-label="Close" data-close></button></div><div class="stack">
       <div class="film-head">${poster({ id, t, p: base.p }, 96, "w342")}<div class="stack" style="gap:6px"><span class="eyebrow">${h(y)}${f?.rt ? " · " + f.rt + " min" : ""}${f?.c?.length ? " · " + h(f.c.join(", ")) : ""}</span><h2>${h(t)}</h2>${crew.director?.length ? `<span class="small">Directed by ${h(crew.director.join(", "))}</span>` : ""}</div></div>
+      ${plexPanel(id, t, y)}
       ${seen ? `<div class="panel"><div class="bigpred"><b>${fmt(mine, 1)}★</b><span class="muted">your rating${r?.nv > 1 ? ` · seen ${r.nv} times` : ""}${r?.d ? " · first logged " + h(r.d) : ""}</span></div>${recent ? `<p class="small muted" style="margin:6px 0 0">Forecast before you watched: ${fmt(recent.pred, 1)}★.</p>` : r?.oof ? `<p class="small muted" style="margin:6px 0 0">Model estimate without seeing your rating: ${fmt(r.oof, 1)}★.</p>` : ""}</div>` : ""}
       ${p && !seen ? `<div class="panel stack"><span class="eyebrow">Predicted for you</span><div class="bigpred"><b>${fmt(p.mu, 1)}★</b><span class="mono">80% range ${fmt(p.lo, 1)}–${fmt(p.hi, 1)}</span></div>${strip(p.lo, p.hi, p.mu)}${p.upd ? `<span class="updated">Adjusted ${sgn(p.upd, 2)}★ on this phone</span>` : ""}</div>` : ""}
       ${reasons.length ? `<div class="panel"><span class="eyebrow">Why it's here</span><ul class="why-list">${reasons.map((x) => `<li>${h(x)}</li>`).join("")}</ul></div>` : ""}
@@ -585,8 +661,12 @@
   }
 
   document.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],#copyfb,#lbexport,#ponly");
+    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],#copyfb,#lbexport,#ponly");
     if (!el) return;
+    if (el.dataset.plex) { ev.preventDefault(); ev.stopPropagation(); return plexAdd(Number(el.dataset.plex), el.dataset.pt, el.dataset.py); }
+    if (el.dataset.plexrel) return plexReleases(Number(el.dataset.plexrel));
+    if (el.dataset.plexcancel) { try { await fetch("api/plex/cancel", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.plexcancel }) }); } catch { /* offline */ } return refreshPlex(); }
+    if (el.dataset.plexpick !== undefined) { const sh2 = el.closest(".sheet"); if (!el.dataset.plexpick) return; return plexAdd(Number(sh2.dataset.id), sh2.dataset.title, sh2.dataset.year, el.dataset.plexpick); }
     if (el.dataset.tab) { if (el.dataset.tasteGo) S.taste = el.dataset.tasteGo; return go(el.dataset.tab); }
     if (el.hasAttribute("data-close")) return closeSheet();
     if (el.dataset.film) return openFilm(Number(el.dataset.film));
@@ -635,7 +715,8 @@
     if (["q", "pq", "fq"].includes(ev.target.id)) { S.q = ev.target.value; const id = ev.target.id; if (id === "q") liveSearch();
       clearTimeout(inputTimer); inputTimer = setTimeout(() => { const cur = $("#" + id); const pos = cur ? cur.selectionStart : S.q.length; render(); const el = $("#" + id); if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(pos, pos); } }, 160); }
   });
-  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeSheet(); });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeSheet();
+    if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches?.("span.plexbtn")) { ev.preventDefault(); ev.target.click(); } });
   async function pollJob() {
     for (let i = 0; i < 400; i++) { await new Promise((r) => setTimeout(r, 3000));
       try { const s = await (await fetch("api/status", { cache: "no-store" })).json(); const el = $("#jobstatus"); if (el) el.textContent = s.log.slice(-1)[0] || "Working…";

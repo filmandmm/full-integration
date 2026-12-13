@@ -1,0 +1,187 @@
+"""Where releases come from. Each source returns a list of candidates:
+
+    {"title": release name, "size": bytes, "seeders": int|None, "hash": info hash|None, "magnet": str|None,
+     "torrent_url": url of a .torrent (private trackers)|None, "private": bool, "source": name}
+
+Verified 2026-12-13 (see docs/ADD_TO_PLEX.md for links):
+  * seedpool runs UNIT3D: GET /api/torrents/filter?imdbId=&api_token=  (response fields checked defensively)
+  * Prowlarr: GET /api/v1/search?query=&categories=2000  with X-Api-Key. TorrentLeech goes through Prowlarr,
+    the route TorrentLeech members use for automation, because TorrentLeech has no public API.
+  * Zilean (indexes Debrid Media Manager's public hashlists): GET /dmm/filtered?ImdbId=
+  * Torrentio: GET /stream/movie/<imdb>.json   (public; release name, seeders and size are parsed from text)
+  * TorBox search API: GET /torrents/imdb:<id>  GUESS: endpoint and fields not confirmed from docs yet.
+Debrid Media Manager's own search needs a CAPTCHA-backed token, so it is reached through Zilean instead.
+"""
+from __future__ import annotations
+
+import re
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+
+from .http import request
+from .release import title_matches
+from .settings import AcquireSettings
+
+_SIZE = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
+
+
+def _size(v) -> int | None:
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.search(r"([\d.,]+)\s*(tib|gib|mib|kib|tb|gb|mb|kb|b)\b", str(v).lower())
+    return int(float(m.group(1).replace(",", "")) * _SIZE[m.group(2)]) if m else None
+
+
+def _hash_from_magnet(m: str | None) -> str | None:
+    x = re.search(r"btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})", m or "")
+    return x.group(1).lower() if x else None
+
+
+def magnet_for(h: str, name: str = "") -> str:
+    return f"magnet:?xt=urn:btih:{h}" + (f"&dn={urllib.parse.quote(name)}" if name else "")
+
+
+def _first(d: dict, *keys):
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ""):
+            return d[k]
+    return None
+
+
+# ------------------------------------------------------------------ sources
+def torbox_search(s: AcquireSettings, film: dict) -> list[dict]:
+    if not film.get("imdb"):
+        return []
+    d = request("GET", f"{s.torbox_search_url}/torrents/imdb:{film['imdb']}",
+                params={"check_cache": "true", "search_user_engines": "true", "metadata": "false"},
+                headers={"Authorization": f"Bearer {s.torbox_key}"}, timeout=45)
+    data = d.get("data", d) if isinstance(d, dict) else {}
+    rows = data.get("torrents", data) if isinstance(data, dict) else data
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        mag = _first(r, "magnet")
+        h = (_first(r, "hash", "info_hash") or _hash_from_magnet(mag) or "").lower() or None
+        out.append({"title": _first(r, "raw_title", "title", "name") or "", "size": _size(_first(r, "size")),
+                    "seeders": _first(r, "last_known_seeders", "seeders"), "hash": h, "magnet": mag,
+                    "cached": bool(r.get("cached")), "private": False, "tracker": _first(r, "tracker"), "source": "TorBox search"})
+    return out
+
+
+def seedpool(s: AcquireSettings, film: dict) -> list[dict]:
+    params = {"api_token": s.seedpool_key, "perPage": 100, "categories[]": None}
+    if film.get("imdb"):
+        params["imdbId"] = film["imdb"].removeprefix("tt")
+    elif film.get("tmdb"):
+        params["tmdbId"] = film["tmdb"]
+    else:
+        params["name"] = film["title"]
+    d = request("GET", f"{s.seedpool_url}/api/torrents/filter", params=params, timeout=45) or {}
+    out = []
+    for r in d.get("data", []) if isinstance(d, dict) else []:
+        a = r.get("attributes", r)
+        out.append({"title": a.get("name") or "", "size": _size(a.get("size")), "seeders": a.get("seeders"),
+                    "hash": (a.get("info_hash") or "").lower() or None, "magnet": None,
+                    "torrent_url": a.get("download_link"), "private": True, "tracker": "seedpool",
+                    "remux_tag": a.get("type"), "source": "seedpool"})
+    return out
+
+
+def prowlarr(s: AcquireSettings, film: dict) -> list[dict]:
+    q = f"{film['title']} {film.get('year') or ''}".strip()
+    params = {"query": q, "type": "search", "categories": [2000], "limit": 100}
+    if s.prowlarr_indexers:
+        params["indexerIds"] = [x.strip() for x in s.prowlarr_indexers.split(",") if x.strip()]
+    rows = request("GET", f"{s.prowlarr_url}/api/v1/search", params=params, headers={"X-Api-Key": s.prowlarr_key},
+                   timeout=90) or []
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if r.get("protocol") not in (None, "torrent"):
+            continue
+        t = r.get("title") or ""
+        if not title_matches(t, film["title"], film.get("year"), film.get("alt")):
+            continue
+        mag = r.get("magnetUrl") if str(r.get("magnetUrl") or "").startswith("magnet:") else None
+        out.append({"title": t, "size": r.get("size"), "seeders": r.get("seeders"),
+                    "hash": (r.get("infoHash") or _hash_from_magnet(mag) or "").lower() or None, "magnet": mag,
+                    "torrent_url": r.get("downloadUrl"), "private": r.get("indexerPrivacy", "private") != "public",
+                    "tracker": r.get("indexer"), "source": f"Prowlarr · {r.get('indexer') or '?'}"})
+    return out
+
+
+def zilean(s: AcquireSettings, film: dict) -> list[dict]:
+    if not film.get("imdb"):
+        return []
+    rows = request("GET", f"{s.zilean_url}/dmm/filtered", params={"ImdbId": film["imdb"]}, timeout=45) or []
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        h = (_first(r, "info_hash", "infoHash", "hash") or "").lower()
+        if not h:
+            continue
+        out.append({"title": _first(r, "raw_title", "rawTitle", "filename", "title") or "", "size": _size(_first(r, "size")),
+                    "seeders": None, "hash": h, "magnet": magnet_for(h), "private": False, "tracker": "DMM hashlists",
+                    "source": "DMM (Zilean)"})
+    return out
+
+
+def torrentio(s: AcquireSettings, film: dict) -> list[dict]:
+    if not film.get("imdb"):
+        return []
+    d = request("GET", f"{s.torrentio_url}/stream/movie/{film['imdb']}.json", timeout=45) or {}
+    out = []
+    for r in d.get("streams", []) if isinstance(d, dict) else []:
+        h = (r.get("infoHash") or "").lower()
+        if not h:
+            continue
+        text = (r.get("title") or "")
+        lines = text.split("\n")
+        seeds = re.search(r"👤\s*(\d+)", text)
+        size = re.search(r"💾\s*([\d.,]+\s*[KMGT]i?B)", text)
+        trk = re.search(r"⚙️\s*([^\n]+)", text)
+        out.append({"title": lines[0].strip() if lines else "", "size": _size(size.group(1)) if size else None,
+                    "seeders": int(seeds.group(1)) if seeds else None, "hash": h, "magnet": magnet_for(h, lines[0] if lines else ""),
+                    "private": False, "tracker": trk.group(1).strip() if trk else None, "source": "Torrentio"})
+    return out
+
+
+SOURCES = {"torbox": torbox_search, "seedpool": seedpool, "prowlarr": prowlarr, "zilean": zilean, "torrentio": torrentio}
+
+
+def search_all(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], dict]:
+    """Query every configured source in parallel. Returns (deduplicated candidates, per-source report)."""
+    names = s.sources()
+    report: dict = {}
+    found: list[dict] = []
+
+    def run(n):
+        try:
+            return n, SOURCES[n](s, film), None
+        except Exception as e:  # one broken source must not stop the others
+            return n, [], str(e)[:200]
+
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as ex:
+        for n, rows, err in ex.map(run, names):
+            report[n] = {"n": len(rows), "error": err}
+            if err:
+                log(f"  {n}: {err}")
+            found += rows
+    # dedupe on info hash; keep the richest record (private torrent file > magnet; most seeders)
+    best: dict = {}
+    loose = []
+    for c in found:
+        h = c.get("hash")
+        if not h:
+            loose.append(c)
+            continue
+        o = best.get(h)
+        if o is None:
+            best[h] = c
+        else:
+            o["seeders"] = max(o.get("seeders") or 0, c.get("seeders") or 0) or o.get("seeders")
+            o["size"] = o.get("size") or c.get("size")
+            o["cached"] = o.get("cached") or c.get("cached")
+            o.setdefault("also", []).append(c["source"])
+    return list(best.values()) + loose, report

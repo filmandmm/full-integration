@@ -1,0 +1,103 @@
+"""Settings for the Add to Plex pipeline, read from ``.env`` (git-ignored) / environment variables.
+
+All of these are optional except TORBOX_API_KEY, PLEX_TOKEN and PLEX_MOVIES_DIR. A source is used only when
+its settings are present, so you can start with TorBox + Plex and add trackers later.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..config import PATHS
+
+
+def _b(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    return default if v is None or v.strip() == "" else v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _f(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _s(name: str, default: str = "") -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+@dataclass
+class AcquireSettings:
+    # --- TorBox (required) ---
+    torbox_key: str = field(default_factory=lambda: _s("TORBOX_API_KEY"))
+    torbox_search: bool = field(default_factory=lambda: _b("TORBOX_SEARCH", True))   # TorBox's own search API
+    torbox_search_url: str = field(default_factory=lambda: _s("TORBOX_SEARCH_URL", "https://search-api.torbox.app"))
+    torbox_delete_after: bool = field(default_factory=lambda: _b("TORBOX_DELETE_AFTER", False))
+    # --- Plex (required) ---
+    plex_url: str = field(default_factory=lambda: _s("PLEX_URL", "http://127.0.0.1:32400").rstrip("/"))
+    plex_token: str = field(default_factory=lambda: _s("PLEX_TOKEN"))
+    plex_section: str = field(default_factory=lambda: _s("PLEX_SECTION_ID"))          # blank = detect from the folder
+    movies_dir: str = field(default_factory=lambda: _s("PLEX_MOVIES_DIR"))             # e.g. D:\Movies
+    plex_path_as_seen_by_plex: str = field(default_factory=lambda: _s("PLEX_MOVIES_DIR_ON_PLEX"))  # only if Plex sees a different path
+    # --- Private trackers (optional) ---
+    seedpool_url: str = field(default_factory=lambda: _s("SEEDPOOL_URL", "https://seedpool.org").rstrip("/"))
+    seedpool_key: str = field(default_factory=lambda: _s("SEEDPOOL_API_KEY"))
+    prowlarr_url: str = field(default_factory=lambda: _s("PROWLARR_URL").rstrip("/"))   # TorrentLeech + anything else via Prowlarr
+    prowlarr_key: str = field(default_factory=lambda: _s("PROWLARR_API_KEY"))
+    prowlarr_indexers: str = field(default_factory=lambda: _s("PROWLARR_INDEXER_IDS"))  # comma list; blank = all
+    # --- Public hash indexes (optional, on by default) ---
+    zilean_url: str = field(default_factory=lambda: _s("ZILEAN_URL", "").rstrip("/"))
+    torrentio_url: str = field(default_factory=lambda: _s("TORRENTIO_URL", "https://torrentio.strem.fun").rstrip("/"))
+    # --- Choice ---
+    max_resolution: int = field(default_factory=lambda: int(_f("ACQUIRE_MAX_RESOLUTION", 2160)))
+    max_size_gb: float = field(default_factory=lambda: _f("ACQUIRE_MAX_SIZE_GB", 120))
+    min_seeders: int = field(default_factory=lambda: int(_f("ACQUIRE_MIN_SEEDERS", 1)))
+    wait_hours: float = field(default_factory=lambda: _f("ACQUIRE_WAIT_HOURS", 24))   # give up on a stalled TorBox download
+    download_subtitles: bool = field(default_factory=lambda: _b("ACQUIRE_SUBTITLES", True))
+
+    def sources(self) -> list[str]:
+        out = []
+        if self.torbox_key and self.torbox_search:
+            out.append("torbox")
+        if self.seedpool_key:
+            out.append("seedpool")
+        if self.prowlarr_url and self.prowlarr_key:
+            out.append("prowlarr")
+        if self.zilean_url and self.zilean_url.lower() != "off":
+            out.append("zilean")
+        if self.torrentio_url and self.torrentio_url.lower() != "off":
+            out.append("torrentio")
+        return out
+
+    def missing(self) -> list[str]:
+        need = []
+        if not self.torbox_key:
+            need.append("TORBOX_API_KEY")
+        if not self.plex_token:
+            need.append("PLEX_TOKEN")
+        if not self.movies_dir:
+            need.append("PLEX_MOVIES_DIR")
+        return need
+
+    def public(self) -> dict:
+        """What the app may see: which pieces are configured, never the secrets themselves."""
+        return {"ready": not self.missing(), "missing": self.missing(), "sources": self.sources(),
+                "movies_dir": self.movies_dir, "max_resolution": self.max_resolution, "plex": bool(self.plex_token)}
+
+
+def load() -> AcquireSettings:
+    return AcquireSettings()
+
+
+PREFS_DEFAULT = PATHS.root / "config" / "release_prefs.json"
+PREFS_OVERRIDE = PATHS.state / "release_prefs.json"
+
+
+def release_prefs() -> dict:
+    """Release-group tiers and scoring weights. Edit config/release_prefs.json, or put a personal copy in
+    data/state/release_prefs.json (that one wins)."""
+    p = PREFS_OVERRIDE if PREFS_OVERRIDE.exists() else PREFS_DEFAULT
+    return json.loads(Path(p).read_text(encoding="utf-8"))

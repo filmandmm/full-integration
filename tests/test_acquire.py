@@ -1,0 +1,148 @@
+"""Add to Plex: release ranking, and the whole pipeline against fake TorBox / Plex / source servers."""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from time import sleep as real_sleep
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from cinema.acquire import release
+
+
+def test_parse_names():
+    p = release.parse("Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe")
+    assert p["res"] == 2160 and p["source"] == "remux" and p["group"] == "FraMeSToRe" and "hdr" in p["extras"]
+    p = release.parse("Prisoners (2013) 1080p BluRay x264 [YTS.MX]")
+    assert p["res"] == 1080 and p["source"] == "bluray" and p["year"] == 2013
+    p = release.parse("The.Spirit.of.the.Beehive.1973.Criterion.1080p.BluRay.x264-FGT")
+    assert p["group"] == "FGT" and "criterion" in p["extras"]
+    assert release.parse("Sinners.2025.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX")["source"] == "web-dl"
+    assert release.parse("Show.S01E02.1080p.WEB-DL-NTb")["tv"]
+
+
+def test_ranking_prefers_remux_and_trusted_groups():
+    c = [
+        {"title": "Interstellar.2014.1080p.BluRay.x264-YIFY", "size": 2e9, "seeders": 900},
+        {"title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe", "size": 80e9, "seeders": 12},
+        {"title": "Interstellar.2014.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FGT", "size": 35e9, "seeders": 40},
+        {"title": "Interstellar.2014.HDCAM.x264", "size": 1e9, "seeders": 5000},
+        {"title": "Interstellar.2014.3D.HSBS.1080p.BluRay-XYZ", "size": 9e9, "seeders": 50},
+    ]
+    r = release.rank(c, max_res=2160, max_gb=120)
+    assert r[0]["group"] == "FraMeSToRe"
+    assert r[1]["group"] == "FGT"
+    assert [x["score"] for x in r[-2:]] == [-math.inf, -math.inf]
+    r = release.rank(c, max_res=1080, max_gb=120)
+    assert r[0]["group"] == "FGT"                          # 4K over the limit
+    r = release.rank(c, max_res=2160, max_gb=50)
+    assert r[0]["group"] == "FGT"                          # 80 GB over the size limit
+
+
+def test_title_match_and_files():
+    assert release.title_matches("Prisoners.2013.1080p.BluRay.REMUX-EPSiLON", "Prisoners", 2013)
+    assert not release.title_matches("Prisoners.of.the.Ghostland.2021.1080p", "Prisoners", 2013)
+    assert not release.title_matches("Prisoners.1983.DVDRip", "Prisoners", 2013)
+    files = [{"id": 1, "name": "X/Sample/x-sample.mkv", "size": 50}, {"id": 2, "name": "X/x.mkv", "size": 9000},
+             {"id": 3, "name": "X/x.en.srt", "size": 5}, {"id": 4, "name": "X/x.nfo", "size": 1}]
+    assert [f["id"] for f in release.pick_files(files)] == [2, 3]
+
+
+# ------------------------------------------------------------------ end to end with fakes
+HASH = "a" * 40
+STATE = {"polls": 0, "added": [], "scanned": [], "deleted": []}
+VIDEO = b"\x1aE\xdf\xa3" + b"x" * 200_000
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _j(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path.startswith("/stream/movie/"):   # torrentio
+            return self._j({"streams": [
+                {"infoHash": HASH, "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe\n👤 25 💾 80.1 GB ⚙️ TorrentLeech"},
+                {"infoHash": "b" * 40, "title": "Interstellar.2014.1080p.BluRay.x264-YIFY\n👤 900 💾 2.1 GB ⚙️ YTS"}]})
+        if u.path == "/v1/api/torrents/mylist":
+            STATE["polls"] += 1
+            done = STATE["polls"] >= 2
+            return self._j({"success": True, "data": {"id": 7, "progress": 1.0 if done else 0.4, "download_state": "downloading",
+                            "download_finished": done, "download_present": done,
+                            "files": [{"id": 0, "name": "Interstellar/Interstellar.mkv", "size": len(VIDEO)},
+                                      {"id": 1, "name": "Interstellar/Interstellar.en.srt", "size": 3}] if done else None}})
+        if u.path == "/v1/api/torrents/requestdl":
+            assert q["token"] == ["tb-key"]
+            return self._j({"success": True, "data": f"http://127.0.0.1:{self.server.server_port}/cdn/{q['file_id'][0]}"})
+        if u.path.startswith("/cdn/"):
+            body = VIDEO if u.path.endswith("/0") else b"1\n"
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+        if u.path == "/library/sections":
+            assert self.headers["X-Plex-Token"] == "plex-token"
+            return self._j({"MediaContainer": {"Directory": [{"key": "3", "title": "Films", "type": "movie",
+                            "Location": [{"path": self.server.movies}]}]}})
+        if u.path == "/library/sections/3/all":
+            return self._j({"MediaContainer": {"Metadata": []}})
+        if u.path == "/library/sections/3/refresh":
+            STATE["scanned"].append(q["path"][0]); return self._j({})
+        self._j({"error": "nope"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        if u.path == "/v1/api/torrents/checkcached":
+            return self._j({"success": True, "data": [{"hash": HASH, "name": "x", "size": 1}]})
+        if u.path == "/v1/api/torrents/createtorrent":
+            assert self.headers["Authorization"] == "Bearer tb-key"
+            STATE["added"].append(body.decode("latin1"))
+            return self._j({"success": True, "data": {"hash": HASH, "torrent_id": 7}})
+        self._j({"error": "nope"}, 404)
+
+
+@pytest.fixture()
+def fake(tmp_path, monkeypatch):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    srv.movies = str(tmp_path / "Movies")
+    (tmp_path / "Movies").mkdir()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    from cinema.acquire import jobs, torbox
+    monkeypatch.setattr(torbox, "BASE", base + "/v1/api")
+    monkeypatch.setattr(jobs, "FILE", tmp_path / "jobs.json")
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    monkeypatch.setattr(jobs, "film_info", lambda tid, t="", y=None: {"tmdb": tid, "title": "Interstellar", "year": 2014, "imdb": "tt0816692", "alt": []})
+    for k, v in {"TORBOX_API_KEY": "tb-key", "TORBOX_SEARCH": "0", "PLEX_URL": base, "PLEX_TOKEN": "plex-token",
+                 "PLEX_MOVIES_DIR": srv.movies, "ZILEAN_URL": "off", "TORRENTIO_URL": base, "SEEDPOOL_API_KEY": "",
+                 "PROWLARR_API_KEY": ""}.items():
+        monkeypatch.setenv(k, v)
+    jobs._JOBS.clear()
+    yield srv
+    srv.shutdown()
+
+
+def test_pipeline_end_to_end(fake):
+    from cinema.acquire import jobs
+    j = jobs.submit(157336, "Interstellar", 2014)
+    for _ in range(200):
+        j = jobs.get(j["id"])
+        if j["status"] not in jobs.ACTIVE:
+            break
+        real_sleep(0.05)
+    assert j["status"] == "done", j.get("log")
+    assert j["chosen"]["group"] == "FraMeSToRe" and j["chosen"]["cached"]
+    assert HASH in STATE["added"][0]
+    from pathlib import Path
+    folder = Path(fake.movies) / "Interstellar (2014) {tmdb-157336}"
+    assert (folder / "Interstellar (2014) {tmdb-157336}.mkv").read_bytes() == VIDEO
+    assert (folder / "Interstellar (2014) {tmdb-157336}.en.srt").exists()
+    assert STATE["scanned"] == [str(folder)]
+    assert not list(folder.glob("*.part"))

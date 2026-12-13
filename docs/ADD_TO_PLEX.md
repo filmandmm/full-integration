@@ -1,0 +1,111 @@
+# Add to Plex
+
+Every film in the app has a **＋ Plex** button: beside the title in each recommendation, and as a full
+panel at the top of every film sheet. When you press it, the app does the rest on your PC:
+
+1. **Looks up the film.** It gets the title, year and IMDb id from the recommender's catalog, or from TMDB.
+2. **Checks Plex.** If the film is already in your movie library, it stops and shows *In Plex ✓*.
+3. **Searches every source you've set up, all at once.** It ranks every release it finds (see *How a release is chosen*).
+4. **Sends the best release to TorBox.**
+   - A release TorBox already has (*cached*) is ready instantly.
+   - Otherwise TorBox downloads it first.
+   - If TorBox refuses a release, the next-best one is tried.
+5. **Downloads the film to your Plex folder** as soon as TorBox is done. For example:
+   `D:\Movies\Interstellar (2014) {tmdb-157336}\Interstellar (2014) {tmdb-157336}.mkv`
+   - English and other subtitle files come along.
+   - The `{tmdb-…}` tag is Plex's own naming hint, so Plex always matches the right film.
+   - The file is written as `.part` and renamed only when complete.
+   - An interrupted download resumes.
+6. **Tells Plex to scan that one folder.** The film shows up within seconds.
+
+The button shows live progress: *Finding release… → TorBox 40% → To Plex 71% → In Plex ✓*.
+
+- **Stop** cancels a job.
+- **Choose release** lists every release found, with its score and reasons. Press *Use* on a different one if you want it.
+- Jobs survive a restart: anything waiting or downloading picks up where it left off when the app starts again.
+
+The same steps work from a terminal:
+
+```
+python -m cinema plex-check                         # test every setting and source
+python -m cinema plex-add "Spirit of the Beehive 1973" --dry-run   # show the ranking only
+python -m cinema plex-add 157336                    # by TMDB id, and actually add it
+```
+
+## Setup (once, on the PC that runs Plex)
+
+Add these lines to `.env` in the app folder. `.env` is git-ignored and never leaves your PC. Then run
+`python -m cinema plex-check`.
+
+```
+# required
+TORBOX_API_KEY=...        # torbox.app -> Settings -> API key
+PLEX_TOKEN=...            # Plex Web: any film -> ... -> Get Info -> View XML -> X-Plex-Token=... in the address
+PLEX_MOVIES_DIR=D:\Movies # the folder your Plex movie library points at
+# optional
+PLEX_URL=http://127.0.0.1:32400
+PLEX_SECTION_ID=          # only if the folder is in more than one library
+SEEDPOOL_API_KEY=         # seedpool -> your profile -> Settings -> API key
+PROWLARR_URL=http://127.0.0.1:9696   # for TorrentLeech (and any other tracker you add to Prowlarr)
+PROWLARR_API_KEY=         # Prowlarr -> Settings -> General -> API Key
+PROWLARR_INDEXER_IDS=     # blank = all indexers
+TORRENTIO_URL=https://torrentio.strem.fun   # public hash index; set to off to disable
+ZILEAN_URL=               # a Zilean instance (indexes Debrid Media Manager hashlists), if you run one
+ACQUIRE_MAX_RESOLUTION=2160
+ACQUIRE_MAX_SIZE_GB=120
+ACQUIRE_MIN_SEEDERS=1
+TORBOX_DELETE_AFTER=0     # 1 = remove public torrents from TorBox once they're in Plex
+```
+
+## Sources
+
+| Source | How the app reaches it | Status |
+|---|---|---|
+| **TorrentLeech** | Through **Prowlarr**, which has a built-in TorrentLeech indexer. TorrentLeech has no public API. Install Prowlarr (free), add TorrentLeech with your login, and put Prowlarr's URL and API key in `.env`. | Built; needs your Prowlarr |
+| **seedpool** | Its UNIT3D API: `/api/torrents/filter?imdbId=…` with your API key. | Built; field names unconfirmed (run plex-check) |
+| **Debrid Media Manager** | DMM's own search needs a CAPTCHA-backed token, so no app can call it directly. DMM's hashlists are searchable through **Zilean**. The public Zilean instance is gone (404 on 2026-12-13), so this needs a Zilean you run yourself, or DMM's sponsor API. | Built for Zilean; off by default |
+| **Torrentio** | Public hash index of public trackers, searched by IMDb id. | Working (live test 2026-12-13: 500 Interstellar releases) |
+| **TorBox search** | TorBox's own search API, by IMDb id. | **Guess**: endpoint not confirmed from docs yet. plex-check tells you if it works. |
+| Anything else | Add it to Prowlarr; the app searches every Prowlarr indexer. | Built |
+
+## How a release is chosen
+
+The weights are in `config/release_prefs.json`. To customise them, copy that file to `data/state/release_prefs.json` and edit the copy.
+
+| What | Points |
+|---|---|
+| Remux | +60 |
+| BluRay encode | +30 |
+| WEB-DL | +18 |
+| WEBRip | +10 |
+| 2160p | +40 |
+| 1080p | +30 |
+| 720p | +8 |
+| Trusted groups: FraMeSToRe, NAHOM, EPSiLON, BLURANiUM, … | +30 |
+| Good groups: FGT, BenTheMen, SPARKS, FLUX, … | +22 |
+| YIFY/YTS, EVO, MeGusta, … | −40 |
+| Seeders | +3 × log₂(1 + seeders) |
+| Already cached on TorBox (instant) | +25 |
+| HDR / Dolby Vision / Atmos / TrueHD / DTS-HD / Criterion | small bonuses |
+
+Some releases are never picked: cams and telesyncs, 3D, samples and extras, TV episodes, anything above
+`ACQUIRE_MAX_RESOLUTION` or `ACQUIRE_MAX_SIZE_GB`, and anything under 300 MB.
+
+## Read before you turn on private trackers
+
+- **Check each tracker's rules on cloud clients.** Many private trackers ban debrid and cloud torrent
+  clients. Neither TorrentLeech's nor seedpool's rules are public, so read them after you log in, or ask
+  staff, before you send their torrents to TorBox.
+- **The app keeps private torrents seeding.** It adds them with TorBox's *always seed* setting.
+- **TorBox restricts private torrents to some plans.** If TorBox refuses one, the job falls back to the next-best release.
+- **Keep the app private.** The server only listens on your own PC (`127.0.0.1`). Reach it from your
+  phone through Tailscale (see README), never by opening a port to the internet. Download requests from
+  other websites are refused.
+
+## API references (checked 2026-12-13)
+
+- TorBox: https://api.torbox.app/openapi.json (createtorrent, mylist, checkcached, requestdl, controltorrent); rate limits https://api-docs.torbox.app/docs/rate-limits
+- UNIT3D torrent API: https://hdinnovations.github.io/UNIT3D/torrent_api.html
+- Prowlarr TorrentLeech definition: https://github.com/Prowlarr/Indexers/blob/master/definitions/v11/torrentleech.yml
+- Plex naming: https://support.plex.tv/articles/naming-and-organizing-your-movie-media-files/
+- Plex partial scan: `GET /library/sections/{id}/refresh?path=…` (https://forums.plex.tv/t/how-to-use-the-new-api-path-parameter/624501)

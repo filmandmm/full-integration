@@ -583,7 +583,12 @@ def _backdrop(tmdb_id: int) -> str | None:
     return b if b and b != "None" else None
 
 
-def picks(last: dict, n: int = 10) -> dict:
+def _lang(tmdb_id: int) -> str:
+    """Original spoken language (TMDB original_language): "en" goes to the English section, anything else to Foreign."""
+    return str((_cat().get(f"m{tmdb_id}") or {}).get("lang") or "en")
+
+
+def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     emb = _embeddings()
     v, how = _vector(last["id"])
     if v is None:
@@ -596,6 +601,8 @@ def picks(last: dict, n: int = 10) -> dict:
     blocked = set(T["blocked"])
     mu = P["mu"] + np.array([T["adj"].get(int(i), [0.0])[0] for i in P["ids"]])
     ok = np.array([i not in seen and int(i) not in blocked for i in P["ids"]])
+    if lang:
+        ok &= np.array([(_lang(int(i)) == "en") == (lang == "en") for i in P["ids"]])
     base = float(emb["b_now"] or np.median(mu))
     z = (mu - base) / max(mu.std(), 1e-6)
     zc = np.clip(z, -2, 3) / 3
@@ -636,10 +643,18 @@ def picks(last: dict, n: int = 10) -> dict:
     def usable(i):
         return ok[i] and pids[i] not in taken
 
+    from collections import Counter as _Ctr
+    by_country = _Ctr()
+    ccap = {"US": 3 * n, "GB": n} if lang == "en" else {}
+
     def claim(i, d):
         dirs = set(d.get("dir") or [])
         if dirs & used_dirs:
             return False
+        c0 = (d.get("c") or ["?"])[0]
+        if by_country[c0] >= ccap.get(c0, 4):   # no one country (e.g. India) floods the list
+            return False
+        by_country[c0] += 1
         used_dirs.update(dirs)
         taken.add(pids[i])
         return True
@@ -769,8 +784,14 @@ def report(force: bool = False) -> dict:
         last = last_watch()
         if not last:
             return {"last": None, "items": []}
-        r = picks(last)
-        d = r.get("film") or {}
+        r = picks(last, lang="en")
+        f = picks(last, lang="xx")
+        for it in r.get("items", []):
+            it["sec"] = "en"
+        for it in f.get("items", []):
+            it["sec"] = "xx"
+        r["items"] = r.get("items", []) + f.get("items", [])
+        d = r.get("film") or f.get("film") or {}
         last.update(b=_backdrop(last["id"]), sw=(_colours().get(str(last["id"])) or {}).get("sw"), p=last.get("p") or d.get("p"), dir=d.get("dir"), g=d.get("g"), c=d.get("c"),
                     t=last.get("t") or d.get("t"), y=last.get("y") or d.get("y"))
         rated = _embeddings()["rated"].get(last["id"])

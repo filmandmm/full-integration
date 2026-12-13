@@ -79,7 +79,7 @@ h3 { font-size: 15px; font-weight: 600; }
 /* ---------- tab bar */
 .tabs {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 25; background: var(--panel); border-top: 1px solid var(--line);
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   padding-bottom: env(safe-area-inset-bottom, 0px); padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px);
 }
 .tabs button {
@@ -556,3 +556,25 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .chips .chip { border: 1px solid var(--line); min-height: 34px; padding: 6px 12px; font-size: 13px; cursor: pointer; transition: background .15s, color .15s; }
 .chips .chip.on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+.sec-h { margin: 30px 0 0; padding-top: 14px; border-top: 1px solid var(--line); font-size: 30px; }
+.gtiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 14px; }
+.gtile { position: relative; aspect-ratio: 4/5; border: 0; border-radius: 14px; overflow: hidden; padding: 0; color: #fff; text-align: left; cursor: pointer; background: hsl(var(--h) 30% 22%); animation: rise .45s both; animation-delay: calc(var(--i) * 40ms); box-shadow: var(--shadow); transition: transform .2s; }
+.gtile:hover { transform: translateY(-3px); } .gtile:active { transform: scale(.97); }
+.gt-bg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: saturate(.9); transition: transform .5s; }
+.gtile:hover .gt-bg img { transform: scale(1.06); }
+.gtile::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.05) 30%, rgba(0,0,0,.85)); }
+.gt-body { position: absolute; inset: auto 10px 10px; z-index: 1; display: flex; flex-direction: column; gap: 2px; }
+.gt-body b { font: 800 24px/1 var(--display); text-transform: uppercase; }
+.gt-w { opacity: .8; font-size: 11px; line-height: 1.25; }
+.gt-vs { position: absolute; top: 8px; right: 8px; z-index: 1; font: 700 12px var(--mono); padding: 2px 6px; border-radius: 7px; background: rgba(0,0,0,.6); }
+.gt-vs.up { color: #8be0a4; } .gt-vs.down { color: #f19a90; }
+.gchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.gchip { font-size: 13px; padding: 5px 10px; border-radius: 999px; background: color-mix(in srgb, var(--good) 16%, var(--panel)); }
+.gchip.bad { background: color-mix(in srgb, var(--bad) 16%, var(--panel)); }
+.gchip b { font: 600 11px var(--mono); margin-left: 4px; }
+.ggrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 10px; }
+.glist { display: grid; gap: 6px; margin-top: 8px; }
+.gmini { display: grid; grid-template-columns: 46px 1fr; gap: 10px; align-items: center; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 6px 0; color: inherit; text-align: left; cursor: pointer; }
+.gmini > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ggood { color: var(--gold); } .gbad { color: var(--bad); }
+.gfold summary::after { content: none !important; }

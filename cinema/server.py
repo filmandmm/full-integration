@@ -96,6 +96,16 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh"))))
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
+        if u.path in ("/api/genres", "/api/genre"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from . import genres
+            try:
+                if u.path == "/api/genres":
+                    return self._json(200, genres.summary())
+                return self._json(200, genres.one((parse_qs(u.query).get("g") or [""])[0]))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if u.path.startswith("/api/discover"):
             if not self._auth():
                 return self._json(401, {"error": "token required"})

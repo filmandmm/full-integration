@@ -92,8 +92,9 @@ def _base() -> dict:
         crew = nextup._lit(c.get("crew"), {}) or {}
         meta.append({"c": (nextup._lit(c.get("countries"), []) or [None])[0], "g": nextup._lit(c.get("genres"), []),
                      "dir": _name((crew.get("director") or [None])[0]) if isinstance(crew, dict) else None,
-                     "vc": int(c.get("vote_count") or 0), "b": c.get("backdrop")})
-    _C.update(sig=id(emb), ids=ids, rt=rt, yr=yr, mu=mu, generic=generic, near=near, nn=nn, good=good,
+                     "vc": int(c.get("vote_count") or 0), "va": float(c.get("vote_avg") or 0), "b": c.get("backdrop")})
+    reg = np.nan_to_num(nextup._registers(), nan=0.5)
+    _C.update(sig=id(emb), reg=reg, ids=ids, rt=rt, yr=yr, mu=mu, generic=generic, near=near, nn=nn, good=good,
               cdist=P["E"] @ cen, meta=meta, seen_c=seen_c, seen_d=seen_d, seen_g=seen_g, q_near=float(np.quantile(near, 0.35)))
     return _C
 
@@ -125,26 +126,43 @@ class _Picker:
         self.rng = random.Random(seed)
         self.B = _base()
 
-    def take(self, mask: np.ndarray, n: int = 12, temp: float = 0.22, top: int = 300, key=None) -> list[int]:
+    def _bucket(self, i):
+        r = self.B["reg"][i]
+        return 0 if r < 0.4 else 2 if r > 1.3 else 1   # art cinema / middle / kinetic genre cinema
+
+    def take(self, mask: np.ndarray, n: int = 12, temp: float = 0.22, top: int = 300, key=None, balance: bool = True) -> list[int]:
+        """Weighted-random picks. With balance, each row is split about evenly between art-house, middle-ground and
+        kinetic genre films (each sampled from its own best), so acclaimed art cinema can't take over a row."""
         B = self.B
-        idx = np.where(mask & self.ok)[0]
-        idx = [i for i in idx if B["ids"][i] not in self.used]
+        idx = [i for i in np.where(mask & self.ok)[0] if B["ids"][i] not in self.used]
         if not idx:
             return []
+        st = {"dirs": set(), "cc": Counter(), "out": []}
+        if balance:
+            quota = {0: round(n * 0.36), 1: round(n * 0.34)}; quota[2] = n - quota[0] - quota[1]
+            for b in (2, 1, 0):
+                self._draw([i for i in idx if self._bucket(i) == b], quota[b], temp, top, key, st)
+        self._draw(idx, n - len(st["out"]), temp, top, key, st)
+        return st["out"]
+
+    def _draw(self, idx, k_n, temp, top, key, st):
+        B = self.B; n_row = max(k_n, 12)
+        idx = [i for i in idx if B["ids"][i] not in self.used]
+        if k_n <= 0 or not idx:
+            return
         s = np.array([self.score[i] if key is None else key(i) for i in idx])
         order = np.argsort(-s)[:top]
-        cand = [idx[k] for k in order]; cs = s[order]
-        w = np.exp((cs - cs.max()) / temp)
-        out, dirs = [], set()
-        cand = list(cand); w = list(w)
-        while cand and len(out) < n:
+        cand = [idx[k] for k in order]; w = list(np.exp((s[order] - s[order].max()) / temp))
+        got = 0
+        while cand and got < k_n:
             k = self.rng.choices(range(len(cand)), weights=w)[0]
             i = cand.pop(k); w.pop(k)
-            d = B["meta"][i]["dir"]
-            if d and d in dirs:
+            d = B["meta"][i]["dir"]; c = B["meta"][i]["c"]
+            if d and d in st["dirs"]:
                 continue
-            dirs.add(d); out.append(i); self.used.add(B["ids"][i])
-        return out
+            if st["cc"][c] >= (max(2, n_row // 2) if c == "US" else max(1, n_row // 4)):   # no one country floods a row
+                continue
+            st["cc"][c] += 1; st["dirs"].add(d); st["out"].append(i); self.used.add(B["ids"][i]); got += 1
 
 
 def _card(i: int, why: str) -> dict:
@@ -172,7 +190,7 @@ def lanes(seed: str = "") -> dict:
             if len(idx) >= 4:
                 out.append({"k": key, "title": title, "blurb": blurb, "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
 
-        add("top", "Top picks for you", "Your strongest predictions, shuffled each visit.", pk.take(allm, temp=0.18, top=200))
+        add("top", "Top picks for you", "Your strongest predictions, shuffled each visit.", pk.take(allm, temp=0.25, top=400))
         emb = nextup._embeddings()
         loved = [i for i in B["good"] if (emb["rated"][i].get("r") or 0) >= 4.5 and i in emb["vec"]]
         for lid in rng.sample(loved, min(2, len(loved))):
@@ -194,6 +212,11 @@ def lanes(seed: str = "") -> dict:
             lambda i: f"{B['meta'][i]['vc']} votes · " + _like(i))
         add("different", "Something different", "Far from what you usually watch, but likely to land.",
             pk.take(B["cdist"] <= np.quantile(B["cdist"], 0.2)))
+        action = np.array([bool({"Action", "Adventure", "Science Fiction", "Thriller"} & set(m["g"])) for m in B["meta"]])
+        add("popcorn", "Big, loud and fun", "Set pieces, chases and spectacle that fit you.", pk.take(action & (B["reg"] > 1.3), temp=0.3, balance=False))
+        add("underrated", "Underrated", "Films the crowd shrugged at (under 6.3 on TMDB) that you'll likely enjoy.",
+            pk.take(np.array([0 < m["va"] < 6.3 and m["vc"] >= 80 for m in B["meta"]]), temp=0.3),
+            lambda i: f"crowd {B['meta'][i]['va']:.1f}/10 · " + _like(i))
         add("short", "Under 100 minutes", "For a shorter night.", pk.take(B["rt"] <= 100))
         _note([x["id"] for L in out for x in L["items"]])
         return {"lanes": out, "pool": n}

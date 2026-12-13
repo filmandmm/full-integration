@@ -390,15 +390,17 @@
     setAmbient(L.sw);
     N.items.forEach((it) => NXI.set(it.id, it));
     const src = { Letterboxd: "Letterboxd", Plex: "Plex", "this app": "logged here", you: "set by you", "your last export": "last export" }[L.source] || L.source;
-    const groups = []; for (const it of N.items) { if (!groups.length || groups.at(-1)[0] !== it.lane) groups.push([it.lane, []]); groups.at(-1)[1].push(it); }
+    const groups = []; for (const it of N.items) { const g = (it.sec || "en") + ":" + it.lane; if (!groups.length || groups.at(-1)[0] !== g) groups.push([g, []]); groups.at(-1)[1].push(it); }
     const TT = Object.fromEntries(N.tiers || []);
     if (!S.tierOpen) S.tierOpen = Object.fromEntries(groups.map(([l]) => [l, true]));
     const verdict = { loved: "You loved it. Close matches first.", mixed: "Middling for you, so we change direction.", missed: `It didn't land, so we change direction${L.dir?.[0] ? `, with nothing more by ${L.dir[0]}` : ""}.`, unrated: "Rate it and the order adapts." }[N.mode] || "";
     const sw = (L.sw || []).map(hex).filter(Boolean);
     const panel = S.heroPanel;
-    const tiers = groups.map(([lane, its], k) => `<section class="tier2 ${S.tierOpen[lane] ? "open" : ""}" data-tier="${lane}" style="--k:${k}">
-      <button class="tier-h" data-tiertoggle="${lane}" aria-expanded="${!!S.tierOpen[lane]}"><span class="tier-n">0${k + 1}</span><span class="tier-t"><b>${h(TT[lane] || LANE[lane]?.[0] || lane)}</b><small>${h(LANE[lane]?.[1] || "")}</small></span><span class="tier-c">${its.length}</span><span class="tier-x" aria-hidden="true"></span></button>
-      ${S.tierOpen[lane] ? rail(its.map((it, i) => fcard(it, i)).join("")) : ""}</section>`).join("");
+    let lastSec = null;
+    const tiers = groups.map(([g, its], k) => { const [sec, lane] = g.split(":"); const head = sec !== lastSec ? `<h2 class="sec-h">${sec === "en" ? "In English" : "Foreign language"}</h2>` : ""; lastSec = sec;
+      return `${head}<section class="tier2 ${S.tierOpen[g] ? "open" : ""}" data-tier="${g}" style="--k:${k % 3}">
+      <button class="tier-h" data-tiertoggle="${g}" aria-expanded="${!!S.tierOpen[g]}"><span class="tier-n">0${k % 3 + 1}</span><span class="tier-t"><b>${h(TT[lane] || LANE[lane]?.[0] || lane)}</b><small>${h(LANE[lane]?.[1] || "")}</small></span><span class="tier-c">${its.length}</span><span class="tier-x" aria-hidden="true"></span></button>
+      ${S.tierOpen[g] ? rail(its.map((it, i) => fcard(it, i)).join("")) : ""}</section>`; }).join("");
     return `<section class="cine-hero" style="--bgimg:url('${L.b ? IMG + "w1280" + L.b : ""}')">
         <div class="cine-bg"></div><div class="cine-shade"></div>
         <div class="cine-inner">
@@ -683,6 +685,42 @@
   };
 
   // ---------------------------------------------------------------- DISCOVER
+  // ---- Genres: what works for you inside each genre, and 50+ picks per genre on that logic
+  async function loadGenres() { try { S.gx = await api("api/genres"); } catch { S.gx = { error: 1 }; } if (S.tab === "genres") render(); }
+  async function loadGenre(g) { S.gone = { busy: g }; render(); try { S.gone = await api("api/genre?g=" + encodeURIComponent(g)); } catch { S.gone = null; } render(); window.scrollTo(0, 0); }
+  const effChip = (w, bad) => `<span class="gchip ${bad ? "bad" : ""}" title="${w.n} of your films">${h(w.label)} <b>${w.eff > 0 ? "+" : ""}${fmt(w.eff, 1)}★</b></span>`;
+  function genreOne(G) {
+    const sh = S.gShow || 50;
+    const mini = (x, bad) => `<button class="gmini" data-film="${x.id}">${poster(x, 46)}<span><b>${h(x.t)}</b> <span class="muted small">${h(x.y || "")}</span><span class="small ${bad ? "gbad" : "ggood"}">${"★".repeat(Math.floor(x.r))}${x.r % 1 ? "½" : ""}</span>${x.why ? `<span class="small muted">${bad ? "missed on: " : "worked: "}${h(x.why)}</span>` : ""}</span></button>`;
+    return `<section class="hero"><button class="chip" data-gback style="border:0">‹ All genres</button><span class="eyebrow" style="display:block;margin-top:10px">${G.n} of your films · ${fmt(G.avg, 2)}★ average · ${Math.round(G.hit * 100)}% at 4★+</span><h1>${h(G.label)}</h1></section>
+      <div class="panel gwhy"><h3>What works for you</h3><div class="gchips">${G.works.map((w) => effChip(w)).join("")}</div>
+        <h3 style="margin-top:12px">What doesn't</h3><div class="gchips">${G.fails.map((w) => effChip(w, true)).join("")}</div>
+        <p class="small muted" style="margin:10px 0 0">Stars are how much higher or lower you rate ${h(G.label.toLowerCase())} films that have it, compared with your other ${h(G.label.toLowerCase())} films.</p></div>
+      <div class="section"><div class="row"><h2>${G.recs.length} picks for you</h2></div><p class="lede small">Unseen ${h(G.label.toLowerCase())} films, ranked by your predicted rating and how well they fit what works above. Chosen from ${G.pool.toLocaleString()} unseen ${h(G.label.toLowerCase())} films.</p>
+        <div class="ggrid">${G.recs.slice(0, sh).map((x, i) => fcard({ ...x, why: [x.short] }, i, x.short + (x.risk ? " · " + x.risk : ""))).join("")}</div>
+        ${G.recs.length > sh ? `<button class="btn" data-gmore>Show all ${G.recs.length}</button>` : ""}</div>
+      <details class="section gfold" open><summary><h2 style="display:inline">Your top ${G.top.length}</h2></summary><div class="glist">${G.top.map((x) => mini(x)).join("")}</div></details>
+      ${G.low.length ? `<details class="section gfold"><summary><h2 style="display:inline">The ones that missed (${G.low.length})</h2></summary><div class="glist">${G.low.map((x) => mini(x, true)).join("")}</div></details>` : ""}`;
+  }
+  V.genres = () => {
+    if (!S.server) return `<div class="panel">Genres needs your PC.</div>`;
+    if (S.gone?.busy) return `<section class="cine-hero loading"><div class="cine-inner"><span class="eyebrow">Reading your ${h(S.gone.busy)} films…</span></div></section>`;
+    if (S.gone?.recs) { S.gone.recs.forEach((x) => NXI.set(x.id, { ...x, why: [x.short, x.risk].filter(Boolean) })); return genreOne(S.gone); }
+    const X = S.gx; if (!X) { loadGenres(); return `<section class="cine-hero loading"><div class="cine-inner"><span class="eyebrow">Breaking down your genres…</span></div></section>`; }
+    if (X.error) return `<div class="panel">Couldn't load genres.</div>`;
+    return `<section class="hero"><span class="eyebrow">Genres</span><h1>Your genres</h1><p class="lede small">What works for you in each genre, learned from your ${X.rated.toLocaleString()} ratings, and the unseen films that fit it, from ${X.pool.toLocaleString()} candidates.</p></section>
+      <div class="gtiles">${X.genres.map((g, i) => `<button class="gtile" data-genre="${h(g.g)}" style="--i:${i};--h:${hue(g.cover?.id || i)}">
+        <span class="gt-bg">${g.cover?.p ? `<img alt="" loading="lazy" src="${IMG}w342${g.cover.p}">` : ""}</span>
+        <span class="gt-body"><b>${h(g.label)}</b><span class="small">${fmt(g.avg, 1)}★ avg · ${g.n} seen</span><span class="small gt-w">${g.works.slice(0, 2).map((w) => h(w.label)).join(" · ")}</span></span>
+        <span class="gt-vs ${g.vs >= 0 ? "up" : "down"}">${g.vs >= 0 ? "+" : ""}${fmt(g.vs, 1)}</span></button>`).join("")}</div>`;
+  };
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("[data-genre],[data-gback],[data-gmore]"); if (!t) return;
+    ev.preventDefault(); ev.stopPropagation();
+    if (t.dataset.genre) { S.gShow = 50; return loadGenre(t.dataset.genre); }
+    if (t.dataset.gback != null) { S.gone = null; return render(); }
+    if (t.dataset.gmore != null) { S.gShow = 999; return render(); }
+  }, true);
   V.discover = () => {
     const P = S.b.pantheon || {}, f = S.b.feed, C = S.b.classics || {};
     const modes = [["hub", "For you"], ["pantheon", "Directors you love"], ["kindred", "Similar directors"], ["best", "Top picks"], ["safe", "Safe bets"], ["discovery", "Something different"], ["classics", "Classics"], ["experiments", "Help it learn"], ["auto", "Saved here"], ["lbwl", "Your watchlist"]];
@@ -1155,6 +1193,7 @@
   const TABS = [
     ["next", "Next", '<path d="M5 4l10 8-10 8z"/><path d="M19 5v14"/>'],
     ["discover", "Discover", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 5v4M12 5v4M17 5v4"/>'],
+    ["genres", "Genres", '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'],
     ["forme", "For Me", '<path d="M12 20.5s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10.2-7.5 10.2z"/>'],
     ["profile", "Profile", '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>'],
   ];

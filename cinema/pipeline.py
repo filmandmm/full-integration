@@ -383,6 +383,17 @@ def run(validate_model: bool = True, log=print) -> dict:
     except Exception as e:   # never block a retrain on it
         log(f"autopilot pool skipped: {e}")
 
+    # ---------------- the whole ranked pool, for server-side features (Genres, Discover)
+    try:
+        np.savez_compressed(PATHS.out / "pool_all.npz", ids=np.array([f["id"] for f in feed["pool_films"]]),
+                            E=np.asarray(feed["pool_E"], dtype=np.float16), mu=np.asarray(feed["all"]["mu"], dtype=np.float32),
+                            lo=np.asarray(feed["all"]["lo"], dtype=np.float32), hi=np.asarray(feed["all"]["hi"], dtype=np.float32))
+        rE = np.asarray(E, dtype=np.float16)
+        np.savez_compressed(PATHS.out / "rated_all.npz", ids=np.array([f["id"] for f in films]), E=rE, y=np.asarray(y, dtype=np.float32),
+                            oof=np.asarray(oof, dtype=np.float32))
+    except Exception as e:
+        log(f"pool_all skipped: {e}")
+
     referenced = {}
     by_id = {f["id"]: f for f in feed["pool_films"]}
     by_id.update({f["id"]: f for f in films})

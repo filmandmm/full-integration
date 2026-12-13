@@ -1,0 +1,198 @@
+"""Build the film catalogue: match watched/watchlist titles to TMDB, fetch details, expand candidates.
+
+Outputs (non-personal metadata, committed):   catalog/films.json.gz
+Outputs (personal, git-ignored):              data/state/matches.csv
+Manual corrections (personal):                data/state/match_overrides.csv  (key,tmdb_id,media_type)
+"""
+from __future__ import annotations
+
+import gzip
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+
+from .config import PATHS, SETTINGS
+from .tmdb import TMDB, match_title
+
+CREW_JOBS = {
+    "Director": "director", "Director of Photography": "dop", "Editor": "editor",
+    "Original Music Composer": "composer", "Music": "composer", "Screenplay": "writer", "Writer": "writer",
+    "Production Design": "production_design", "Sound Designer": "sound", "Supervising Sound Editor": "sound",
+    "Sound Re-Recording Mixer": "sound_mix", "Producer": "producer", "Novel": "source_author",
+}
+
+CATALOG_FILE = PATHS.catalog / "films.json.gz"
+MATCHES_FILE = PATHS.state / "matches.csv"
+
+
+def load_matches() -> pd.DataFrame:
+    """Read data/state/matches.csv with stable types on every pandas version
+    (pandas 3.x may read an id column as text such as '641.0')."""
+    if not MATCHES_FILE.exists():
+        return pd.DataFrame(columns=["key", "tmdb_id", "media_type", "confidence", "method"])
+    m = pd.read_csv(MATCHES_FILE, dtype={"key": str, "media_type": str, "method": str})
+    for col in ("tmdb_id", "confidence"):
+        if col in m:
+            m[col] = pd.to_numeric(m[col], errors="coerce")
+    m["tmdb_id"] = m["tmdb_id"].astype("Int64")
+    return m
+
+
+def compact_movie(d: dict) -> dict:
+    """Keep observed catalogue facts (T1) and crowd descriptors (T2) only."""
+    cr = d.get("credits") or {}
+    crew: dict[str, list] = {}
+    for c in cr.get("crew", []):
+        role = CREW_JOBS.get(c.get("job"))
+        if role:
+            lst = crew.setdefault(role, [])
+            if not any(p[0] == c["id"] for p in lst):
+                lst.append([c["id"], c["name"]])
+    cast = [[c["id"], c["name"]] for c in sorted(cr.get("cast", []), key=lambda c: c.get("order", 99))[:8]]
+    us_cert = ""
+    for r in (d.get("release_dates") or {}).get("results", []):
+        if r.get("iso_3166_1") == "US":
+            us_cert = next((x["certification"] for x in r["release_dates"] if x.get("certification")), "")
+    return {
+        "id": d["id"], "media": "movie", "title": d.get("title"), "original_title": d.get("original_title"),
+        "year": (d.get("release_date") or "")[:4], "release_date": d.get("release_date"),
+        "runtime": d.get("runtime") or None, "genres": [g["name"] for g in d.get("genres", [])],
+        "lang": d.get("original_language"), "countries": [c["iso_3166_1"] for c in d.get("production_countries", [])],
+        "companies": [c["name"] for c in d.get("production_companies", [])][:6],
+        "collection": (d.get("belongs_to_collection") or {}).get("name"),
+        "vote_avg": d.get("vote_average"), "vote_count": d.get("vote_count"), "popularity": d.get("popularity"),
+        "overview": d.get("overview") or "", "tagline": d.get("tagline") or "",
+        "keywords": [k["name"] for k in (d.get("keywords") or {}).get("keywords", [])],
+        "poster": d.get("poster_path"), "backdrop": d.get("backdrop_path"),
+        "imdb_id": d.get("imdb_id"), "cert_us": us_cert, "crew": crew, "cast": cast,
+        "budget": d.get("budget") or None, "adult": d.get("adult", False),
+    }
+
+
+def compact_tv(d: dict) -> dict:
+    cr = d.get("aggregate_credits") or {}
+    return {
+        "id": d["id"], "media": "tv", "title": d.get("name"), "original_title": d.get("original_name"),
+        "year": (d.get("first_air_date") or "")[:4], "release_date": d.get("first_air_date"), "runtime": None,
+        "genres": [g["name"] for g in d.get("genres", [])], "lang": d.get("original_language"),
+        "countries": d.get("origin_country", []), "companies": [c["name"] for c in d.get("production_companies", [])][:6],
+        "collection": None, "vote_avg": d.get("vote_average"), "vote_count": d.get("vote_count"),
+        "popularity": d.get("popularity"), "overview": d.get("overview") or "", "tagline": d.get("tagline") or "",
+        "keywords": [k["name"] for k in (d.get("keywords") or {}).get("results", [])],
+        "poster": d.get("poster_path"), "backdrop": d.get("backdrop_path"), "imdb_id": None, "cert_us": "",
+        "crew": {"director": [[p["id"], p["name"]] for p in d.get("created_by", [])]},
+        "cast": [[c["id"], c["name"]] for c in cr.get("cast", [])[:8]], "budget": None, "adult": False,
+    }
+
+
+def load_catalog() -> dict[str, dict]:
+    if CATALOG_FILE.exists():
+        with gzip.open(CATALOG_FILE, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_catalog(cat: dict[str, dict]) -> None:
+    with gzip.open(CATALOG_FILE, "wt", encoding="utf-8") as f:
+        json.dump(cat, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def cat_key(media: str, tid: int) -> str:
+    return f"{'m' if media == 'movie' else 't'}{tid}"
+
+
+def fetch_details(api: TMDB, ids: list[tuple[str, int]], cat: dict, workers: int = 8) -> int:
+    todo = [(m, i) for m, i in ids if cat_key(m, i) not in cat]
+
+    def one(mi):
+        m, i = mi
+        d = api.movie(i) if m == "movie" else api.tv(i)
+        return mi, d
+
+    n = 0
+    if todo:
+        print(f"  fetching details for {len(todo)} films", flush=True)
+    with ThreadPoolExecutor(workers) as ex:
+        for k, ((m, i), d) in enumerate(ex.map(one, todo), 1):
+            if d and d.get("id"):
+                cat[cat_key(m, i)] = compact_movie(d) if m == "movie" else compact_tv(d)
+                n += 1
+            if k % 500 == 0:
+                print(f"  details {k}/{len(todo)}", flush=True)
+    return n
+
+
+def match_all(api: TMDB, titles: pd.DataFrame, known: dict[str, dict] | None = None,
+              workers: int = 8) -> pd.DataFrame:
+    """titles: columns key,name,year. ``known`` maps key -> {tmdb_id, media_type, method} (e.g. RSS ids)."""
+    known = known or {}
+    prev = MATCHES_FILE
+    old = load_matches().set_index("key").to_dict("index") if prev.exists() else {}
+    ov_path = PATHS.state / "match_overrides.csv"
+    overrides = pd.read_csv(ov_path).set_index("key").to_dict("index") if ov_path.exists() else {}
+    rows, todo = [], []
+    for r in titles.itertuples():
+        if r.key in overrides:
+            o = overrides[r.key]
+            rows.append({"key": r.key, "tmdb_id": int(o["tmdb_id"]), "media_type": o.get("media_type", "movie"),
+                         "confidence": 1.0, "method": "manual_override"})
+        elif r.key in known:
+            rows.append({"key": r.key, **known[r.key], "confidence": 1.0})
+        elif r.key in old and not pd.isna(old[r.key].get("tmdb_id")):
+            rows.append({"key": r.key, **old[r.key]})
+        else:
+            todo.append(r)
+
+    def one(r):
+        return {"key": r.key, **match_title(api, r.name, str(r.year) if r.year else "")}
+
+    print(f"  {len(rows)} already matched, looking up {len(todo)} on TMDB", flush=True)
+    with ThreadPoolExecutor(workers) as ex:
+        for n, row in enumerate(ex.map(one, todo), 1):
+            rows.append(row)
+            if n % 250 == 0 or n == len(todo):
+                print(f"  matched {n}/{len(todo)}", flush=True)
+    df = pd.DataFrame(rows)
+    df.to_csv(prev, index=False)
+    return df
+
+
+def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 8) -> set[tuple[str, int]]:
+    """Candidate generation from documented TMDB endpoints:
+    recommendations + similar for top-rated films, and filmographies of favoured directors/DoPs/composers."""
+    rated = films[films["rating"].notna() & films["tmdb_id"].notna() & (films["media_type"] == "movie")]
+    seeds = rated.sort_values("rating", ascending=False).head(SETTINGS.recs_seed_films)["tmdb_id"].astype(int)
+    out: set[tuple[str, int]] = set()
+
+    def recs(mid):
+        return api.recommendations(mid) + api.similar(mid)
+
+    with ThreadPoolExecutor(workers) as ex:
+        for res in ex.map(recs, seeds):
+            for c in res:
+                if (c.get("vote_count") or 0) >= SETTINGS.min_candidate_votes:
+                    out.add(("movie", c["id"]))
+    # people you rate highly (>= 2 rated films, mean >= your mean + 0.25)
+    mu = rated["rating"].mean()
+    people: dict[int, list[float]] = {}
+    for r in rated.itertuples():
+        f = cat.get(cat_key("movie", int(r.tmdb_id)))
+        if not f:
+            continue
+        for role in ("director", "dop", "composer", "writer"):
+            for pid, _ in f["crew"].get(role, []):
+                people.setdefault(pid, []).append(r.rating)
+    fav = [p for p, v in people.items() if len(v) >= 2 and sum(v) / len(v) >= mu + 0.25]
+
+    def pm(pid):
+        d = api.person_movies(pid)
+        return [c for c in d.get("crew", []) if c.get("job") in ("Director", "Director of Photography",
+                                                                   "Original Music Composer", "Screenplay")]
+
+    with ThreadPoolExecutor(workers) as ex:
+        for res in ex.map(pm, fav):
+            for c in res:
+                if (c.get("vote_count") or 0) >= SETTINGS.min_candidate_votes and not c.get("adult"):
+                    out.add(("movie", c["id"]))
+    return out

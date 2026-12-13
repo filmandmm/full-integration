@@ -342,11 +342,6 @@
     box.innerHTML = (S.lastRes || []).slice(0, 6).map((x) => `<button class="pick" data-setlast="${x.id}" data-lt="${h(x.t)}" data-ly="${h(x.y)}" style="grid-template-columns:44px 1fr">${poster(x, 44)}<div><b>${h(x.t)}</b> <span class="muted">${h(x.y)}</span></div></button>`).join("");
   }
   const LANE = {
-    thread: ["Keep the thread", "Closest to it in theme and mood, in the same register, weighted by how much you'll like them."],
-    new: ["Same feeling, somewhere new", "Still close to it and just as paced, but from another country or decade."],
-    better: ["What it was reaching for, done better", "Near it in theme, but only films you're predicted to like a lot more."],
-    switch: ["Switch direction", "Little in common with it and a different register: faster or slower, other genres, still strong predictions."],
-    pace: ["A complete 180", "The opposite end of cinema in pace, style and genre, picked from the ones you're most likely to enjoy."],
     similar: ["Tier 1 · Close in theme, style, pacing and tone", "The films nearest to it on every axis: what it's about, how it moves, how it feels and how it looks."],
     flip: ["Tier 2 · A clear 180", "Flipped on its head: if it was slow these are fast, if it was heavy these are light, if it glowed amber these don't. Each says what it flips."],
     inspired: ["Tier 3 · Inspired follow-ups", "Not obvious, but there's a real thread: the same people behind the camera, a rare motif, a film you loved that sits between them. Each has its own reason."],
@@ -425,8 +420,7 @@
         <div class="streakbar" aria-label="Your last ${st.window} ratings, oldest to newest">${bar}</div>
         ${st.landing.length ? `<div class="small"><b>Landing:</b> <span class="chips">${st.landing.map((t) => `<span class="chip good">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}
         ${st.missing.length ? `<div class="small"><b>Missing:</b> <span class="chips">${st.missing.map((t) => `<span class="chip badc">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}</div>
-      ${(R.lanes || []).map((L) => `<div class="section lane"><div class="lane-h"><h2>${h(L.title)}</h2></div><p class="lede small">${h(L.blurb)}</p>${pickList(L.items, { p3: L.key === "back" || L.key === "steady" })}</div>`).join("")}
-      ${st.p3_calibration?.length ? `<p class="small muted">About the percentages: on films you hadn't seen yet, ${st.p3_calibration.map((c) => `when it said ~${pct(c.said)}, ${pct(c.reached)} reached 3★`).join("; ")}.</p>` : ""}
+      ${S.server && S.nx?.items?.length ? "" : (R.lanes || []).map((L) => `<div class="section lane"><div class="lane-h"><h2>${h(L.title)}</h2></div><p class="lede small">${h(L.blurb)}</p>${pickList(L.items, { p3: L.key === "back" || L.key === "steady" })}</div>`).join("")}
       <div class="section"><div class="row"><h2>Your recent films</h2><span class="spacer"></span>${seg("win", [["30", "Last 30"], ["50", "Last 50"]], S.win)}</div>
         ${sm ? `<div class="stats"><div class="stat"><b>${fmt(sm.mae, 2)}</b><span>forecast error (★); your usual ${fmt(sm.mae_base, 2)}</span></div><div class="stat"><b>${pct(sm.within_range)}</b><span>inside the 80% range</span></div><div class="stat"><b>${sm.worked}/${sm.didnt}</b><span>worked / didn't</span></div></div>
         ${sm.strengths.length ? `<div class="small"><b>Working lately:</b> <span class="chips">${sm.strengths.map((r) => `<button class="chip good" data-trait-name="${h(r.name)}" style="border:0">${h(r.name)} ${sgn(r.diff, 1)}</button>`).join("")}</span></div>` : ""}

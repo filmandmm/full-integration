@@ -29,9 +29,9 @@ def parse(name: str) -> dict:
     out: dict = {"name": n}
     m = re.search(r"\b(2160|1080|720|576|480)[pi]\b", tok)
     out["res"] = int(m.group(1)) if m else (2160 if re.search(r"\b(4k|uhd)\b", tok) else None)
-    if re.search(r"\bremux\b", tok):
+    if re.search(r"\b(bd|uhd|bluray|blu ?ray)?remux\b", tok):
         src = "remux"
-    elif re.search(r"\b(bluray|blu ray|bdrip|brrip|bd25|bd50|uhd bluray)\b", tok):
+    elif re.search(r"\b(bluray|blu[ .-]?ray|bdrip|brrip|bd25|bd50|uhd bluray)\b", tok):
         src = "bluray"
     elif re.search(r"\b(web[ .-]?dl|webdl|amzn|nf|dsnp|atvp|hmax|max|itunes)\b", tok) and not re.search(r"\bwebrip\b", tok):
         src = "web-dl"
@@ -57,6 +57,8 @@ def parse(name: str) -> dict:
         ex.append("truehd")
     if re.search(r"dts[ .-]?(hd|x)", low):
         ex.append("dts-hd")
+    if "imax" in low:
+        ex.append("imax")
     if "criterion" in low:
         ex.append("criterion")
     out["extras"] = ex

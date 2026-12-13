@@ -81,8 +81,8 @@ The weights are in `config/release_prefs.json`. To customise them, copy that fil
 | 2160p | +40 |
 | 1080p | +30 |
 | 720p | +8 |
-| Trusted groups: FraMeSToRe, NAHOM, EPSiLON, BLURANiUM, … | +30 |
-| Good groups: FGT, BenTheMen, SPARKS, FLUX, … | +22 |
+| Trusted groups: FraMeSToRe, NAHOM, KRaLiMaRKo, FGT, EPSiLON, BLURANiUM, … | +30 |
+| Good groups: BenTheMen, SPARKS, FLUX, … | +22 |
 | YIFY/YTS, EVO, MeGusta, … | −40 |
 | Seeders | +3 × log₂(1 + seeders) |
 | Already cached on TorBox (instant) | +25 |

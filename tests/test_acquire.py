@@ -146,3 +146,20 @@ def test_pipeline_end_to_end(fake):
     assert (folder / "Interstellar (2014) {tmdb-157336}.en.srt").exists()
     assert STATE["scanned"] == [str(folder)]
     assert not list(folder.glob("*.part"))
+
+
+def test_cedrics_model_releases_rank_top():
+    """Cedric's examples of great releases (2026-12-13) must beat unknown-group remuxes with more seeders."""
+    great = ["Interstellar.2014.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.5.1-FGT",
+             "Interstellar.2014.IMAX.4K.HDR.DV.2160p.BDRemux Ita Eng x265-NAHOM",
+             "Interstellar.2014.UHD.BluRay.2160p.DTS-HD.MA.5.1.HEVC.REMUX-FraMeSToR",
+             "Interstellar 2014 1080p Blu-ray Remux AVC DTS-HD MA 5.1 - KRaLiMaRKo"]
+    for n in great:
+        p = release.parse(n)
+        assert p["source"] == "remux", n
+    others = [{"title": "Interstellar 2014 2160p PROPER IMAX REMUX DV HDR10+ TrueHD 7.1 Atmos-jennaortega", "size": 95e9, "seeders": 246},
+              {"title": "Interstellar.2014.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1-TERMiNAL", "size": 33e9, "seeders": 167}]
+    r = release.rank([{"title": n, "size": 60e9, "seeders": 25} for n in great[:3]] + others)
+    assert {x["group"] for x in r[:3]} == {"FGT", "NAHOM", "FraMeSToR"}
+    r = release.rank([{"title": great[3], "size": 35e9, "seeders": 25}] + others, max_res=1080)
+    assert r[0]["group"] == "KRaLiMaRKo"

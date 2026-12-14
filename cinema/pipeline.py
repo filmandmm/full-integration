@@ -365,7 +365,11 @@ def run(validate_model: bool = True, log=print) -> dict:
     regs = np.array([_reg(f["id"]) or 0.0 for f in feed["pool_films"]])
     order = np.concatenate([np.where(m)[0][np.argsort(-mu_all[m])[:1200]] for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])
     order = order[np.argsort(-mu_all[order])]
-    pool_sel = sorted(set(order.tolist()) | {i for i, f in enumerate(feed["pool_films"]) if f["id"] in wl_ids})
+    # plus well-known films the ranking would otherwise drop: every film with 1,500+ votes and every kinetic genre film with
+    # 800+ (Doom, Timecop, Universal Soldier sat below the cut), so popular genre cinema is always in reach
+    _vc = np.array([int(f.get("vote_count") or 0) for f in feed["pool_films"]])
+    known = set(np.where((_vc >= 1500) | ((regs > 1.3) & (_vc >= 800)))[0].tolist())
+    pool_sel = sorted(set(order.tolist()) | known | {i for i, f in enumerate(feed["pool_films"]) if f["id"] in wl_ids})
     device = {"kernel": kern, "dims": int(E.shape[1]),
               "rated": {"ids": [f["id"] for f in films], "E": q8(E), "res": np.round(y - oof, 3).tolist()},
               "pool": {"ids": [feed["pool_films"][i]["id"] for i in pool_sel], "E": q8(feed["pool_E"][pool_sel]),

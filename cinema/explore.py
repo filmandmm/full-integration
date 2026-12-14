@@ -123,7 +123,7 @@ def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
     if "app" not in B:
         B["app"], B["rel"] = appetite.relative(B["ids"], nextup._embeddings()["pool"]["E"], B["mu"])
     score = B["rel"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
-    ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & (B["mu"] + adj >= 2.9) & np.array([m["va"] >= 4.8 or m["vc"] < 50 for m in B["meta"]]) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
+    ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & ((B["mu"] + adj >= 2.9) | (np.array([m["vc"] >= 800 and m["va"] >= 5.5 for m in B["meta"]]) & (B["mu"] + adj >= 2.6))) & np.array([m["va"] >= 4.8 or m["vc"] < 50 for m in B["meta"]]) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
     return score, ok
 
 

@@ -174,9 +174,33 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
     # the big non-English film industries, so well-known studio, action, thriller and comedy films can enter the pool.
     G = {"action": 28, "thriller": 53, "crime": 80, "scifi": 878, "horror": 27, "comedy": 35, "adventure": 12, "mystery": 9648, "war": 10752}
     jobs = [dict(with_genres=g, sort_by="vote_count.desc", page=p, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"})
-            for g in G.values() for y in range(1975, 2030, 5) for p in (1, 2, 3)]
+            for g in list(G.values()) + [10749] for y in range(1960, 2030, 5) for p in (1, 2, 3)]
+    # blind spots named in your directive: Black cinema, working-class stories, hip-hop and music, sports, heists
+    kws = []
+    for q in ("african american", "hood film", "blaxploitation", "working class", "hip-hop", "musician", "boxing",
+              "sports", "heist", "street gang", "occult", "cult film", "high concept"):
+        try:
+            kws += [k["id"] for k in api.search_keyword(q)[:1]]
+        except Exception:
+            pass
+    jobs += [dict(with_keywords=k, sort_by="vote_count.desc", page=p) for k in kws for p in (1, 2, 3)]
     jobs += [dict(with_genres=g, with_original_language=l, sort_by="vote_count.desc", page=p)
              for g in (28, 53, 27, 878, 80) for l in ("ko", "ja", "zh", "cn", "fr", "es", "it", "de", "th") for p in (1, 2)]
+    # studio and genre filmmakers your directive names: their whole directing filmographies
+    STUDIO = ("Tony Scott", "Paul Verhoeven", "John Woo", "Walter Hill", "John McTiernan", "Kathryn Bigelow", "Michael Mann",
+              "Brian De Palma", "Renny Harlin", "Peter Hyams", "Antoine Fuqua", "John Carpenter", "Alex Proyas",
+              "Mark Neveldine", "Brian Taylor", "Ilya Naishuller", "Tsui Hark", "Johnnie To", "Ringo Lam", "Park Chan-wook",
+              "Kim Jee-woon", "Takashi Miike", "Sion Sono", "F. Gary Gray", "John Singleton", "Spike Lee", "Ernest R. Dickerson",
+              "Bill Duke", "Hype Williams", "Tony Gilroy", "Joe Carnahan", "David Ayer", "Simon West", "Jan de Bont")
+    def _pid(n):
+        r = api.search_person(n)
+        return r[0]["id"] if r else None
+    with ThreadPoolExecutor(workers) as ex:
+        pids = [p for p in ex.map(_pid, STUDIO) if p]
+        for d in ex.map(api.person_movies, pids):
+            for c in d.get("crew", []):
+                if c.get("job") == "Director" and (c.get("vote_count") or 0) >= SETTINGS.min_candidate_votes and not c.get("adult"):
+                    out.add(("movie", c["id"]))
     with ThreadPoolExecutor(workers) as ex:
         for res in ex.map(lambda q: api.discover(**q), jobs):
             for c in res:

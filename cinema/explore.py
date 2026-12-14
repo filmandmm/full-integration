@@ -212,6 +212,12 @@ def lanes(seed: str = "") -> dict:
             add(f"app{j}", f"More like {st['examples'][0]} and {st['examples'][1]}",
                 f"Your {', '.join(g.lower() for g in st['genres'][:2])} side, from films that beat your usual {st['avg']:.1f}★ for this kind of film.",
                 pk.take(app == j, temp=0.25, top=300))
+        from . import territories as TR
+        terr = [t for t in TR.T]
+        rng.shuffle(terr)
+        for k, label, _ in terr[:3]:   # three of the 17 territories in your directive, a different three each day
+            add(f"terr_{k}", label, "One of the territories your taste covers, drawn from films that fit you.",
+                pk.take(np.array([k in TR.of(i) for i in B["ids"]]), temp=0.3, top=250, balance=False))
         emb = nextup._embeddings()
         loved = [i for i in B["good"] if (emb["rated"][i].get("r") or 0) >= 4.5 and i in emb["vec"]]
         for lid in rng.sample(loved, min(1, len(loved))):

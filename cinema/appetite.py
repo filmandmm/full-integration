@@ -13,6 +13,7 @@ art film beats your art-house norm, so both can reach the top. Slates draw from 
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections import Counter
 
@@ -28,11 +29,46 @@ JUDGMENT = PATHS.state / "film_judgment.json"
 
 
 def judgment() -> dict:
-    """Your explicit judgments (private file): engaged-despite-stars films, explicit dislikes, rules."""
+    """Your explicit judgments (private file): engaged-despite-stars films, explicit dislikes, rules, plus films your
+    own Letterboxd reviews say you enjoyed even though the stars were modest."""
     try:
-        return json.loads(JUDGMENT.read_text(encoding="utf-8"))
+        j = json.loads(JUDGMENT.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        j = {}
+    j["engaged"] = sorted(set(j.get("engaged", [])) | set(review_engaged()))
+    return j
+
+
+_ENJOY = re.compile(r"engaged me|kept me engaged|engaging (?:from|the whole|throughout)|had a blast|so much fun|a blast|"
+                    r"entertaining as|enjoyed (?:every|it|this|the hell)|damn good|thoroughly enjoy|really enjoyed|"
+                    r"genuinely enjoy|never bored|riveting|gripping", re.I)
+_HEDGE = re.compile(r"(would have|wouldn't|didn't|can't|cannot|not|never|dnf)\W+(?:\w+\W+){0,3}$", re.I)
+
+
+def review_engaged() -> list[int]:
+    """Films rated 3.5★ or lower whose review plainly says you enjoyed or were gripped by them (hedged or DNF
+    reviews don't count). Ratings aren't enjoyment: these count as wins when learning what you like."""
+    if "rev" in _C:
+        return _C["rev"]
+    out = []
+    try:
+        import pandas as pd
+        r = pd.read_csv(PATHS.raw / "export" / "reviews.csv")
+        r["Rating"] = pd.to_numeric(r["Rating"], errors="coerce")
+        R = nextup._embeddings()["rated"]
+        key = {((x.get("t") or "").lower(), str(x.get("y") or "")[:4]): i for i, x in R.items()}
+        for _, x in r[r["Rating"] <= 3.5].iterrows():
+            t = str(x["Review"] or "")
+            m = _ENJOY.search(t)
+            if not m or "dnf" in t.lower() or _HEDGE.search(t[max(0, m.start() - 40):m.start()]):
+                continue
+            i = key.get((str(x["Name"]).lower(), str(x["Year"])[:4]))
+            if i:
+                out.append(int(i))
+    except Exception:
+        pass
+    _C["rev"] = out
+    return out
 
 
 def _kmeans(X: np.ndarray, k: int, seed: int = 7, it: int = 40) -> np.ndarray:

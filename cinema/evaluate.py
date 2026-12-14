@@ -44,6 +44,11 @@ def _props(ids: list[int]) -> dict:
            "crowd_median": round(float(np.median(va)), 2) if va else None, "votes_median": int(np.median(vc)) if vc else None,
            "leaks": sum(i in seen for i in ids), "dupes": len(ids) - len(set(ids))}
     try:
+        from . import territories
+        out["territories"] = territories.coverage(ids)
+    except Exception:
+        pass
+    try:
         from . import appetite
         a = appetite.assign(ids)
         out["appetites"] = len(set(a.values()))
@@ -90,7 +95,7 @@ def compare(a: str, b: str) -> str:
     for k in A:
         if k not in B or "mix" not in A[k]:
             continue
-        f = lambda x: f"art {x['mix']['art']:.0%} · mid {x['mix']['middle']:.0%} · kinetic {x['mix']['kinetic']:.0%} · crowd {x['crowd_median']} · votes {x['votes_median']}" + (f" · appetites {x['appetites']}" if "appetites" in x else "") + f" · leaks {x['leaks']}"
+        f = lambda x: f"art {x['mix']['art']:.0%} · mid {x['mix']['middle']:.0%} · kinetic {x['mix']['kinetic']:.0%} · crowd {x['crowd_median']} · votes {x['votes_median']}" + (f" · appetites {x['appetites']}" if "appetites" in x else "") + (f" · territories {x['territories']}" if "territories" in x else "") + f" · leaks {x['leaks']}"
         lines.append(f"{k}\n  before: {f(A[k])}\n  after:  {f(B[k])}")
     return "\n".join(lines)
 

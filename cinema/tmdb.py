@@ -116,6 +116,12 @@ class TMDB:
         d = self.get("/discover/movie", max_age_days=30, **params) or {}
         return d.get("results", [])
 
+    def search_person(self, name: str) -> list[dict]:
+        return (self.get("/search/person", max_age_days=90, query=name) or {}).get("results", [])
+
+    def search_keyword(self, q: str) -> list[dict]:
+        return (self.get("/search/keyword", max_age_days=90, query=q) or {}).get("results", [])
+
     def person_movies(self, pid: int) -> dict:
         return self.get(f"/person/{pid}/movie_credits") or {}
 

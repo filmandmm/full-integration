@@ -60,8 +60,14 @@ class TorBox:
 
     def find(self, hash_: str | None = None, name: str | None = None) -> tuple[dict | None, bool]:
         """(torrent, still_queued): look a torrent up by hash or name in the active list, then in TorBox's queue."""
+        import re as _re
+        norm = lambda x: _re.sub(r"[^a-z0-9]+", " ", str(x or "").lower()).strip()
+
         def hit(t):
-            return (hash_ and (t.get("hash") or "").lower() == hash_.lower()) or (name and t.get("name") == name)
+            if hash_ and (t.get("hash") or "").lower() == hash_.lower():
+                return True
+            # TorBox renames torrents (dots, years, groups), so without a hash match on the film's title at the start
+            return bool(name) and (t.get("name") == name or (len(norm(name)) >= 4 and norm(t.get("name")).startswith(norm(name) + " ")))
         t = next((t for t in self.mylist() if hit(t)), None)
         if t:
             return t, False

@@ -348,7 +348,10 @@ def _torbox(j: dict, s, tb) -> None:
                         continue
                 if not j.get("torbox_id"):
                     # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
-                    t, q = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"), (j.get("chosen") or {}).get("title"))
+                    h_ = j.get("torbox_hash") or (j.get("chosen") or {}).get("hash")
+                    t, q = tb.find(h_, (j.get("chosen") or {}).get("title"))
+                    if not t and not h_:   # old jobs and private torrents with no known hash: match the film's title
+                        t, q = tb.find(None, j.get("title"))
                     if t and not q:
                         _upd(j, torbox_id=t["id"], msg="TorBox started it")
                     else:

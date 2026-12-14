@@ -363,7 +363,7 @@ def run(validate_model: bool = True, log=print) -> dict:
     # overall top 3,500 by predicted rating, which was 85% art-house because you rate art films higher on average.
     from .nextup import register as _reg
     regs = np.array([_reg(f["id"]) or 0.0 for f in feed["pool_films"]])
-    order = np.concatenate([np.where(m)[0][np.argsort(-mu_all[m])[:1200]] for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])
+    order = np.concatenate([np.where(m)[0][np.argsort(-mu_all[m])[:3000]] for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])
     order = order[np.argsort(-mu_all[order])]
     # plus well-known films the ranking would otherwise drop: every film with 1,500+ votes and every kinetic genre film with
     # 800+ (Doom, Timecop, Universal Soldier sat below the cut), so popular genre cinema is always in reach

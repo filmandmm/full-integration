@@ -242,6 +242,18 @@ def pool_adjustments(ids: list[int]) -> dict:
                 blocked.append(int(i))
             elif dv:
                 adj[int(i)] = [round(dv, 2), why[:3]]
+    try:                                  # your discovery guide: ranked picks get a lift and their rationale, its avoid list a drop
+        from . import guide
+        G, bl = guide.load(), set(blocked)
+        for i in ids:
+            i = int(i)
+            b = guide.bonus(i)
+            if b and i not in bl:
+                dv, why = adj.get(i, [0.0, []])
+                note = ("Discovery guide: " + G["recs"][i]["why"]) if b > 0 else ("Guide says skip: " + G["avoid"][i]["why"])
+                adj[i] = [round(dv + b, 2), [note] + list(why)[:2]]
+    except Exception:
+        pass
     if len(cache) > 8:
         cache.clear()
     cache[sig] = {"adj": adj, "blocked": blocked, "hits": hits}

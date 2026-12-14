@@ -344,7 +344,7 @@ def _torbox(j: dict, s, tb) -> None:
                                     os.environ["TORBOX_API_KEY"] = line.split("=", 1)[1].strip().strip('"')
                         except OSError:
                             pass
-                        tb = TorBox(load())
+                        tb = TorBox(load().torbox_key)
                         continue
                 if not j.get("torbox_id"):
                     # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
@@ -413,6 +413,13 @@ def _copy(j: dict, s, tb) -> None:
 
 
 def _finish(j: dict, s, tb, plex) -> None:
+    # the film is safely on the PC: stop seeding public torrents so a finished film stops holding one of TorBox's
+    # 3 active slots (they sat "uploading (no peers)" and blocked every new download). Private ones keep seeding.
+    if j.get("torbox_id") and not (j.get("chosen") or {}).get("private"):
+        try:
+            tb.control(j["torbox_id"], "stop_seeding")
+        except Exception:
+            pass
     # 5. tell Plex -------------------------------------------------------------------------
     if j["status"] == "scanning":
         sec = j.get("section") or (plex.section_for(s.movies_dir, s.plex_section) or {}).get("id")

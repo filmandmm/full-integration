@@ -215,11 +215,16 @@ def lanes(seed: str = "") -> dict:
         from . import appetite
         AP = appetite.model()["stats"]; app = B["app"]
         order_ = list(range(len(AP))); rng.shuffle(order_)
-        topi = []
-        for k, j in enumerate(order_):   # one or two from every appetite, so no single side of your taste fills the row
-            topi += pk.take(app == j, n=2 if k < 4 else 1, temp=0.25, top=200, balance=False)
-        add("top", "Top picks for you", "The best fit from each side of your taste.", topi,
-            lambda i: f"your {AP[app[i]]['genres'][0].lower()} side · " + _like(i))
+        from . import territories as TR
+        terr = list(TR.T); rng.shuffle(terr)
+        topi, tlab = [], {}
+        for k, lab, _ in terr[:12]:   # one film from each of 12 of your 17 territories, so no one kind of film fills the row
+            got = pk.take(np.array([k in TR.of(i) for i in B["ids"]]), n=1, temp=0.25, top=150, balance=False)
+            for i in got:
+                tlab[i] = lab
+            topi += got
+        add("top", "Top picks for you", "One from each side of your taste, a different mix every day.", topi,
+            lambda i: f"{tlab.get(i, '').lower()} · " + _like(i).split(" · ")[0])
         for j in order_[:3]:   # three sides of your taste get their own row, a different three each day
             st = AP[j]
             add(f"app{j}", f"More like {st['examples'][0]} and {st['examples'][1]}",

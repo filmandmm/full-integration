@@ -58,11 +58,10 @@ def test_no_film_twice_on_a_discover_page():
 
 @needs_bundle
 def test_top_row_reaches_many_sides_of_your_taste():
-    from cinema import appetite, explore
+    from cinema import explore, territories
     top = explore.lanes("invariant3")["lanes"]
     row = next(L for L in top if L["k"] == "top")
-    a = appetite.assign([x["id"] for x in row["items"]])
-    assert len(set(a.values())) >= 5
+    assert territories.coverage([x["id"] for x in row["items"]]) >= 8   # at least 8 of your 17 territories
 
 
 @needs_bundle

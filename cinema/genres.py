@@ -90,28 +90,115 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     return {g}
 
 
+# Craft, not subject: why a film works for you is its filmmaking (director's style, score, look, structure, acting),
+# not surface themes like "obsession". Style keywords map to craft labels; everything else thematic is ignored here.
+CRAFT_KW = {
+    "nonlinear timeline": "Nonlinear structure", "multiple storylines": "Interwoven storylines", "hyperlink cinema": "Interwoven storylines",
+    "multiple perspectives": "Interwoven storylines", "ensemble cast": "Ensemble acting", "surrealism": "Surreal, eccentric style",
+    "surreal": "Surreal, eccentric style", "absurdism": "Surreal, eccentric style", "dreamlike": "Dreamlike style",
+    "avant-garde": "Experimental form", "experimental film": "Experimental form", "experimental": "Experimental form",
+    "body horror": "Body horror", "black and white": "Black and white", "long take": "Long takes", "one take": "Long takes",
+    "single take": "Long takes", "found footage": "Found footage", "neo-noir": "Noir style", "film noir": "Noir style",
+    "stylized violence": "Stylised violence", "visually striking": "Striking visuals", "psychedelic": "Psychedelic style",
+    "slow cinema": "Slow, patient style", "minimalism": "Minimalist style", "split screen": "Split-screen style",
+    "anthology": "Anthology structure", "mockumentary": "Mockumentary style", "fourth wall": "Breaks the fourth wall",
+    "breaking the fourth wall": "Breaks the fourth wall", "voice-over": "Voice-over narration", "musical": "Music-driven",
+    "cult film": "Cult eccentricity", "satire": "Satire", "rotoscoping": "Animation style", "stop motion": "Animation style"}
+# what your own reviews praise, per film: these are the strongest evidence of why it worked
+CRAFT_REV = {
+    "Score and sound": r"\b(score|soundtrack|composer|music|sound design|sonic)\b",
+    "Look and colour": r"\b(cinematograph\w*|colou?r(s| grad\w*| palette)?|lighting|visuals?|shot|frames?|framing|imagery|gorgeous|beautiful(ly)? shot)\b",
+    "Performances": r"\b(acting|performances?|perfomances?|cast|actors?|actress)\b",
+    "Direction and style": r"\b(direct(ion|ed|or)|style|stylish|stylized|filmmaking|auteur|vision|craft)\b",
+    "Structure and editing": r"\b(editing|edited|structure|interwoven|nonlinear|storylines|pacing|paced)\b",
+    "Writing and dialogue": r"\b(writing|script|dialogue|screenplay|written)\b",
+    "Atmosphere": r"\b(atmosphere|atmospheric|mood|vibe|tension|dread|immersive|immersion)\b",
+    "Strangeness": r"\b(weird|strange|bizarre|eccentric|unhinged|insane|wild|batshit)\b"}
+
+
+# Crime means gritty, dark crime (King of New York, Good Time, Uncut Gems): a film needs crime-world substance, and
+# uplifting / school / courtroom-drama films that TMDB happens to tag Crime don't count
+GRIT = {"drug dealer", "drug trafficking", "drugs", "gangster", "gang", "street gang", "mafia", "mobster", "organized crime",
+        "heist", "robbery", "bank robbery", "hitman", "contract killer", "murder", "serial killer", "police corruption",
+        "corrupt cop", "crime boss", "drug lord", "cocaine", "heroin", "drug addiction", "gambling", "loan shark",
+        "kidnapping", "revenge", "criminal", "crime spree", "con artist", "dirty cop", "underworld", "triad", "yakuza",
+        "neo-noir", "violence", "shootout", "prison", "ex-con", "money laundering", "small-time crook", "thief", "burglar"}
+SOFT = {"teacher", "high school", "inspirational", "student", "based on memoir or autobiography", "coming of age",
+        "family relationships", "courtroom", "lawyer", "christmas", "feel-good", "musical", "romantic comedy", "biography"}
+
+
+def _gritty(c: dict) -> bool:
+    kw = {str(k).lower() for k in nextup._lit(c.get("keywords"), [])}
+    return len(kw & GRIT) >= 2 and len(kw & SOFT) <= 1 and "Family" not in nextup._lit(c.get("genres"), [])
+
+
+# quality floors for genres full of filler (crowd rating, number of votes)
+FLOOR = {"Crime": (6.0, 150), "Science Fiction": (6.2, 150), "Thriller": (6.4, 300), "Mystery": (6.3, 200), "Horror": (5.6, 150)}
+
+
+def _floor_ok(G: str, c: dict) -> bool:
+    if G == "Crime" and not _gritty(c):
+        return False
+    if G not in FLOOR:
+        return True
+    va, vc = FLOOR[G]
+    return float(c.get("vote_avg") or 0) >= va and int(c.get("vote_count") or 0) >= vc
+
+
+def _review_craft() -> dict[int, set[str]]:
+    if "rc" not in _RC:
+        import re as _re
+        out = {}
+        try:
+            import pandas as pd
+            from .config import PATHS
+            r = pd.read_csv(PATHS.raw / "export" / "reviews.csv")
+            R = nextup._embeddings()["rated"]
+            key = {((x.get("t") or "").lower(), str(x.get("y") or "")[:4]): i for i, x in R.items()}
+            for _, row in r.iterrows():
+                i = key.get((str(row["Name"]).lower(), str(row["Year"])[:4]))
+                txt = str(row.get("Review") or "").lower()
+                if i is None or not txt:
+                    continue
+                out.setdefault(i, set()).update(f"craft:{lab}" for lab, rx in CRAFT_REV.items() if _re.search(rx, txt))
+        except Exception:
+            pass
+        _RC["rc"] = out
+    return _RC["rc"]
+
+
+_RC: dict = {}
+
+
 def _keys(tid: int) -> set[str]:
-    """Features that can explain taste inside a genre: themes, moods, places, decades, people, length, pace."""
-    out = {k for k in taste.features(tid) if not k.startswith(("genre:", "_rt:", "person:")) and k not in JUNK}
+    """Features that can explain why a film works for you: who made it (director's style, composer, cinematographer,
+    editor, lead actors), its form and style, what your review praised, plus length and pace. Not themes."""
     c = nextup._cat().get(f"m{tid}") or {}
     crew = nextup._lit(c.get("crew"), {}) or {}
     nm = lambda p: p[-1] if isinstance(p, (list, tuple)) else p
-    for role in ("director", "composer", "dop"):
+    out = set()
+    for role, lab in (("director", "dir"), ("composer", "score"), ("dop", "dop"), ("editor", "editor")):
         for p in (crew.get(role) or [])[:1]:
-            out.add(f"person:{nm(p)}")
+            out.add(f"{lab}:{nm(p)}")
     for p in nextup._lit(c.get("cast"), [])[:3]:
-        out.add(f"person:{nm(p)}")
+        out.add(f"actor:{nm(p)}")
+    kw = {str(k).lower() for k in nextup._lit(c.get("keywords"), [])}
+    out |= {f"style:{v}" for k, v in CRAFT_KW.items() if k in kw}
+    out |= _review_craft().get(tid, set())
+    if "person:Edward Norton" in {r["key"] for r in taste.load().get("rules", [])}:
+        pass
+    for r in taste.load().get("rules", []):   # people you've told me about count as actors
+        if r["key"].startswith("person:") and r["key"][7:] in {nm(p) for p in nextup._lit(c.get("cast"), [])[:5]}:
+            out.add(r["key"])
     try:
         rt = float(c.get("runtime") or 0)
     except (TypeError, ValueError):
         rt = 0
-    if rt:
-        if rt < 95 or rt >= 140:
-            out.add("len:short" if rt < 95 else "len:long")
+    if rt and (rt < 95 or rt >= 140):
+        out.add("len:short" if rt < 95 else "len:long")
     r = _REG.get(tid)
-    if r is not None:
-        if r < 0 or r > 1.2:
-            out.add("pace:slow" if r < 0 else "pace:kinetic")
+    if r is not None and (r < 0 or r > 1.2):
+        out.add("pace:slow" if r < 0 else "pace:kinetic")
     return out
 
 
@@ -128,6 +215,18 @@ def _label(k: str) -> str:
     if kind == "pace":
         return {"slow": "slow and patient", "kinetic": "fast and kinetic", "mid": "even pace"}[v]
     if kind == "kw":
+        return v
+    if kind == "dir":
+        return f"{v}'s direction"
+    if kind == "score":
+        return f"{v}'s score"
+    if kind == "dop":
+        return f"{v}'s cinematography"
+    if kind == "editor":
+        return f"{v}'s editing"
+    if kind == "actor":
+        return f"{v}'s performance"
+    if kind in ("style", "craft"):
         return v
     if kind == "person":
         return v
@@ -206,6 +305,10 @@ def build(force: bool = False) -> dict:
                 ks = _keys(tid)
                 hits = sorted(((k, effd[k]) for k in ks if k in effd and (effd[k] > 0.12 if good else effd[k] < -0.12)),
                               key=lambda x: -abs(x[1]))[:3]
+                if good and len(hits) < 3:   # always name the craft behind a loved film: your review's praise, then its makers
+                    own = sorted((k for k in ks if k.split(":")[0] in ("craft", "dir", "score", "dop", "style") and k not in dict(hits)),
+                                 key=lambda k: ["craft", "dir", "score", "dop", "style"].index(k.split(":")[0]))
+                    hits += [(k, 0) for k in own[:3 - len(hits)]]
                 x = rated[tid]
                 return {"id": tid, "t": x.get("t"), "y": x.get("y"), "p": x.get("p"), "r": r,
                         "why": ", ".join(_label(k) for k, _ in hits)}
@@ -215,8 +318,7 @@ def build(force: bool = False) -> dict:
             topids = [t for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
             cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked
                     and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))
-                    and (G != "Science Fiction" or (float((cat.get(f"m{t}") or {}).get("vote_avg") or 0) >= 6.2
-                                                    and int((cat.get(f"m{t}") or {}).get("vote_count") or 0) >= 150))]
+                    and _floor_ok(G, cat.get(f"m{t}") or {})]
             recs = []
             if cand and TV is not None:
                 greg = float(np.median([_REG.get(t) or 0.5 for t in topids]))
@@ -228,7 +330,7 @@ def build(force: bool = False) -> dict:
                     fit = sum(effd.get(k, 0) for k in ks)
                     fit = float(np.clip(fit, -1.5, 1.5))
                     tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
-                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G == "Science Fiction" else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
+                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
                 order = np.argsort(-np.array(rec_scores))
                 dirs = Counter(); ccount = Counter()
                 for j in order:

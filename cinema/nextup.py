@@ -624,6 +624,8 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     if lang:
         ok &= np.array([(_lang(int(i)) == "en") == (lang == "en") for i in P["ids"]])
     ok &= np.array([not _JUNK.search(str(t)) for t in P["t"]])
+    _c = _cat()
+    ok &= np.array([float((_c.get(f"m{int(i)}") or {}).get("vote_avg") or 10) >= 4.8 or int((_c.get(f"m{int(i)}") or {}).get("vote_count") or 0) < 50 for i in P["ids"]])
     base = float(emb["b_now"] or np.median(mu))
     # score each film against your norm for its own kind of film (see appetite.py), not raw predicted stars
     from . import appetite

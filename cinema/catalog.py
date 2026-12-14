@@ -177,8 +177,8 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
             for g in list(G.values()) + [10749] for y in range(1960, 2030, 5) for p in (1, 2, 3)]
     # bulk sweep (5x database): every year's most-watched films, deep, so the pool covers the whole of film history
     # that has a following (40+ votes), not only what your history points at; filters still apply downstream
-    jobs += [dict(sort_by="vote_count.desc", page=p, **{"primary_release_year": y, "vote_count.gte": 12})
-             for y in range(1915, 2027) for p in range(1, (100 if y >= 1990 else 50 if y >= 1960 else 25) + 1)]
+    jobs += [dict(sort_by="vote_count.desc", page=p, **{"primary_release_year": y, "vote_count.gte": 8})
+             for y in range(1915, 2027) for p in range(1, (250 if y >= 1990 else 100 if y >= 1960 else 50) + 1)]
     # go deeper for the genre-driven heart of your taste (action, thriller, sci-fi): mid-budget films live on pages 4-8
     jobs += [dict(with_genres=g, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"},
                   sort_by="vote_count.desc", page=p) for g in (28, 53, 878) for y in range(1975, 2030, 5) for p in (4, 5, 6, 7, 8)]

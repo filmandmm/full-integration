@@ -26,11 +26,13 @@ _L = threading.Lock()
 _C: dict = {"sig": None, "out": None}
 
 # TMDB genres plus two your diary makes worth their own shelf
-GENRES = ["Drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "Mystery", "Comedy", "Romance",
+GENRES = ["Quiet, intimate drama", "Big, gripping drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "Mystery", "In-your-face comedy", "Dark comedy", "Romance",
           "Adventure", "Fantasy", "War", "History", "Neo-noir", "Slow cinema"]
-NOIR = {"neo-noir", "film noir", "noir"}
+DARK = {"dark comedy", "black comedy", "black humor", "gallows humor", "morbid humor", "dark humor"}
+NOIR = {"neo-noir", "film noir", "noir", "femme fatale", "hardboiled", "private detective", "tech noir", "erotic thriller"}
 SHORT = {"Science Fiction": "Sci-fi"}
-POPMIX = {"Action", "Thriller", "Crime", "Horror", "Science Fiction", "Comedy", "Adventure", "Mystery", "Romance"}
+NREC = 150      # picks per genre page
+POPMIX = {"Action", "Thriller", "Crime", "Horror", "Science Fiction", "In-your-face comedy", "Dark comedy", "Adventure", "Mystery", "Romance"}
 
 
 def _pool():
@@ -54,6 +56,12 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     r = reg.get(tid)
     if r is not None and r <= -0.35:
         g.add("Slow cinema")
+    # Comedy splits two ways: dark comedy, and loud, in-your-face comedy (Vice, Friday, Borat)
+    if "Comedy" in g:
+        g.add("Dark comedy" if kw & DARK or ("Crime" in g and "Action" not in g) else "In-your-face comedy")
+    # Drama splits by pace and scale: quiet, intimate drama (slow, small) and big, gripping drama (tense, propulsive)
+    if "Drama" in g:
+        g.add("Quiet, intimate drama" if (r if r is not None else 0.5) < 0.4 else "Big, gripping drama")
     # Action means action-driven genre film: epics, war and period dramas with set pieces (Ran) go to War / History
     if "Action" in g and (g & {"History", "War"} or (r is not None and r < 0.4)):
         g.discard("Action")
@@ -110,9 +118,13 @@ def _effects(films: list[tuple[int, float]], mean: float, min_n: int = 3) -> lis
     for tid, r in films:
         for k in _keys(tid):
             by[k].append(r)
+    stated = {r["key"]: r["w"] for r in taste.load().get("rules", [])}   # what you've said outranks what stars suggest
     out = []
     for k, rs in by.items():
         n = len(rs)
+        if k in stated:
+            out.append((k, 0.3 * stated[k], n))
+            continue
         if n < min_n or n > 0.8 * len(films):
             continue
         eff = (np.mean(rs) - mean) * n / (n + 5)
@@ -200,7 +212,7 @@ def build(force: bool = False) -> dict:
                     if d and dirs[d[0]] >= 1:
                         continue
                     c0 = (nextup._lit(c.get("countries"), []) or ["?"])[0]
-                    if ccount[c0] >= (25 if c0 == "US" else 6):   # no one country floods a genre
+                    if ccount[c0] >= (60 if c0 == "US" else 15):   # no one country floods a genre
                         continue
                     ccount[c0] += 1
                     ks = _keys(t)
@@ -216,7 +228,7 @@ def build(force: bool = False) -> dict:
                                  "risk": ("watch out: " + _label(risk[0][0])) if risk else ""})
                     recs[-1]["_v"] = int(c.get("vote_count") or 0)
                     recs[-1]["_b"] = 0 if (_REG.get(t) or 0) < 0.4 else 2 if (_REG.get(t) or 0) > 1.3 else 1
-                    if len(recs) >= 180:
+                    if len(recs) >= 450:
                         break
                 # balance: for the genre-driven pages, mix well-known, mid-known and lesser-known films (2:2:1) so obscure
                 # titles can't take over; elsewhere interleave art-house, middle-ground and kinetic films
@@ -228,7 +240,7 @@ def build(force: bool = False) -> dict:
                     lanes_ = [[x for x in recs if x["_b"] == b] for b in (0, 1, 2)]
                     pattern = [0, 1, 2]
                 mixed, k = [], 0
-                while len(mixed) < 60 and any(lanes_):
+                while len(mixed) < NREC and any(lanes_):
                     L = lanes_[pattern[k % len(pattern)]]; k += 1
                     mixed.append((L or next(L2 for L2 in lanes_ if L2)).pop(0))
                 # spread countries: at most 2 from one non-US country in any run of 12

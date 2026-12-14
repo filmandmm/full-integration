@@ -78,7 +78,7 @@ def snapshot(name: str) -> dict:
             res[label]["tiers"][f"{x['sec']}:{x['lane']}"].append(x["t"])
     try:
         from . import genres
-        for g in ("Action", "Horror", "Thriller", "Comedy"):
+        for g in ("Action", "Horror", "Thriller", "In-your-face comedy"):
             recs = genres.one(g).get("recs", [])[:30]
             res[f"Genres: {g}"] = {**_props([x["id"] for x in recs]), "films": [x["t"] for x in recs[:12]]}
     except Exception as e:

@@ -47,25 +47,34 @@ def _pool():
     return [int(i) for i in P["ids"]], P["E"], np.asarray(P["mu"], float), P["lo"], P["hi"], PATHS.bundle.stat().st_mtime
 
 
+# how strongly each TMDB genre claims a film it's tagged with: specific genres beat catch-alls (Drama, Thriller, Adventure)
+CLAIM = {"Horror": 1.6, "War": 1.6, "Science Fiction": 1.1, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
+         "Fantasy": 0.4, "Mystery": 0.3, "History": 0.2, "Thriller": 0.0, "Adventure": -0.3, "Drama": -0.8}
+
+
 def _genres_of(tid: int, reg: dict) -> set[str]:
+    """The ONE genre a film truly belongs to, so a cross-genre film shows on one page only. TMDB lists a film's
+    genres in order of how much it is that thing; that order is weighed against how defining each genre is."""
     c = nextup._cat().get(f"m{tid}") or {}
-    g = set(nextup._lit(c.get("genres"), []))
+    gl = [g for g in nextup._lit(c.get("genres"), []) if g in CLAIM]
+    if not gl:
+        return set()
     kw = {k.lower() for k in nextup._lit(c.get("keywords"), [])}
-    if kw & NOIR:
-        g.add("Neo-noir")
     r = reg.get(tid)
-    if r is not None and r <= -0.35:
-        g.add("Slow cinema")
-    # Comedy splits two ways: dark comedy, and loud, in-your-face comedy (Vice, Friday, Borat)
-    if "Comedy" in g:
-        g.add("Dark comedy" if kw & DARK or ("Crime" in g and "Action" not in g) else "In-your-face comedy")
-    # Drama splits by pace and scale: quiet, intimate drama (slow, small) and big, gripping drama (tense, propulsive)
-    if "Drama" in g:
-        g.add("Quiet, intimate drama" if (r if r is not None else 0.5) < 0.4 else "Big, gripping drama")
-    # Action means action-driven genre film: epics, war and period dramas with set pieces (Ran) go to War / History
-    if "Action" in g and (g & {"History", "War"} or (r is not None and r < 0.4)):
-        g.discard("Action")
-    return g
+    rr = r if r is not None else 0.5
+    score = {g: (3 - min(k, 3)) + CLAIM[g] for k, g in enumerate(gl)}
+    if "Action" in score and ({"History", "War"} & set(gl) or rr < 0.4):   # epics and slow films aren't action
+        score["Action"] -= 3
+    g = max(score, key=score.get)
+    if g in ("Crime", "Thriller", "Mystery") and kw & NOIR:
+        return {"Neo-noir"}
+    if g == "Comedy":
+        return {"Dark comedy" if kw & DARK or "Crime" in gl or "Horror" in gl else "In-your-face comedy"}
+    if g == "Drama":
+        if rr <= -0.35:
+            return {"Slow cinema"}
+        return {"Quiet, intimate drama" if rr < 0.4 else "Big, gripping drama"}
+    return {g}
 
 
 def _keys(tid: int) -> set[str]:
@@ -191,9 +200,11 @@ def build(force: bool = False) -> dict:
             topv = [emb["vec"][t] for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
             TV = np.stack(topv) if topv else None
             topids = [t for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
-            cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked]
+            cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked
+                    and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))]
             recs = []
             if cand and TV is not None:
+                greg = float(np.median([_REG.get(t) or 0.5 for t in topids]))
                 S = E[cand] @ TV.T
                 nn = S.argmax(1); near = S.max(1)
                 rec_scores = []
@@ -201,7 +212,8 @@ def build(force: bool = False) -> dict:
                     ks = _keys(ids[i])
                     fit = sum(effd.get(k, 0) for k in ks)
                     fit = float(np.clip(fit, -1.5, 1.5))
-                    rec_scores.append(base[i] + 0.35 * fit + 0.9 * near[j] - (0.25 if ids[i] in lib else 0))
+                    tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
+                    rec_scores.append(base[i] + 0.35 * fit + 0.9 * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
                 order = np.argsort(-np.array(rec_scores))
                 dirs = Counter(); ccount = Counter()
                 for j in order:

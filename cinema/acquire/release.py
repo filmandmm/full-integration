@@ -116,6 +116,11 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         if v:
             why.append(f"{e} {v:+.0f}")
     g = (p["group"] or "").lower()
+    known = {x.lower(): x for t in ("top", "good", "avoid") for x in P["groups"].get(t, [])}
+    if g not in known:   # group not after a dash ("x264 DTS FGT", "[FraMeSToR]"): look for a known group name anywhere
+        hit = next((w for w in re.findall(r"[A-Za-z0-9]+", c.get("title", "")) if w.lower() in known and len(w) >= 3), None)
+        if hit:
+            g = hit.lower(); p = {**p, "group": known[g]}
     if g:
         for tier in ("top", "good", "avoid"):
             if g in {x.lower() for x in P["groups"].get(tier, [])}:

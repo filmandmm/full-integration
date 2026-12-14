@@ -157,11 +157,11 @@
     ]
   },
   "group_points": {
-    "top": 30,
-    "good": 22,
+    "top": 40,
+    "good": 28,
     "avoid": -40
   },
-  "seeders_weight": 3.0,
+  "seeders_weight": 1.5,
   "cached_bonus": 5,
   "private_bonus": 10,
   "reject_words": [

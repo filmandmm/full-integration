@@ -583,6 +583,26 @@ def _backdrop(tmdb_id: int) -> str | None:
     return b if b and b != "None" else None
 
 
+_JUNK = re.compile(r"royal rumble|wrestlemania|summerslam|survivor series|\bwwe\b|\bufc\b|in concert|concert at|live at the|anniversary concert", re.I)
+
+
+def rut_state(n: int = 8) -> dict:
+    """A rough patch is a run of films that didn't land, not a run of one genre: of your last n diary films, half or
+    more at 2.5★ or below, or an average well under your norm. Provisional thresholds; a streak you enjoyed never counts."""
+    R = _embeddings()["rated"]
+    rows = sorted((r for r in R.values() if r.get("r") is not None and r.get("d")), key=lambda r: r["d"])[-n:]
+    if len(rows) < n:
+        return {"rut": False}
+    allr = [r["r"] for r in R.values() if r.get("r") is not None]
+    mean = sum(allr) / len(allr)
+    rs = [r["r"] for r in rows]
+    low = sum(x <= 2.5 for x in rs)
+    avg = sum(rs) / len(rs)
+    rut = low >= n // 2 or avg <= mean - 0.6
+    return {"rut": rut, "low": low, "avg": round(avg, 2), "mean": round(mean, 2), "n": n,
+            "why": f"{low} of your last {n} films were 2.5★ or lower (average {avg:.1f}★ against your usual {mean:.1f}★)" if rut else ""}
+
+
 def _lang(tmdb_id: int) -> str:
     """Original spoken language (TMDB original_language): "en" goes to the English section, anything else to Foreign."""
     return str((_cat().get(f"m{tmdb_id}") or {}).get("lang") or "en")
@@ -603,8 +623,12 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     ok = np.array([i not in seen and int(i) not in blocked for i in P["ids"]])
     if lang:
         ok &= np.array([(_lang(int(i)) == "en") == (lang == "en") for i in P["ids"]])
+    ok &= np.array([not _JUNK.search(str(t)) for t in P["t"]])
     base = float(emb["b_now"] or np.median(mu))
-    z = (mu - base) / max(mu.std(), 1e-6)
+    # score each film against your norm for its own kind of film (see appetite.py), not raw predicted stars
+    from . import appetite
+    _, rel = appetite.relative(P["ids"], P["E"], mu)
+    z = (rel - np.median(rel)) / max(rel.std(), 1e-6)
     zc = np.clip(z, -2, 3) / 3
     # variety: films already shown after other recent watches sink, owned ones sink a little, plus a daily shuffle
     shown = _shown_get(); lib = _plex_ids()
@@ -771,9 +795,12 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
             continue
         used_types[con[0]] = used_types.get(con[0], 0) + 1
         out["inspired"].append(item(i, d, "inspired", [con[1]], con[3]))
-    items = [x for tier in ORDER[mode] for x in out[tier]]
+    order = ORDER[mode]
+    if rut_state()["rut"]:   # rough patch: lead with the clear change of pace, keep close matches last
+        order = ["flip", "inspired", "similar"]
+    items = [x for tier in order for x in out[tier]]
     _shown_add(last["id"], [x["id"] for x in items])
-    return {"items": items, "tiers": [[t, TIERS[t]] for t in ORDER[mode]], "placed": how, "film": X, "mode": mode,
+    return {"items": items, "tiers": [[t, TIERS[t]] for t in order], "placed": how, "film": X, "mode": mode,
             "mode_text": MODE_TEXT[mode], "rating": rating, "mean": round(mean, 2), "register": xk, "tell": tell}
 
 
@@ -798,4 +825,4 @@ def report(force: bool = False) -> dict:
         if rated and last.get("rating") is None:
             last["rating"] = rated.get("r")
         return {"last": last, "items": r["items"], "placed": r.get("placed"), "note": r.get("note"), "mode": r.get("mode"),
-                "mode_text": r.get("mode_text"), "mean": r.get("mean"), "tiers": r.get("tiers"), "tell": r.get("tell") or {}, "aspects": ASPECTS}
+                "mode_text": r.get("mode_text"), "mean": r.get("mean"), "rut": rut_state(), "tiers": r.get("tiers"), "tell": r.get("tell") or {}, "aspects": ASPECTS}

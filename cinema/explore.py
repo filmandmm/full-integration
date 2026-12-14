@@ -61,7 +61,8 @@ def _base() -> dict:
     mu = np.asarray(P["mu"], dtype=float)
     # the part of the prediction explained by runtime and year alone
     r = np.clip(rt, 60, 200)
-    A = np.c_[np.ones_like(r), r, r ** 2, yr, yr ** 2]
+    lv = np.log10(np.array([float((cat.get(f"m{i}") or {}).get("vote_count") or 1) for i in ids]) + 1)
+    A = np.c_[np.ones_like(r), r, r ** 2, yr, yr ** 2, lv]   # runtime, year and obscurity: lift none of them should give
     A = (A - A.mean(0)) / np.maximum(A.std(0), 1e-6); A[:, 0] = 1
     coef, *_ = np.linalg.lstsq(A, mu, rcond=None)
     fit = A @ coef
@@ -114,8 +115,11 @@ def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
     nudge = np.zeros(len(B["ids"]))
     if bias:
         nudge = np.array([0.05 * sum(max(-4, min(4, bias.get(k, 0))) for k in taste.features(i) if k in bias) for i in B["ids"]])
-    score = B["mu"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
-    ok = np.array([i not in blocked for i in B["ids"]]) & (B["near"] >= B["q_near"])
+    from . import appetite
+    if "app" not in B:
+        B["app"], B["rel"] = appetite.relative(B["ids"], nextup._embeddings()["pool"]["E"], B["mu"])
+    score = B["rel"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
+    ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & (B["mu"] + adj >= 2.9) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
     return score, ok
 
 
@@ -190,10 +194,27 @@ def lanes(seed: str = "") -> dict:
             if len(idx) >= 4:
                 out.append({"k": key, "title": title, "blurb": blurb, "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
 
-        add("top", "Top picks for you", "Your strongest predictions, shuffled each visit.", pk.take(allm, temp=0.25, top=400))
+        rs = nextup.rut_state()
+        if rs.get("rut"):   # rough patch: open with dependable, well-made entertainment outside the art-house
+            add("reliable", "Something reliably good", "A run of films hasn't landed lately, so here are dependable, entertaining picks.",
+                pk.take(np.array([m["vc"] >= 1500 and m["va"] >= 6.4 for m in B["meta"]]) & (B["reg"] >= 0.4), temp=0.25, balance=False),
+                lambda i: f"{B['meta'][i]['va']:.1f}/10 from {B['meta'][i]['vc']:,} viewers · " + _like(i))
+        from . import appetite
+        AP = appetite.model()["stats"]; app = B["app"]
+        order_ = list(range(len(AP))); rng.shuffle(order_)
+        topi = []
+        for k, j in enumerate(order_):   # one or two from every appetite, so no single side of your taste fills the row
+            topi += pk.take(app == j, n=2 if k < 4 else 1, temp=0.25, top=200, balance=False)
+        add("top", "Top picks for you", "The best fit from each side of your taste.", topi,
+            lambda i: f"your {AP[app[i]]['genres'][0].lower()} side · " + _like(i))
+        for j in order_[:3]:   # three sides of your taste get their own row, a different three each day
+            st = AP[j]
+            add(f"app{j}", f"More like {st['examples'][0]} and {st['examples'][1]}",
+                f"Your {', '.join(g.lower() for g in st['genres'][:2])} side, from films that beat your usual {st['avg']:.1f}★ for this kind of film.",
+                pk.take(app == j, temp=0.25, top=300))
         emb = nextup._embeddings()
         loved = [i for i in B["good"] if (emb["rated"][i].get("r") or 0) >= 4.5 and i in emb["vec"]]
-        for lid in rng.sample(loved, min(2, len(loved))):
+        for lid in rng.sample(loved, min(1, len(loved))):
             v = emb["vec"][lid]; sim = emb["pool"]["E"] @ v
             add(f"because{lid}", f"Because you loved {emb['rated'][lid].get('t')}", "Close to it, by other directors.",
                 pk.take(sim >= np.quantile(sim, 0.97), key=lambda i, sim=sim: pk.score[i] + 2.0 * sim[i]),
@@ -218,8 +239,21 @@ def lanes(seed: str = "") -> dict:
             pk.take(np.array([0 < m["va"] < 6.3 and m["vc"] >= 80 for m in B["meta"]]), temp=0.3),
             lambda i: f"crowd {B['meta'][i]['va']:.1f}/10 · " + _like(i))
         add("short", "Under 100 minutes", "For a shorter night.", pk.take(B["rt"] <= 100))
-        _note([x["id"] for L in out for x in L["items"]])
+        rw = rewatch(rng)
+        if rw:
+            out.append({"k": "rewatch", "title": "Rewatch a favourite", "blurb": "Films you loved enough to see more than once. Kept apart from new discoveries.", "items": rw, "seen": True})
+        _note([x["id"] for L in out if not L.get("seen") for x in L["items"]])
         return {"lanes": out, "pool": n}
+
+
+def rewatch(rng, n: int = 10) -> list[dict]:
+    """Favourites you've already rewatched (seen 2+ times, 4.5★+) and haven't seen in the last 45 days."""
+    emb = nextup._embeddings(); R = emb["rated"]
+    cut = time.strftime("%Y-%m-%d", time.localtime(time.time() - 45 * 86400))
+    c = [r for r in R.values() if (r.get("nv") or 1) >= 2 and (r.get("r") or 0) >= 4.5 and (r.get("d") or "") < cut]
+    rng.shuffle(c)
+    return [{"id": r["id"], "t": r["t"], "y": r.get("y"), "p": r.get("p"), "mu": r["r"], "lo": r["r"], "hi": r["r"],
+             "dir": r.get("dir") or [], "short": f"your {r['r']:g}★ · seen {r.get('nv')} times · last {r.get('d')}", "seen": True} for r in c[:n]]
 
 
 def _note(ids):

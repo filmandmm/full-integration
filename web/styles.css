@@ -578,3 +578,4 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .gmini > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .ggood { color: var(--gold); } .gbad { color: var(--bad); }
 .gfold summary::after { content: none !important; }
+.rutnote { margin-top: 12px; border-left: 3px solid var(--accent); }

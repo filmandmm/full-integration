@@ -357,7 +357,12 @@ def run(validate_model: bool = True, log=print) -> dict:
 
     # ---------------- device-learning payload (GP residual updates)
     kern = fit_kernel(E, y - oof)
-    order = np.argsort(-mu_all)[:3500]
+    # The phone/server pool is the best ~1,200 of each kind of film (art-house, middle-ground, kinetic genre), not the
+    # overall top 3,500 by predicted rating, which was 85% art-house because you rate art films higher on average.
+    from .nextup import register as _reg
+    regs = np.array([_reg(f["id"]) or 0.0 for f in feed["pool_films"]])
+    order = np.concatenate([np.where(m)[0][np.argsort(-mu_all[m])[:1200]] for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])
+    order = order[np.argsort(-mu_all[order])]
     pool_sel = sorted(set(order.tolist()) | {i for i, f in enumerate(feed["pool_films"]) if f["id"] in wl_ids})
     device = {"kernel": kern, "dims": int(E.shape[1]),
               "rated": {"ids": [f["id"] for f in films], "E": q8(E), "res": np.round(y - oof, 3).tolist()},

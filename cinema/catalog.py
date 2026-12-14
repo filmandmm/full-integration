@@ -162,8 +162,26 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
     """Candidate generation from documented TMDB endpoints:
     recommendations + similar for top-rated films, and filmographies of favoured directors/DoPs/composers."""
     rated = films[films["rating"].notna() & films["tmdb_id"].notna() & (films["media_type"] == "movie")]
-    seeds = rated.sort_values("rating", ascending=False).head(SETTINGS.recs_seed_films)["tmdb_id"].astype(int)
+    # Seeds come from each kind of film you like, not just your overall top-rated (which skew art-house because you
+    # rate art films higher): the best-rated third from art-house, middle-ground and kinetic genre films alike.
+    from .nextup import register
+    regs = rated["tmdb_id"].astype(int).map(lambda i: register(i) or 0.0)
+    per = SETTINGS.recs_seed_films // 3
+    seeds = pd.concat([rated[m].sort_values("rating", ascending=False).head(per)
+                       for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])["tmdb_id"].astype(int).drop_duplicates()
     out: set[tuple[str, int]] = set()
+    # Broad catalogue sweep: the most-watched films per genre and five-year window, plus commercial genre cinema from
+    # the big non-English film industries, so well-known studio, action, thriller and comedy films can enter the pool.
+    G = {"action": 28, "thriller": 53, "crime": 80, "scifi": 878, "horror": 27, "comedy": 35, "adventure": 12, "mystery": 9648, "war": 10752}
+    jobs = [dict(with_genres=g, sort_by="vote_count.desc", page=p, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"})
+            for g in G.values() for y in range(1975, 2030, 5) for p in (1, 2, 3)]
+    jobs += [dict(with_genres=g, with_original_language=l, sort_by="vote_count.desc", page=p)
+             for g in (28, 53, 27, 878, 80) for l in ("ko", "ja", "zh", "cn", "fr", "es", "it", "de", "th") for p in (1, 2)]
+    with ThreadPoolExecutor(workers) as ex:
+        for res in ex.map(lambda q: api.discover(**q), jobs):
+            for c in res:
+                if (c.get("vote_count") or 0) >= SETTINGS.min_candidate_votes and not c.get("adult"):
+                    out.add(("movie", c["id"]))
 
     def recs(mid):
         return api.recommendations(mid) + api.similar(mid)

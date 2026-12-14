@@ -112,6 +112,10 @@ class TMDB:
     def similar(self, mid: int) -> list[dict]:
         return (self.get(f"/movie/{mid}/similar", page=1) or {}).get("results", [])
 
+    def discover(self, **params) -> list[dict]:
+        d = self.get("/discover/movie", max_age_days=30, **params) or {}
+        return d.get("results", [])
+
     def person_movies(self, pid: int) -> dict:
         return self.get(f"/person/{pid}/movie_credits") or {}
 

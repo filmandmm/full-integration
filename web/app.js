@@ -413,6 +413,7 @@
         </div></section>
       ${panel === "tell" ? `<div class="panel herop">${tellView(N).replace('<details class="small tellmore" ', '<details class="small tellmore" open ')}</div>` : ""}
       ${panel === "last" ? `<div class="panel herop"><input type="search" id="lastq" placeholder="Type the film you just watched" value="${h(S.lastQ || "")}" autocomplete="off"><div id="lastres" class="plain"></div>${L.source === "you" ? `<button class="btn ghost" data-clearlast>Back to automatic</button>` : ""}</div>` : ""}
+      ${N.rut?.rut ? `<div class="panel small rutnote"><b>Rough patch?</b> ${h(N.rut.why)}. The change-of-pace picks come first for now, and Discover opens with reliably good films.</div>` : ""}
       ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${tiers}`;
   }
   document.addEventListener("click", (ev) => {

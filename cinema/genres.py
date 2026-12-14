@@ -140,12 +140,15 @@ def build(force: bool = False) -> dict:
         rt = np.array([float((cat.get(f"m{t}") or {}).get("runtime") or 100) for t in ids])
         yr = np.array([float(str((cat.get(f"m{t}") or {}).get("year") or 1990)[:4] or 1990) for t in ids])
         r_ = np.clip(rt, 60, 200)
-        A = np.c_[np.ones_like(r_), r_, r_ ** 2, yr, yr ** 2]
+        lv = np.log10(np.array([float((cat.get(f"m{t}") or {}).get("vote_count") or 1) for t in ids]) + 1)
+        A = np.c_[np.ones_like(r_), r_, r_ ** 2, yr, yr ** 2, lv]
         A = (A - A.mean(0)) / np.maximum(A.std(0), 1e-6); A[:, 0] = 1
         coef, *_ = np.linalg.lstsq(A, mu, rcond=None)
         generic = A @ coef; generic -= generic.mean()
         adj = np.array([T["adj"].get(t, [0.0])[0] for t in ids])
-        base = mu + adj - 0.6 * generic
+        from . import appetite
+        _, rel = appetite.relative(ids, E, mu)
+        base = rel + adj - 0.6 * generic
         out = []
         for G in GENRES:
             mine = [(tid, float(r["r"])) for tid, r in rated.items() if r.get("r") is not None and G in _genres_of(tid, _REG)]

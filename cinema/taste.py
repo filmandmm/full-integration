@@ -95,6 +95,10 @@ def label_for(key: str) -> str:
         return f"{v}0s"
     if kind == "concept":
         return v.split(".", 1)[-1].replace("_", " ").capitalize()
+    if kind == "combo":
+        return v
+    if kind == "lead":
+        return f"{v} in a lead role"
     if kind == "runtime":
         return ("under " if v.startswith("<") else "over ") + v[1:] + " min"
     return v
@@ -120,6 +124,10 @@ def features(tmdb_id: int) -> set[str]:
         d = details(tmdb_id)
         g, cs, kw, y, lang, rt, names = d.get("g") or [], d.get("c") or [], d.get("kw") or [], d.get("y") or 0, d.get("l"), d.get("rt"), d.get("dir") or []
     out |= {f"genre:{x}" for x in g} | {f"country:{x}" for x in cs} | {f"kw:{x}" for x in kw} | {f"person:{n}" for n in names}
+    if "Horror" in g and "Comedy" in g:
+        out.add("combo:horror-comedy")
+    if c:
+        out |= {f"lead:{p[1]}" for p in cast[:2] if isinstance(p, (list, tuple))}
     if y:
         out.add(f"decade:{y // 10}")
     if lang:

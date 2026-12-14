@@ -772,33 +772,33 @@
       ${S.fx?.busy ? `<p class="small muted">Looking…</p>` : S.fx?.items ? (S.fx.items.length ? `<p class="small muted">${S.fx.matched.toLocaleString()} films fit; here are ${S.fx.items.length}. <button class="chip" data-fltgo>Shuffle</button></p>${rail(S.fx.items.map((x, i) => fcard(x, i)).join(""))}` : `<p class="small muted">Nothing fits all of that. Loosen one.</p>`) : ""}</div>`;
   }
   function discoverHub() {
-    const modes = [["hub", "For you"], ["pantheon", "Directors you love"], ["kindred", "Similar directors"], ["best", "Top picks"], ["safe", "Safe bets"], ["discovery", "Something different"], ["classics", "Classics"], ["experiments", "Help it learn"], ["auto", "Saved here"], ["lbwl", "Your watchlist"]];
+    // Discover: six sections, each row with one job. Search on top, section jump chips, play tools at the end.
     laneUsed = new Set();
-    let lanes;
-    if (S.server) {
-      if (!S.dx) { loadDisc(); lanes = []; }
-      else { lanes = (S.dx.lanes || []).map((L) => ({ ...L, k: null, why: (it) => it.short })); lanes.forEach((L) => L.items.forEach((it) => { laneUsed.add(it.id); NXI.set(it.id, { ...it, why: [it.short] }); })); }
-      const P = S.b.pantheon || {}, C = S.b.classics || {}, f = S.b.feed || {};
-      const extra = [];
-      if (P.from_pantheon?.length) extra.push({ k: "pantheon", title: "From directors you love", blurb: "Films you haven't seen by your favourite directors.", items: laneItems(P.from_pantheon, 12) });
-      if (f.your_watchlist?.length) extra.push({ k: "lbwl", title: "Your watchlist", blurb: "Films you saved on Letterboxd, best first.", items: laneItems(f.your_watchlist, 12) });
-      const cl = C.bridged || C.items || []; if (cl.length) extra.push({ k: "classics", title: "Classics", blurb: "Older films linked to ones you loved.", items: laneItems(cl, 12) });
-      lanes = [...lanes.slice(0, 3), ...extra.slice(0, 1), ...lanes.slice(3), ...extra.slice(1)].filter((L) => L.items?.length >= 4);
-    } else lanes = hubLanes();
+    if (!S.server) {
+      const lanes = hubLanes(); noteShown(lanes.flatMap((L) => L.items.map((x) => x.id)));
+      return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1></section>
+        <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off">${S.q.length >= 2 ? searchResults() : ""}
+        ${lanes.map((L) => `<div class="section hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, L.why ? L.why(it) : undefined, i)).join(""))}</div>`).join("")}`;
+    }
+    if (!S.dx) loadDisc();
+    const D = S.dx || {}; const lanes = D.lanes || [];
+    lanes.forEach((L) => L.items.forEach((it) => { laneUsed.add(it.id); NXI.set(it.id, { ...it, why: [it.short] }); }));
     noteShown(lanes.flatMap((L) => L.items.map((x) => x.id)));
+    const secs = [...(D.secs || []), ["play", "Play"]];
+    const row = (L) => `<div class="hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, it.short, i)).join(""))}</div>`;
     return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
-        <p class="lede small">Fresh picks every visit from ${S.dx?.pool ? S.dx.pool.toLocaleString() : "thousands of"} films, never the same one twice on a page.</p></section>
+        <p class="lede small">Drawn live from ${D.pool ? D.pool.toLocaleString() : "thousands of"} films that fit you. No film appears twice on this page.</p></section>
       <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off">
       ${S.q.length >= 2 ? searchResults() : ""}
-      ${S.server ? playView() : ""}
-      <div class="row" style="margin-top:14px"><span class="spacer"></span>${S.server ? `<button class="chip" data-discshuffle>↻ New picks</button>` : ""}</div>
-      ${lanes.map((L) => `<div class="section hublane"><div class="row"><h2>${h(L.title)}</h2><span class="spacer"></span>${L.k ? `<button class="chip" data-disc="${L.k}" style="border:0">See all</button>` : ""}</div>
-        <p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, L.why ? L.why(it) : undefined, i)).join(""))}</div>`).join("")}
-      <details class="panel small"><summary>Other lists</summary>${seg("disc", modes, S.disc)}</details>`;
+      <div class="dnav">${secs.map(([k, l]) => `<a class="chip" href="#ds-${k}" data-dsec="${k}">${h(l)}</a>`).join("")}<span class="spacer"></span><button class="chip" data-discshuffle>↻ New picks</button></div>
+      ${D.error ? `<p class="small muted">Couldn't reach the PC. Pull to refresh.</p>` : !S.dx ? `<p class="small muted">Picking films…</p>` : ""}
+      ${(D.secs || []).map(([k, l]) => `<section class="dsec" id="ds-${k}"><h2 class="dsec-h">${h(l)}</h2>${lanes.filter((L) => L.sec === k).map(row).join("")}</section>`).join("")}
+      <section class="dsec" id="ds-play"><h2 class="dsec-h">Play</h2>${playView()}</section>`;
   }
   document.addEventListener("click", async (ev) => {
-    const t = ev.target.closest("[data-spin],[data-duelnew],[data-duelwin],[data-flt],[data-fltgo],[data-discshuffle]"); if (!t) return;
+    const t = ev.target.closest("[data-spin],[data-duelnew],[data-duelwin],[data-flt],[data-fltgo],[data-discshuffle],[data-dsec]"); if (!t) return;
     ev.preventDefault(); ev.stopPropagation();
+    if (t.dataset.dsec) { document.getElementById("ds-" + t.dataset.dsec)?.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
     if (t.dataset.discshuffle != null) { S.dx = null; loadDisc(String(Date.now())); return render(); }
     if (t.dataset.spin != null) { S.spin = { ...(S.spin || {}), busy: 1 }; render(); try { S.spin = await api("api/discover/surprise?seed=" + Date.now()); } catch { S.spin = null; } if (S.spin?.item) NXI.set(S.spin.item.id, { ...S.spin.item, why: [S.spin.item.short] }); return render(); }
     if (t.dataset.duelwin) { const n = await api("api/discover/duel", { win: Number(t.dataset.duelwin), lose: Number(t.dataset.duellose) }).catch(() => ({})); toast("Noted"); S.duel = { n: n.n }; }

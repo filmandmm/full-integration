@@ -195,89 +195,119 @@ def _like(i: int) -> str:
 
 
 def lanes(seed: str = "") -> dict:
+    """Discover, rebuilt as five sections, each row with one clear job and a matching method that fits its title:
+    tonight (best bets), because you loved (anchored on one named film, matched on closeness AND tone), sides of
+    your taste (territories), moods (plain-language kinds of night), go further (decades, countries, gems), and
+    your lists (watchlist, rewatches)."""
     with _L:
         B = _base()
         day = time.strftime("%Y%m%d")
         rng = random.Random(day + seed)
         pk = _Picker(day + seed)
-        n = len(B["ids"]); allm = np.ones(n, bool)
+        n = len(B["ids"])
+        emb = nextup._embeddings(); P = emb["pool"]; R = emb["rated"]
+        meta = B["meta"]
         out = []
 
-        def add(key, title, blurb, idx, why=None):
+        def add(sec, key, title, blurb, idx, why=None):
             if len(idx) >= 4:
-                out.append({"k": key, "title": title, "blurb": blurb, "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
+                out.append({"sec": sec, "k": key, "title": title, "blurb": blurb,
+                            "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
 
-        rs = nextup.rut_state()
-        if rs.get("rut"):   # rough patch: open with dependable, well-made entertainment outside the art-house
-            add("reliable", "Something reliably good", "A run of films hasn't landed lately, so here are dependable, entertaining picks.",
-                pk.take(np.array([m["vc"] >= 1500 and m["va"] >= 6.4 for m in B["meta"]]) & (B["reg"] >= 0.4), temp=0.25, balance=False),
-                lambda i: f"{B['meta'][i]['va']:.1f}/10 from {B['meta'][i]['vc']:,} viewers · " + _like(i))
-        from . import appetite
-        AP = appetite.model()["stats"]; app = B["app"]
-        order_ = list(range(len(AP))); rng.shuffle(order_)
+        known = np.array([m["vc"] >= 100 for m in meta])
+        z = lambda x: (x - x[pk.ok].mean()) / (x[pk.ok].std() + 1e-9)
+        zs = z(pk.score)
         from . import territories as TR
+
+        # ---- Tonight
+        if nextup.rut_state().get("rut"):
+            add("tonight", "reliable", "Something reliably good", "A run of films hasn't landed lately, so here are dependable, entertaining picks.",
+                pk.take(np.array([m["vc"] >= 1500 and m["va"] >= 6.4 for m in meta]) & (B["reg"] >= 0.4), temp=0.25, balance=False),
+                lambda i: f"{meta[i]['va']:.1f}/10 from {meta[i]['vc']:,} viewers · " + _like(i))
         terr = list(TR.T); rng.shuffle(terr)
         topi, tlab = [], {}
-        for k, lab, _ in terr[:12]:   # one film from each of 12 of your 17 territories, so no one kind of film fills the row
-            got = pk.take(np.array([k in TR.of(i) for i in B["ids"]]), n=1, temp=0.25, top=150, balance=False)
+        for k, lab, _ in terr[:12]:   # one film from each of 12 of your 17 territories
+            got = pk.take(np.array([k in TR.of(i) for i in B["ids"]]) & known, n=1, temp=0.25, top=150, balance=False)
             for i in got:
                 tlab[i] = lab
             topi += got
-        add("top", "Top picks for you", "One from each side of your taste, a different mix every day.", topi,
+        add("tonight", "top", "Top picks for you", "Your best bets right now, one from each side of your taste.", topi,
             lambda i: f"{tlab.get(i, '').lower()} · " + _like(i).split(" · ")[0])
-        for j in order_[:3]:   # three sides of your taste get their own row, a different three each day
-            st = AP[j]
-            add(f"app{j}", f"More like {st['examples'][0]} and {st['examples'][1]}",
-                f"Your {', '.join(g.lower() for g in st['genres'][:2])} side, from films that beat your usual {st['avg']:.1f}★ for this kind of film.",
-                pk.take(app == j, temp=0.25, top=300))
-        from . import territories as TR
-        terr = [t for t in TR.T]
-        rng.shuffle(terr)
-        for k, label, _ in terr[:3]:   # three of the 17 territories in your directive, a different three each day
-            add(f"terr_{k}", label, "One of the territories your taste covers, drawn from films that fit you.",
-                pk.take(np.array([k in TR.of(i) for i in B["ids"]]), temp=0.3, top=250, balance=False))
-        emb = nextup._embeddings()
-        loved = [i for i in B["good"] if (emb["rated"][i].get("r") or 0) >= 4.5 and i in emb["vec"]]
-        for lid in rng.sample(loved, min(1, len(loved))):
-            v = emb["vec"][lid]; sim = emb["pool"]["E"] @ v
-            add(f"because{lid}", f"Because you loved {emb['rated'][lid].get('t')}", "Close to it, by other directors.",
-                pk.take(sim >= np.quantile(sim, 0.97), key=lambda i, sim=sim: pk.score[i] + 2.0 * sim[i]),
-                lambda i: f"{round(100 * float(emb['pool']['E'][i] @ v))}% match")
-        rare = {c for c, k in Counter(m["c"] for m in B["meta"]).items() if c and B["seen_c"].get(c, 0) <= 6}
-        add("world", "Countries you rarely watch", "Strong picks from places you've barely explored.",
-            pk.take(np.array([m["c"] in rare for m in B["meta"]])), lambda i: f"{__import__("cinema.taste", fromlist=["x"]).CNAME.get(B['meta'][i]['c'], B['meta'][i]['c'])} · " + _like(i))
-        # your history is 79% post-1999; the 70s-90s get most of the turns (their studio and genre films included)
-        dec = rng.choices(["195", "196", "197", "198", "199", "200", "201", "202"], weights=[1, 1, 3, 3, 3, 1.5, 1, 1])[0]
-        add("decade", f"From the {dec}0s", "A different decade every day.",
-            pk.take(np.array([str(int(y))[:3] == dec for y in B["yr"]])))
-        gs = [g for g, k in Counter(g for m in B["meta"] for g in m["g"]).most_common(16) if g not in ("Drama",)]
-        g = rng.choice(gs)
-        add("genre", f"{g} for you", "A different genre every day.", pk.take(np.array([g in m["g"] for m in B["meta"]])))
-        add("gems", "Hidden gems", "Little-known films (under 300 votes) that fit you.", pk.take(np.array([m["vc"] < 300 for m in B["meta"]])),
-            lambda i: f"{B['meta'][i]['vc']} votes · " + _like(i))
-        add("different", "Something different", "Far from what you usually watch, but likely to land.",
-            pk.take(B["cdist"] <= np.quantile(B["cdist"], 0.2)))
-        action = np.array([bool({"Action", "Adventure", "Science Fiction", "Thriller"} & set(m["g"])) for m in B["meta"]])
-        add("popcorn", "Big, loud and fun", "Set pieces, chases and spectacle that fit you.",
-            pk.take(action & (B["reg"] > 1.3) & np.array([m["vc"] >= 500 for m in B["meta"]]), temp=0.3, balance=False))
-        # pulpy, stylised genre action in the John Woo / Paul W.S. Anderson vein: kinetic, well-known enough, no epics
-        pulp = np.array([("Action" in m["g"]) and not ({"History", "War", "Drama"} & set(m["g"])) and m["vc"] >= 400
-                         and bool({"Science Fiction", "Thriller", "Crime", "Horror"} & set(m["g"])) for m in B["meta"]])
-        add("pulp", "Pulpy, stylish action", "Woo and Paul W.S. Anderson territory: gunfights, premises and excess.",
+
+        # ---- Because you loved: one named film per row; matched on closeness of content, then tone (pace and weight)
+        # and how likely you are to enjoy it. Recent loves first, so the rows follow what you're into now.
+        from datetime import date, timedelta
+        cut = (date.today() - timedelta(days=150)).isoformat()
+        loved = [i for i, r in R.items() if (r.get("r") or 0) >= 4.5 and i in emb["vec"]]
+        recent = [i for i in loved if (R[i].get("d") or "") >= cut]
+        anchors = rng.sample(recent, min(3, len(recent)))
+        anchors += rng.sample([i for i in loved if i not in anchors], max(0, 3 - len(anchors)))
+        for lid in anchors:
+            v = emb["vec"][lid]; sim = P["E"] @ v
+            reg0 = nextup.register(lid)
+            tone = -np.abs(B["reg"] - (reg0 if reg0 is not None else 0.6))
+            g0 = set(nextup._lit((nextup._cat().get(f"m{lid}") or {}).get("genres"), []))
+            gfit = np.array([len(g0 & set(m["g"])) / max(1, len(g0 | set(m["g"]))) for m in meta])
+            key = 2.0 * z(sim) + 0.8 * zs + 0.9 * tone + 0.8 * gfit
+            close = (sim >= np.quantile(sim, 0.9)) & known
+            add("because", f"because{lid}", f"Because you loved {R[lid].get('t')}",
+                "Close to it in subject, tone and pace, by other directors.",
+                pk.take(close, temp=0.35, top=60, key=lambda i, key=key: key[i], balance=False),
+                lambda i, v=v, t=R[lid].get("t"): f"{round(100 * float(P['E'][i] @ v))}% match to {t} · " + _like(i).split(" · ")[0])
+
+        # ---- Sides of your taste: three of your territories a day, and directors you love
+        for k, label, _ in terr[12:15] if len(terr) >= 15 else terr[:3]:
+            add("sides", f"terr_{k}", label, "One of the sides of your taste, drawn from films that fit you.",
+                pk.take(np.array([k in TR.of(i) for i in B["ids"]]) & known, temp=0.3, top=250, balance=False))
+        dr = {}
+        for r in R.values():
+            for d in r.get("dir") or []:
+                dr.setdefault(d, []).append(r.get("r") or 0)
+        fav = {d for d, rs in dr.items() if len(rs) >= 2 and np.mean(rs) >= 4.0}
+        add("sides", "dirs", "From directors you love", "Films you haven't seen by directors whose work you rate highly.",
+            pk.take(np.array([m["dir"] in fav for m in meta]), temp=0.3, top=300, balance=False),
+            lambda i: f"{meta[i]['dir']} · you average {np.mean(dr[meta[i]['dir']]):.1f}★")
+
+        # ---- Moods: plain kinds of night
+        G = lambda i, *gs: bool(set(gs) & set(meta[i]["g"]))
+        pulp = np.array([G(i, "Action") and not G(i, "History", "War", "Drama") and meta[i]["vc"] >= 400
+                         and G(i, "Science Fiction", "Thriller", "Crime", "Horror") for i in range(n)])
+        add("moods", "pulp", "Pulpy, stylish action", "Gunfights, big premises and excess, in the Woo and Paul W.S. Anderson direction.",
             pk.take(pulp & (B["reg"] > 0.9), temp=0.35, top=400, balance=False))
-        add("underrated", "Underrated", "Films the crowd shrugged at (under 6.3 on TMDB) that you'll likely enjoy.",
-            pk.take(np.array([0 < m["va"] < 6.3 and m["vc"] >= 80 for m in B["meta"]]), temp=0.3),
-            lambda i: f"crowd {B['meta'][i]['va']:.1f}/10 · " + _like(i))
-        add("short", "Under 100 minutes", "For a shorter night.", pk.take(B["rt"] <= 100))
+        heavy = np.array([G(i, "Drama") and not G(i, "Comedy", "Family", "Animation") and meta[i]["vc"] >= 150 for i in range(n)])
+        add("moods", "heavy", "Heavy and emotional", "Dramas that hit hard: lives under pressure, grief, injustice, survival.",
+            pk.take(heavy & (B["reg"] < 0.9), temp=0.3, top=300, balance=False))
+        add("moods", "dread", "Dread and horror", "Horror and unease that fits what scares you well.",
+            pk.take(np.array([G(i, "Horror") for i in range(n)]) & known, temp=0.3, top=300, balance=False))
+        add("moods", "laugh", "Something to laugh at", "Comedies that fit you, loud and dark both.",
+            pk.take(np.array([G(i, "Comedy") and not G(i, "Horror") for i in range(n)]) & known, temp=0.3, top=300, balance=False))
+        add("moods", "short", "Under 100 minutes", "For a shorter night.", pk.take((B["rt"] <= 100) & known))
+
+        # ---- Go further
+        dec = rng.choices(["195", "196", "197", "198", "199", "200", "201", "202"], weights=[1, 1, 3, 3, 3, 1.5, 1, 1])[0]
+        add("further", "decade", f"From the {dec}0s", "A different decade every day.",
+            pk.take(np.array([str(int(y))[:3] == dec for y in B["yr"]]) & known))
+        rare = {c for c, k in Counter(m["c"] for m in meta).items() if c and B["seen_c"].get(c, 0) <= 6}
+        from .taste import CNAME
+        add("further", "world", "Countries you rarely watch", "Strong picks from places you've barely explored.",
+            pk.take(np.array([m["c"] in rare for m in meta])), lambda i: f"{CNAME.get(meta[i]['c'], meta[i]['c'])} · " + _like(i))
+        add("further", "gems", "Hidden gems", "Little-known films (under 300 votes) that fit you.",
+            pk.take(np.array([m["vc"] < 300 for m in meta])), lambda i: f"{meta[i]['vc']} votes · " + _like(i))
+        add("further", "different", "Something different", "Far from what you usually watch, but likely to land.",
+            pk.take((B["cdist"] <= np.quantile(B["cdist"], 0.2)) & known))
+
+        # ---- Your lists
         wl = _watchlist()
         if wl:
-            add("wl", "Already on your watchlist", "Films you saved, re-ranked for what you actually enjoy.",
+            add("lists", "wl", "From your watchlist", "Films you saved, ranked by how much you'll actually enjoy them.",
                 pk.take(np.array([i in wl for i in B["ids"]]), temp=0.3, top=400), lambda i: "on your watchlist · " + _like(i))
         rw = rewatch(rng)
         if rw:
-            out.append({"k": "rewatch", "title": "Rewatch a favourite", "blurb": "Films you loved enough to see more than once. Kept apart from new discoveries.", "items": rw, "seen": True})
+            out.append({"sec": "lists", "k": "rewatch", "title": "Rewatch a favourite", "blurb": "Films you loved enough to see more than once.", "items": rw, "seen": True})
         _note([x["id"] for L in out if not L.get("seen") for x in L["items"]])
-        return {"lanes": out, "pool": n}
+        secs = [["tonight", "Tonight"], ["because", "Because you loved"], ["sides", "Sides of your taste"],
+                ["moods", "Moods"], ["further", "Go further"], ["lists", "Your lists"]]
+        return {"lanes": out, "pool": n, "secs": [x for x in secs if any(L["sec"] == x[0] for L in out)]}
 
 
 def _watchlist() -> set[int]:

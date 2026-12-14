@@ -588,3 +588,13 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dl[data-st="failed"] .dl-bar i { background: #c0504d; }
 .dl-path { font-family: ui-monospace, monospace; opacity: .7; word-break: break-all; }
 .small.bad { color: #e07a73; }
+
+/* Discover sections */
+.dnav{position:sticky;top:0;z-index:5;display:flex;gap:6px;overflow-x:auto;padding:10px 0;margin:10px 0 4px;background:var(--bg,#14100c);scrollbar-width:none}
+.dnav::-webkit-scrollbar{display:none}
+.dnav .chip{white-space:nowrap;text-decoration:none}
+.dsec{margin-top:26px;scroll-margin-top:60px}
+.dsec-h{font-size:1.5rem;letter-spacing:.04em;border-bottom:1px solid rgba(255,255,255,.12);padding-bottom:6px;margin-bottom:6px}
+.dsec .hublane{margin-top:16px}
+.dsec .hublane h3{margin:0 0 2px;font-size:1.05rem}
+.dsec .hublane .lede{margin:0 0 8px}

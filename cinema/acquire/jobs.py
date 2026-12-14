@@ -26,6 +26,7 @@ FILE = PATHS.state / "plex_jobs.json"
 _LOCK = threading.RLock()
 _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
+_PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(12)       # films being searched for / waited on at TorBox at once
 _COPY = threading.BoundedSemaphore(2)           # at most 2 films copying into your Plex folder at once
 _TB = threading.BoundedSemaphore(2)             # at most 2 films downloading at TorBox at once
@@ -51,7 +52,7 @@ def _load() -> None:
 
 def _upd(j: dict, **kw) -> None:
     with _LOCK:
-        if j.get("status") == "cancelled" and kw.get("status") not in (None, "cancelled"):
+        if j.get("status") in ("cancelled", "paused") and kw.get("status") not in (None, "cancelled", "paused"):
             kw.pop("status")          # a cancel always wins over a step that was already in flight
         j.update(kw, updated=time.time())
         if "msg" in kw:
@@ -76,7 +77,7 @@ def get(job_id: str) -> dict | None:
 def cancel(job_id: str) -> bool:
     with _LOCK:
         j = _JOBS.get(job_id)
-        if not j or j["status"] not in ACTIVE:
+        if not j or (j["status"] not in ACTIVE and j["status"] != "paused"):
             return False
         _STOP.add(job_id)
         _upd(j, status="cancelled", msg="cancelled from the app")
@@ -106,6 +107,40 @@ def reveal(job_id: str) -> dict:
     args = ["explorer", f"/select,{vids[0]}"] if vids else ["explorer", str(folder)]
     subprocess.Popen(args)
     return {"ok": True, "path": str(vids[0] if vids else folder)}
+
+
+def pause(job_id: str) -> bool:
+    """Pause a film where it is: TorBox pauses its download too, and a copy to your PC keeps its partial file."""
+    with _LOCK:
+        j = _JOBS.get(job_id)
+        if not j or j["status"] not in ACTIVE:
+            return False
+        _PAUSE.add(job_id)
+        frm = j["status"]
+        _upd(j, status="paused", paused_from=frm, msg="paused")
+    if frm == "torbox" and j.get("torbox_id"):
+        try:
+            TorBox(load().torbox_key).control(j["torbox_id"], "pause")
+        except Exception:
+            pass
+    return True
+
+
+def resume(job_id: str) -> bool:
+    with _LOCK:
+        j = _JOBS.get(job_id)
+        if not j or j["status"] != "paused":
+            return False
+        _PAUSE.discard(job_id); _STOP.discard(job_id)
+        j["status"] = j.pop("paused_from", None) or "queued"
+        _upd(j, msg="resumed")
+    if j["status"] == "torbox" and j.get("torbox_id"):
+        try:
+            TorBox(load().torbox_key).control(j["torbox_id"], "resume")
+        except Exception:
+            pass
+    threading.Thread(target=_run, args=(job_id,), daemon=True).start()
+    return True
 
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
@@ -189,7 +224,7 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
 
 
 def _stopped(j: dict) -> bool:
-    return j["id"] in _STOP
+    return j["id"] in _STOP or j["id"] in _PAUSE
 
 
 def _run(job_id: str) -> None:
@@ -200,12 +235,15 @@ def _run(job_id: str) -> None:
         try:
             _pipeline(j)
         except InterruptedError:
-            _upd(j, status="cancelled")
+            if j["id"] not in _PAUSE:
+                _upd(j, status="cancelled")
         except Exception as e:
             _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
 
 
 def _pipeline(j: dict) -> None:
+    if _stopped(j):
+        raise InterruptedError
     s = load()
     if s.missing():
         raise RuntimeError("Add to Plex isn't set up yet: add " + ", ".join(s.missing()) + " to .env (see docs/ADD_TO_PLEX.md)")
@@ -241,6 +279,8 @@ def _pipeline(j: dict) -> None:
         with _TB:   # at most 2 films downloading at TorBox at once (your choice); the rest wait in the app
             _torbox(j, s, tb)
     if j["status"] == "downloading":
+        if _COPY._value == 0:
+            _upd(j, msg="waiting its turn: 2 films copy to your PC at a time")
         with _COPY:
             _copy(j, s, tb)
     _finish(j, s, tb, plex)
@@ -262,7 +302,7 @@ def _torbox(j: dict, s, tb) -> None:
                         # public: no seeding, so a finished film frees its TorBox slot straight away
                         r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
                     r = r or {}
-                    if _stopped(j):   # cancelled while TorBox was accepting it: take it back off TorBox
+                    if j["id"] in _STOP:   # cancelled while TorBox was accepting it: take it back off TorBox
                         try:
                             if r.get("torrent_id"):
                                 tb.delete(r["torrent_id"])

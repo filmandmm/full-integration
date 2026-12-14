@@ -289,6 +289,10 @@ class Handler(SimpleHTTPRequestHandler):
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
                             body.get("hash") or None)
             return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
+        if self.path in ("/api/plex/pause", "/api/plex/resume"):
+            from .acquire import jobs
+            f = jobs.pause if self.path.endswith("pause") else jobs.resume
+            return self._json(200, {"ok": f(str(body.get("id") or ""))})
         if self.path == "/api/plex/reveal":
             from .acquire import jobs
             return self._json(200, jobs.reveal(str(body.get("id") or "")))

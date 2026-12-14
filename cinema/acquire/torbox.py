@@ -72,6 +72,11 @@ class TorBox:
         return self._ok(request("GET", f"{BASE}/torrents/requestdl",
                                 params={"token": self.key, "torrent_id": torrent_id, "file_id": file_id, "redirect": "false"}))
 
+    def control(self, torrent_id: int, operation: str) -> None:
+        """operation: pause | resume | reannounce | delete"""
+        self._ok(request("POST", f"{BASE}/torrents/controltorrent", headers=self.h,
+                         json_body={"operation": operation, "torrent_id": torrent_id}))
+
     def delete(self, torrent_id: int) -> None:
         self._ok(request("POST", f"{BASE}/torrents/controltorrent", headers=self.h,
                          json_body={"operation": "delete", "torrent_id": torrent_id}))

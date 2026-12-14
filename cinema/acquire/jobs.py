@@ -27,7 +27,8 @@ _LOCK = threading.RLock()
 _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(12)       # films being searched for / waited on at TorBox at once
-_COPY = threading.BoundedSemaphore(3)           # at most 3 films copying into your Plex folder at once
+_COPY = threading.BoundedSemaphore(2)           # at most 2 films copying into your Plex folder at once
+_TB = threading.BoundedSemaphore(2)             # at most 2 films downloading at TorBox at once
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 
 
@@ -234,74 +235,82 @@ def _pipeline(j: dict) -> None:
             raise RuntimeError(f"no usable release found ({len(cands)} seen)")
         j["candidates"] = good[:8]
         _upd(j, status="adding")
-    # 2. add to TorBox (falls back to the next release if one is refused) ---------------
-    if j["status"] == "adding":
-        last = None
-        for c in j.get("candidates", []):
-            if _stopped(j):
-                raise InterruptedError
-            try:
-                _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
-                if c.get("private") and c.get("torrent_url"):
-                    blob = request("GET", c["torrent_url"], raw=True, timeout=60)
-                    r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
-                else:
-                    # public: no seeding, so a finished film frees its TorBox slot straight away
-                    r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
-                r = r or {}
-                if _stopped(j):   # cancelled while TorBox was accepting it: take it back off TorBox
-                    try:
-                        if r.get("torrent_id"):
-                            tb.delete(r["torrent_id"])
-                        elif r.get("queued_id"):
-                            tb.delete_queued(r["queued_id"])
-                    except Exception:
-                        pass
-                    raise InterruptedError
-                _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
-                     torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
-                     ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
-                     msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
-                break
-            except InterruptedError:
-                raise
-            except Exception as e:
-                last = e
-                _upd(j, msg=f"TorBox refused it ({e}); trying the next release")
-        else:
-            raise RuntimeError(f"TorBox refused every release: {last}")
-    # 3. wait for TorBox --------------------------------------------------------------------
-    if j["status"] == "torbox":
-        t0 = time.time()
-        while True:
-            if _stopped(j):
-                raise InterruptedError
-            if not j.get("torbox_id"):
-                # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
-                t, q = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"), (j.get("chosen") or {}).get("title"))
-                if t and not q:
-                    _upd(j, torbox_id=t["id"], msg="TorBox started it")
-                else:
-                    if j.get("torbox_state") != "queued":
-                        _upd(j, torbox_state="queued", msg="waiting in TorBox's queue for a free download slot")
-                    time.sleep(30)
-                    continue
-            t = tb.info(j["torbox_id"])
-            if TorBox.ready(t):
-                j["files"] = t["files"]
-                break
-            p = float(t.get("progress") or 0)
-            _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
-                 speed=t.get("download_speed"))
-            if time.time() - t0 > s.wait_hours * 3600:
-                raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
-            time.sleep(15 if p < 0.98 else 5)
-        _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
-    # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
+    if j["status"] in ("adding", "torbox"):
+        if j["status"] == "adding" or not j.get("torbox_id"):
+            _upd(j, msg="queued here: 2 downloads run at a time") if _TB._value == 0 else None
+        with _TB:   # at most 2 films downloading at TorBox at once (your choice); the rest wait in the app
+            _torbox(j, s, tb)
     if j["status"] == "downloading":
         with _COPY:
             _copy(j, s, tb)
     _finish(j, s, tb, plex)
+
+
+def _torbox(j: dict, s, tb) -> None:
+        # 2. add to TorBox (falls back to the next release if one is refused) ---------------
+        if j["status"] == "adding":
+            last = None
+            for c in j.get("candidates", []):
+                if _stopped(j):
+                    raise InterruptedError
+                try:
+                    _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
+                    if c.get("private") and c.get("torrent_url"):
+                        blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+                        r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
+                    else:
+                        # public: no seeding, so a finished film frees its TorBox slot straight away
+                        r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
+                    r = r or {}
+                    if _stopped(j):   # cancelled while TorBox was accepting it: take it back off TorBox
+                        try:
+                            if r.get("torrent_id"):
+                                tb.delete(r["torrent_id"])
+                            elif r.get("queued_id"):
+                                tb.delete_queued(r["queued_id"])
+                        except Exception:
+                            pass
+                        raise InterruptedError
+                    _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
+                         torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
+                         ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
+                         msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
+                    break
+                except InterruptedError:
+                    raise
+                except Exception as e:
+                    last = e
+                    _upd(j, msg=f"TorBox refused it ({e}); trying the next release")
+            else:
+                raise RuntimeError(f"TorBox refused every release: {last}")
+        # 3. wait for TorBox --------------------------------------------------------------------
+        if j["status"] == "torbox":
+            t0 = time.time()
+            while True:
+                if _stopped(j):
+                    raise InterruptedError
+                if not j.get("torbox_id"):
+                    # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
+                    t, q = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"), (j.get("chosen") or {}).get("title"))
+                    if t and not q:
+                        _upd(j, torbox_id=t["id"], msg="TorBox started it")
+                    else:
+                        if j.get("torbox_state") != "queued":
+                            _upd(j, torbox_state="queued", msg="waiting in TorBox's queue for a free download slot")
+                        time.sleep(30)
+                        continue
+                t = tb.info(j["torbox_id"])
+                if TorBox.ready(t):
+                    j["files"] = t["files"]
+                    break
+                p = float(t.get("progress") or 0)
+                _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
+                     speed=t.get("download_speed"))
+                if time.time() - t0 > s.wait_hours * 3600:
+                    raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
+                time.sleep(15 if p < 0.98 else 5)
+            _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
+        # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
 
 
 def _copy(j: dict, s, tb) -> None:

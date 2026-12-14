@@ -771,6 +771,20 @@
     <div class="section"><h2>Pick a vibe</h2>${Object.entries(F).map(([k, opts]) => `<div class="chips">${opts.map(([v, l]) => `<button class="chip ${((S.flt || {})[k] || "any") === v ? "on" : ""}" data-flt="${k}" data-fv="${v}">${l}</button>`).join("")}</div>`).join("")}
       ${S.fx?.busy ? `<p class="small muted">Looking…</p>` : S.fx?.items ? (S.fx.items.length ? `<p class="small muted">${S.fx.matched.toLocaleString()} films fit; here are ${S.fx.items.length}. <button class="chip" data-fltgo>Shuffle</button></p>${rail(S.fx.items.map((x, i) => fcard(x, i)).join(""))}` : `<p class="small muted">Nothing fits all of that. Loosen one.</p>`) : ""}</div>`;
   }
+  // ---- Rewatch: films you rated 3-5 stars, in rows made for watching together
+  async function loadRewatch(seed) { try { S.rw = await api("api/discover/rewatch" + (seed ? "?seed=" + seed : "")); } catch { S.rw = { error: 1 }; } if (S.tab === "rewatch") render(); }
+  V.rewatch = () => {
+    if (!S.server) return `<section class="hero"><span class="eyebrow">Rewatch</span><h1>Worth seeing again</h1><p class="lede small">Open the app from your PC's address to see this.</p></section>`;
+    if (!S.rw) loadRewatch();
+    const R = S.rw || {}; const lanes = R.lanes || [];
+    lanes.forEach((L) => L.items.forEach((it) => NXI.set(it.id, { ...it, why: [it.short] })));
+    return `<section class="hero"><span class="eyebrow">Rewatch</span><h1>Worth seeing again</h1>
+        <p class="lede small">Only films you rated 3★ or more, favouring ones you haven't seen in a while. Good for sharing.</p></section>
+      <div class="row"><span class="spacer"></span><button class="chip" data-rwshuffle>↻ New picks</button></div>
+      ${R.error ? `<p class="small muted">Couldn't reach the PC.</p>` : !S.rw ? `<p class="small muted">Picking films…</p>` : ""}
+      ${lanes.map((L) => `<div class="hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, it.short, i)).join(""))}</div>`).join("")}`;
+  };
+  document.addEventListener("click", (ev) => { const t = ev.target.closest("[data-rwshuffle]"); if (!t) return; ev.preventDefault(); S.rw = null; loadRewatch(String(Date.now())); render(); });
   function discoverHub() {
     // Discover: six sections, each row with one job. Search on top, section jump chips, play tools at the end.
     laneUsed = new Set();
@@ -1215,6 +1229,7 @@
     ["discover", "Discover", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 5v4M12 5v4M17 5v4"/>'],
     ["genres", "Genres", '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'],
     ["forme", "For Me", '<path d="M12 20.5s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10.2-7.5 10.2z"/>'],
+    ["rewatch", "Rewatch", '<path d="M4 12a8 8 0 1 0 2.3-5.6"/><path d="M4 4v4h4"/>'],
     ["profile", "Profile", '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>'],
   ];
   function render() {

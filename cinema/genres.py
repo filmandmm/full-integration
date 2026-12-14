@@ -26,7 +26,7 @@ _L = threading.Lock()
 _C: dict = {"sig": None, "out": None}
 
 # TMDB genres plus two your diary makes worth their own shelf
-GENRES = ["Quiet, intimate drama", "Big, gripping drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "Mystery", "In-your-face comedy", "Dark comedy", "Romance",
+GENRES = ["Quiet, intimate drama", "Big, gripping drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "Mystery", "In-your-face comedy", "Dark comedy", "Romance", "Documentary",
           "Adventure", "Fantasy", "War", "History", "Neo-noir", "Slow cinema"]
 DARK = {"dark comedy", "black comedy", "black humor", "gallows humor", "morbid humor", "dark humor"}
 NOIR = {"neo-noir", "film noir", "noir", "femme fatale", "hardboiled", "private detective", "tech noir", "erotic thriller"}
@@ -48,7 +48,7 @@ def _pool():
 
 
 # how strongly each TMDB genre claims a film it's tagged with: specific genres beat catch-alls (Drama, Thriller, Adventure)
-CLAIM = {"Horror": 1.6, "War": 1.6, "Science Fiction": 2.0, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
+CLAIM = {"Documentary": 3.5, "Horror": 1.6, "War": 1.6, "Science Fiction": 2.0, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
          "Fantasy": 0.4, "Mystery": 0.3, "History": 0.2, "Thriller": 0.0, "Adventure": -0.3, "Drama": -0.8}
 
 
@@ -133,12 +133,18 @@ def _gritty(c: dict) -> bool:
 
 
 # quality floors for genres full of filler (crowd rating, number of votes)
-FLOOR = {"Crime": (6.0, 150), "Science Fiction": (6.2, 150), "Thriller": (6.4, 300), "Mystery": (6.3, 200), "Horror": (5.6, 150)}
+FLOOR = {"Crime": (6.0, 150), "Science Fiction": (6.2, 150), "Thriller": (6.4, 300), "Mystery": (6.4, 200), "Documentary": (6.6, 40), "Horror": (5.6, 150)}
 
 
 def _floor_ok(G: str, c: dict) -> bool:
     if G == "Crime" and not _gritty(c):
         return False
+    if G == "Documentary":   # docs that feel like films: formal invention, essay, observational or staged; no talking heads
+        from .poolrules import ART_DOC_KW
+        kw = {str(k).lower() for k in nextup._lit(c.get("keywords"), [])}
+        if not (kw & (set(ART_DOC_KW) | {"reenactment", "hybrid documentary", "essay film", "observational", "experimental",
+                                          "voyeurism", "city symphony", "found footage", "staged"})):
+            return False
     if G not in FLOOR:
         return True
     va, vc = FLOOR[G]
@@ -318,7 +324,7 @@ def build(force: bool = False) -> dict:
             topids = [t for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
             cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked
                     and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))
-                    and _floor_ok(G, cat.get(f"m{t}") or {})]
+                    and _floor_ok(G, cat.get(f"m{t}") or {}) and nextup.findable(cat.get(f"m{t}") or {}, 40 if G == "Documentary" else 120)]
             recs = []
             if cand and TV is not None:
                 greg = float(np.median([_REG.get(t) or 0.5 for t in topids]))
@@ -330,7 +336,7 @@ def build(force: bool = False) -> dict:
                     fit = sum(effd.get(k, 0) for k in ks)
                     fit = float(np.clip(fit, -1.5, 1.5))
                     tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
-                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
+                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime", "Mystery") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
                 order = np.argsort(-np.array(rec_scores))
                 dirs = Counter(); ccount = Counter()
                 for j in order:

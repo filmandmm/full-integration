@@ -123,7 +123,8 @@ def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
     if "app" not in B:
         B["app"], B["rel"] = appetite.relative(B["ids"], nextup._embeddings()["pool"]["E"], B["mu"])
     score = B["rel"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
-    ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & ((B["mu"] + adj >= 2.9) | (np.array([m["vc"] >= 800 and m["va"] >= 5.5 for m in B["meta"]]) & (B["mu"] + adj >= 2.6))) & np.array([m["va"] >= 4.8 or m["vc"] < 50 for m in B["meta"]]) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
+    ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) and nextup.findable(nextup._cat().get(f"m{i}") or {}, 60)
+                   for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & ((B["mu"] + adj >= 2.9) | (np.array([m["vc"] >= 800 and m["va"] >= 5.5 for m in B["meta"]]) & (B["mu"] + adj >= 2.6))) & np.array([m["va"] >= 4.8 or m["vc"] < 50 for m in B["meta"]]) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
     return score, ok
 
 
@@ -346,6 +347,53 @@ def rewatch(rng, n: int = 10) -> list[dict]:
     rng.shuffle(c)
     return [{"id": r["id"], "t": r["t"], "y": r.get("y"), "p": r.get("p"), "mu": r["r"], "lo": r["r"], "hi": r["r"],
              "dir": r.get("dir") or [], "short": f"your {r['r']:g}★ · seen {r.get('nv')} times · last {r.get('d')}", "seen": True} for r in c[:n]]
+
+
+def rewatch_page(seed: str = "") -> dict:
+    """The Rewatch tab: films you rated 3-5 stars worth revisiting, mostly to share. Never anything under 3 stars,
+    never animation or kids' films; favours films you haven't seen for a while, in shareable rows."""
+    rng = random.Random(time.strftime("%Y%m%d") + seed)
+    emb = nextup._embeddings(); R = emb["rated"]; cat = nextup._cat()
+    today = time.strftime("%Y-%m-%d")
+    yrs = lambda d: (int(today[:4]) - int(d[:4]) + (int(today[5:7]) - int(d[5:7])) / 12) if d else 99
+    tv = {str(v.get("title") or "").lower() for v in cat.values() if v.get("media") == "tv"} | {"twin peaks"}
+    F = []
+    for r in R.values():
+        if (r.get("r") or 0) < 3 or str(r.get("t") or "").lower() in tv:   # pilots and series logged as films are TV
+            continue
+        c = cat.get(f"m{r['id']}") or {}
+        g = nextup._lit(c.get("genres"), [])
+        if {"Animation", "Family", "Documentary", "TV Movie"} & set(g) or c.get("media") != "movie" or int(c.get("runtime") or 0) < 60 \
+                or str(c.get("title") or "").lower() != str(r.get("t") or "").lower():
+            continue   # no TV shows, shorts, animation or kids' films
+        F.append({**r, "g": g, "vc": int(c.get("vote_count") or 0), "rt": int(c.get("runtime") or 0), "reg": nextup.register(r["id"]) or 0.5,
+                  "ago": yrs(r.get("d") or "")})
+    used = set()
+
+    def row(key, title, blurb, cond, n=14, order=None):
+        pool = [f for f in F if f["id"] not in used and cond(f)]
+        pool.sort(key=order or (lambda f: -(f["r"] + 0.15 * min(f["ago"], 6) + rng.random() * 0.6)))
+        pick = pool[:n]
+        used.update(f["id"] for f in pick)
+        if len(pick) >= 4:
+            return {"k": key, "title": title, "blurb": blurb, "seen": True, "items": [
+                {"id": f["id"], "t": f["t"], "y": f.get("y"), "p": f.get("p"), "mu": f["r"], "lo": f["r"], "hi": f["r"],
+                 "dir": f.get("dir") or [], "seen": True,
+                 "short": f"your {f['r']:g}★ · " + (f"last seen {f['ago']:.0f} years ago" if f["ago"] >= 1.5 else f"last seen {f.get('d')}")}
+                for f in pick]}
+    rows = [
+        row("share", "Favourites to share", "Films you loved that most people enjoy too. Good for watching together.",
+            lambda f: f["r"] >= 4.5 and f["vc"] >= 2000 and f["reg"] >= 0.3 and f["ago"] >= 1),
+        row("years", "Haven't seen in years", "4★ and up, last watched three or more years ago.", lambda f: f["r"] >= 4 and f["ago"] >= 3),
+        row("fun", "Easy, fun nights", "Crowd-pleasers you rated well: action, comedy, adventure.",
+            lambda f: f["r"] >= 3.5 and f["vc"] >= 1000 and bool({"Comedy", "Action", "Adventure"} & set(f["g"])) and f["ago"] >= 0.5),
+        row("date", "Date night", "Romance and love stories you rated well.", lambda f: f["r"] >= 3.5 and "Romance" in f["g"] and f["vc"] >= 800 and f["ago"] >= 0.5),
+        row("big", "A big night in", "Long, immersive films you loved, for when there's time.", lambda f: f["r"] >= 4.5 and f["rt"] >= 140 and f["ago"] >= 1),
+        row("chills", "Something scary together", "Horror and thrillers you rated well.",
+            lambda f: f["r"] >= 3.5 and bool({"Horror", "Thriller"} & set(f["g"])) and f["ago"] >= 0.5),
+        row("again", "The ones you keep coming back to", "Films you've already rewatched and still love.", lambda f: (f.get("nv") or 1) >= 2 and f["r"] >= 4),
+    ]
+    return {"lanes": [x for x in rows if x], "n": len(F)}
 
 
 def _note(ids):

@@ -228,9 +228,51 @@ def _vector(tmdb_id: int):
     return None, "unknown"
 
 
+def _watched_ids() -> set[int]:
+    """Every film you've logged on Letterboxd (watched, diary, ratings, reviews, RSS), rated or not, matched to TMDB.
+    Matching is by the export's own TMDB match, then by title with the year allowed to differ by one (Letterboxd and
+    TMDB often disagree on the year: Beast 2017/2018, Antiporno 2016/2017)."""
+    if "_wids" in _C and time.time() - _C["_wids"][0] < 600:
+        return _C["_wids"][1]
+    out: set[int] = set()
+    try:
+        import pandas as pd
+        from .catalog import load_matches
+        ex = PATHS.raw / "export"
+        rows = []
+        for f in ("watched.csv", "diary.csv", "ratings.csv", "reviews.csv"):
+            if (ex / f).exists():
+                d = pd.read_csv(ex / f, usecols=lambda c: c in ("Name", "Year", "Letterboxd URI"))
+                rows.append(d)
+        W = pd.concat(rows) if rows else pd.DataFrame(columns=["Name", "Year"])
+        try:
+            mt = load_matches()
+            mt = mt[mt["media_type"] == "movie"]
+        except Exception:
+            mt = None
+        idx: dict[str, list] = {}
+        for k, v in _cat().items():
+            if v.get("media") == "movie":
+                for t in {str(v.get("title") or "").lower(), str(v.get("original_title") or "").lower()}:
+                    if t:
+                        idx.setdefault(t, []).append((int(str(v.get("year") or 0)[:4] or 0), int(k[1:])))
+        for _, r in W.drop_duplicates(["Name", "Year"]).iterrows():
+            try:
+                y = int(float(r["Year"]))
+            except (TypeError, ValueError):
+                y = 0
+            for yy, i in idx.get(str(r["Name"]).lower(), []):
+                if not y or abs(yy - y) <= 1:
+                    out.add(i)
+    except Exception:
+        pass
+    _C["_wids"] = (time.time(), out)
+    return out
+
+
 def _seen() -> set[int]:
     emb = _embeddings()
-    out = set(emb["rated"])
+    out = set(emb["rated"]) | _watched_ids()
     fb = PATHS.state / "feedback.jsonl"
     if fb.exists():
         for ln in fb.read_text(encoding="utf-8").splitlines():
@@ -586,6 +628,18 @@ def _backdrop(tmdb_id: int) -> str | None:
 _JUNK = re.compile(r"royal rumble|wrestlemania|summerslam|survivor series|\bwwe\b|\bufc\b|in concert|concert at|live at the|anniversary concert", re.I)
 
 
+SERIAL_KW = {"serial", "film serial", "movie serial", "cliffhanger", "chapter play", "chapterplay"}
+
+
+def findable(c: dict, floor: int = 150) -> bool:
+    """Can you realistically find and want this: enough of an audience (TMDB votes track Letterboxd and torrent
+    availability closely) and not a 1930s-50s cliffhanger serial cut into a feature."""
+    kw = {str(k).lower() for k in _lit(c.get("keywords"), [])}
+    if kw & SERIAL_KW:
+        return False
+    return int(c.get("vote_count") or 0) >= floor
+
+
 def rut_state(n: int = 8) -> dict:
     """A rough patch is a run of films that didn't land, not a run of one genre: of your last n diary films, half or
     more at 2.5★ or below, or an average well under your norm. Provisional thresholds; a streak you enjoyed never counts."""
@@ -626,6 +680,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     ok &= np.array([not _JUNK.search(str(t)) for t in P["t"]])
     _c = _cat()
     ok &= np.array([float((_c.get(f"m{int(i)}") or {}).get("vote_avg") or 10) >= 4.8 or int((_c.get(f"m{int(i)}") or {}).get("vote_count") or 0) < 50 for i in P["ids"]])
+    ok &= np.array([findable(_c.get(f"m{int(i)}") or {}) for i in P["ids"]])   # nothing too obscure to find
     base = float(emb["b_now"] or np.median(mu))
     # score each film against your norm for its own kind of film (see appetite.py), not raw predicted stars
     from . import appetite
@@ -734,6 +789,8 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     flips = []
     for i in np.where(ok & (sims <= q(0.3)))[0]:
         if not usable(i):
+            continue
+        if int((_cat().get(f"m{pids[i]}") or {}).get("vote_count") or 0) < 1500:   # a 180 is a well-known change of pace
             continue
         f = taste.features(pids[i])
         axes = []

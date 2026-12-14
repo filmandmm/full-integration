@@ -114,6 +114,8 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 if u.path == "/api/discover":
                     return self._json(200, explore.lanes(q.get("seed", "")))
+                if u.path == "/api/discover/rewatch":
+                    return self._json(200, explore.rewatch_page(q.get("seed", "")))
                 if u.path == "/api/discover/find":
                     return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q}))
                 if u.path == "/api/discover/surprise":

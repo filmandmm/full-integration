@@ -118,6 +118,16 @@ ECC_DIRS = {"Alex Cox", "Alejandro Jodorowsky", "David Lynch", "David Cronenberg
             "Stuart Gordon", "Brian Yuzna", "Bob Rafelson", "Walter Hill", "Sam Raimi", "Robert Downey Sr.", "Mike Judge"}
 
 
+SCORE_COMPOSERS = {"Michael Small", "Ennio Morricone", "Goblin", "Claudio Simonetti", "Mica Levi", "Jonny Greenwood", "Joe Strummer",
+                   "Angelo Badalamenti", "Cliff Martinez", "Tangerine Dream", "Hildur Guðnadóttir", "Colin Stetson",
+                   "Daniel Lopatin", "Clint Mansell", "Ryuichi Sakamoto", "Jóhann Jóhannsson", "Bernard Herrmann",
+                   "Lalo Schifrin", "Disasterpeace", "Trent Reznor", "Atticus Ross", "Bobby Krlic", "Mark Korven",
+                   "Howard Shore", "Vangelis", "John Carpenter", "Fabio Frizzi", "Krzysztof Komeda", "Popol Vuh",
+                   "Brian Eno", "Ry Cooder", "Neil Young", "Isaac Hayes", "Curtis Mayfield", "Herbie Hancock", "Quincy Jones",
+                   "Giorgio Moroder", "Stelvio Cipriani", "Bruno Nicolai", "Piero Umiliani", "Johnny Jewel", "Ben Salisbury",
+                   "Geoff Barrow", "Oneohtrix Point Never", "Hans Zimmer", "Akira Yamaoka", "Yoko Kanno", "Shigeru Umebayashi"}
+
+
 def features(tmdb_id: int) -> set[str]:
     """Every rule key a film carries (cached; the catalog does not change between retrains)."""
     f = _C["feat"].get(tmdb_id)
@@ -145,6 +155,13 @@ def features(tmdb_id: int) -> set[str]:
     dirs = {p[1] for p in (crew.get("director") or [])[:2]} if c else set(names[:1])
     if (kl & ECC_KW) or (dirs & ECC_DIRS):
         out.add("combo:eccentric")
+    comps = {p[1] for p in (crew.get("composer") or [])[:2]} if c else set()
+    if comps & SCORE_COMPOSERS:
+        out.add("combo:distinctive-score")
+    if set(g) & {"Mystery", "Thriller"} and kl & {"investigation", "private detective", "detective", "conspiracy", "paranoia",
+                                                 "missing person", "murder investigation", "mystery", "puzzle", "surveillance",
+                                                 "whodunit", "cover-up", "unraveling"}:
+        out.add("combo:layered-mystery")
     if ("biography" in kl or "biopic" in kl) and "combo:eccentric" not in out and not set(g) & {"Crime", "Comedy", "Music", "Thriller"}:
         out.add("combo:conventional-biopic")
     if y >= 2000 and (kl & {"superhero", "superhero team", "marvel cinematic universe (mcu)", "dc extended universe (dceu)",
@@ -155,6 +172,8 @@ def features(tmdb_id: int) -> set[str]:
         out |= {f"lead:{p[1]}" for p in cast[:2] if isinstance(p, (list, tuple))}
     if y:
         out.add(f"decade:{y // 10}")
+        if y < 1968:
+            out.add("era:pre1968")
     if lang:
         out.add(f"lang:{lang}")
     try:

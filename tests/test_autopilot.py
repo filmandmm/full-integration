@@ -35,8 +35,8 @@ def test_no_variety_follows_the_ratings(monkeypatch, tmp_path):
 
 
 def test_same_director_is_spread_out_and_library_films_skipped(monkeypatch, tmp_path):
-    pool = [f(1, 4.9, "JP", 1953, "Ozu"), f(2, 4.6, "JP", 1949, "Ozu"), f(3, 4.5, "JP", 1951, "Ozu"),
-            f(4, 4.2, "IT", 1960, "Antonioni")]
+    pool = [f(1, 4.9, "JP", 1973, "Ozu"), f(2, 4.6, "JP", 1979, "Ozu"), f(3, 4.5, "JP", 1971, "Ozu"),
+            f(4, 4.2, "IT", 1970, "Antonioni")]
     _setup(monkeypatch, tmp_path, pool)
     picks = [p["id"] for p in autopilot.plan(2)]
     assert 1 not in picks                      # already in Plex (tmdb 1)

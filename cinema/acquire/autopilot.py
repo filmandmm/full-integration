@@ -243,7 +243,8 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     skip = tried | active | _excluded_ids() | lib["tmdb"]
     cands = [f for f in _pool() if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
-             f["mu"] >= S["min_stars"] - 1.6]          # loose here: your Profile rules can lift a film over the floor
+             f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor
+             and (f.get("y") or 0) >= 1968]          # nothing before 1968 gets downloaded on its own
     try:
         from .. import taste
         T = taste.pool_adjustments([f["id"] for f in _pool()])

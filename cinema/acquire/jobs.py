@@ -298,6 +298,9 @@ def _torbox(j: dict, s, tb) -> None:
                     if c.get("private") and c.get("torrent_url"):
                         blob = request("GET", c["torrent_url"], raw=True, timeout=60)
                         r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
+                    elif c.get("torrent_url") and not (c.get("magnet") or c.get("hash")):   # e.g. Internet Archive
+                        blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+                        r = tb.add(torrent=blob, name=c["title"], seed=3)
                     else:
                         # public: no seeding, so a finished film frees its TorBox slot straight away
                         r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)

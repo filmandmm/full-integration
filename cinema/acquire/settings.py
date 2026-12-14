@@ -79,6 +79,8 @@ class AcquireSettings:
             out.append("torrentio")
         if self.knaben_url and self.knaben_url.lower() != "off":
             out.append("knaben")
+        if _s("ARCHIVE_ORG", "on").lower() != "off":
+            out.append("archive")
         return out
 
     def missing(self) -> list[str]:

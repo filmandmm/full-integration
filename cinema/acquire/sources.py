@@ -171,7 +171,31 @@ def knaben(s: AcquireSettings, film: dict) -> list[dict]:
     return out
 
 
-SOURCES = {"knaben": knaben, "torbox": torbox_search, "seedpool": seedpool, "prowlarr": prowlarr, "zilean": zilean, "torrentio": torrentio}
+def archive(s: AcquireSettings, film: dict) -> list[dict]:
+    """Internet Archive: free, legal copies of old and public-domain films (silents, pre-1970s, orphan works), often
+    the only copy of an obscure film. Used for films before 1980; each item has a torrent that TorBox can fetch."""
+    try:
+        y = int(film.get("year") or 0)
+    except ValueError:
+        y = 0
+    if not film.get("title") or not y or y >= 1980:
+        return []
+    t = re.sub(r'["()]', " ", film["title"]).strip()
+    d = request("GET", "https://archive.org/advancedsearch.php",
+                params={"q": f'title:("{t}") AND year:[{y - 1} TO {y + 1}] AND mediatype:movies', "fl[]": ["identifier", "title", "item_size", "downloads"],
+                        "rows": 8, "output": "json", "sort[]": "downloads desc"}, timeout=30) or {}
+    out = []
+    for x in (d.get("response") or {}).get("docs", []):
+        i = x.get("identifier")
+        if not i:
+            continue
+        out.append({"title": f"{x.get('title')} ({y}) [Internet Archive]", "size": x.get("item_size"), "seeders": None,
+                    "hash": None, "magnet": None, "torrent_url": f"https://archive.org/download/{i}/{i}_archive.torrent",
+                    "private": False, "tracker": "Internet Archive", "source": "Internet Archive"})
+    return out
+
+
+SOURCES = {"archive": archive, "knaben": knaben, "torbox": torbox_search, "seedpool": seedpool, "prowlarr": prowlarr, "zilean": zilean, "torrentio": torrentio}
 
 
 def search_all(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], dict]:

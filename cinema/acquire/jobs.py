@@ -293,6 +293,8 @@ def _torbox(j: dict, s, tb) -> None:
             for c in j.get("candidates", []):
                 if _stopped(j):
                     raise InterruptedError
+                if (c.get("hash") and c["hash"].lower() in j.get("stalled", [])) or c.get("title") in j.get("stalled_titles", []):
+                    continue
                 try:
                     _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
                     if c.get("private") and c.get("torrent_url"):
@@ -371,6 +373,26 @@ def _torbox(j: dict, s, tb) -> None:
                 p = float(t.get("progress") or 0)
                 _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
                      speed=t.get("download_speed"))
+                # stall guard: if it gains under 2% in 3 hours (dead or near-dead torrent), pause it on TorBox, which
+                # frees the slot without deleting anything, and move to the next-best release
+                if p >= j.get("_best_p", -1) + 0.02:
+                    j["_best_p"], j["_best_t"] = p, time.time()
+                elif time.time() - j.setdefault("_best_t", time.time()) > s.stall_hours * 3600:
+                    h_ = (t.get("hash") or j.get("torbox_hash") or "").lower()
+                    try:
+                        tb.control(j["torbox_id"], "pause")
+                    except Exception:
+                        pass
+                    j.setdefault("stalled", []).append(h_)
+                    j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
+                    j.pop("_best_p", None); j.pop("_best_t", None)
+                    left = [c for c in j.get("candidates", []) if (c.get("hash") or "").lower() not in j["stalled"]
+                            and c.get("title") not in j["stalled_titles"]]
+                    if not left:
+                        raise RuntimeError(f"every release stalled on TorBox (no seeds); paused there, nothing deleted")
+                    _upd(j, status="adding", torbox_id=None, torbox_hash=None, torbox_state=None, progress=0.0,
+                         msg=f"stalled for {s.stall_hours:g} h with almost no seeds; paused it on TorBox and trying the next-best release")
+                    return _torbox(j, s, tb)
                 if time.time() - t0 > s.wait_hours * 3600:
                     raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
                 time.sleep(15 if p < 0.98 else 5)

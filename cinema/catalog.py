@@ -201,7 +201,10 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
               "Bill Duke", "Hype Williams", "Tony Gilroy", "Joe Carnahan", "David Ayer", "Simon West", "Jan de Bont",
               "Paul W.S. Anderson", "Russell Mulcahy", "Stephen Norrington", "Len Wiseman", "Kurt Wimmer", "Neil Marshall",
               "Christophe Gans", "Andrzej Bartkowiak", "Paul Anderson", "Robert Rodriguez", "Luc Besson", "Pierre Morel",
-              "Louis Leterrier", "Chad Stahelski", "David Leitch", "Timur Bekmambetov", "Michael Davis")
+              "Louis Leterrier", "Chad Stahelski", "David Leitch", "Timur Bekmambetov", "Michael Davis",
+              "Alex Cox", "Alejandro Jodorowsky", "Ken Russell", "Guy Maddin", "Monte Hellman", "Paul Bartel", "Nicolas Roeg",
+              "Dušan Makavejev", "Shinya Tsukamoto", "Nobuhiko Obayashi", "Quentin Dupieux", "Seijun Suzuki", "Robert Downey Sr.",
+              "Frank Henenlotter", "Bob Rafelson", "Hal Ashby", "Samuel Fuller", "Derek Jarman", "John Waters", "Peter Greenaway")
     def _pid(n):
         r = api.search_person(n)
         return r[0]["id"] if r else None

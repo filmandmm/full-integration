@@ -281,6 +281,10 @@ def lanes(seed: str = "") -> dict:
             pk.take(np.array([G(i, "Horror") for i in range(n)]) & known, temp=0.3, top=300, balance=False))
         add("moods", "laugh", "Something to laugh at", "Comedies that fit you, loud and dark both.",
             pk.take(np.array([G(i, "Comedy") and not G(i, "Horror") for i in range(n)]) & known, temp=0.3, top=300, balance=False))
+        from . import taste as _t
+        ecc = np.array(["combo:eccentric" in _t.features(int(i)) for i in B["ids"]])
+        add("moods", "odd", "Eccentric and odd", "Genre-bending, funky, unclassifiable films in the spirit of Walker and Repo Man.",
+            pk.take(ecc & known & np.array([m["va"] >= 6.0 for m in meta]), temp=0.3, top=300, balance=False))
         add("moods", "short", "Under 100 minutes", "For a shorter night.", pk.take((B["rt"] <= 100) & known))
 
         # ---- Go further

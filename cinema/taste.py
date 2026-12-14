@@ -105,6 +105,19 @@ def label_for(key: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------- features
+ECC_KW = {"surrealism", "surreal", "absurdism", "absurd humor", "anachronism", "cult film",
+          "postmodern", "deadpan", "offbeat", "eccentric", "bizarre", "weird", "psychotronic",
+          "acid western", "punk", "punk rock", "magic realism", "grotesque"}
+ECC_DIRS = {"Alex Cox", "Alejandro Jodorowsky", "David Lynch", "David Cronenberg", "Terry Gilliam", "Ken Russell", "Guy Maddin",
+            "Jim Jarmusch", "Joel Coen", "Lars von Trier", "Sion Sono", "Takashi Miike", "Harmony Korine", "Gregg Araki",
+            "Abel Ferrara", "Monte Hellman", "Paul Bartel", "Nicolas Roeg", "Werner Herzog", "Dušan Makavejev",
+            "Luis Buñuel", "Shinya Tsukamoto", "Nobuhiko Obayashi", "Quentin Dupieux", "Yorgos Lanthimos", "Ari Aster",
+            "Panos Cosmatos", "Jean-Pierre Jeunet", "Richard Kelly", "Spike Jonze", "Michel Gondry", "Wes Anderson",
+            "Paul Thomas Anderson", "Robert Altman", "Hal Ashby", "Sam Fuller", "Samuel Fuller", "Seijun Suzuki",
+            "Gaspar Noé", "Leos Carax", "Bertrand Blier", "Peter Greenaway", "Derek Jarman", "John Waters", "Frank Henenlotter",
+            "Stuart Gordon", "Brian Yuzna", "Bob Rafelson", "Walter Hill", "Sam Raimi", "Robert Downey Sr.", "Mike Judge"}
+
+
 def features(tmdb_id: int) -> set[str]:
     """Every rule key a film carries (cached; the catalog does not change between retrains)."""
     f = _C["feat"].get(tmdb_id)
@@ -127,6 +140,13 @@ def features(tmdb_id: int) -> set[str]:
     if "Horror" in g and "Comedy" in g:
         out.add("combo:horror-comedy")
     kl = {str(k).lower() for k in kw}
+    # eccentric, genre-bending filmmaking (Walker, Repo Man, Santa Sangre): odd tone, anachronism, satire, cult,
+    # or an eccentric auteur behind it
+    dirs = {p[1] for p in (crew.get("director") or [])[:2]} if c else set(names[:1])
+    if (kl & ECC_KW) or (dirs & ECC_DIRS):
+        out.add("combo:eccentric")
+    if ("biography" in kl or "biopic" in kl) and "combo:eccentric" not in out and not set(g) & {"Crime", "Comedy", "Music", "Thriller"}:
+        out.add("combo:conventional-biopic")
     if y >= 2000 and (kl & {"superhero", "superhero team", "marvel cinematic universe (mcu)", "dc extended universe (dceu)",
                              "based on comic", "dc universe (dcu)", "superhero teamup"}) and ("superhero" in " ".join(kl) or
                                                                                          kl & {"marvel cinematic universe (mcu)", "dc extended universe (dceu)", "dc universe (dcu)"}):

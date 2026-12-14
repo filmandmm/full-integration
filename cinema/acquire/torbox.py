@@ -76,6 +76,10 @@ class TorBox:
         self._ok(request("POST", f"{BASE}/torrents/controltorrent", headers=self.h,
                          json_body={"operation": "delete", "torrent_id": torrent_id}))
 
+    def delete_queued(self, queued_id: int) -> None:
+        self._ok(request("POST", f"{BASE}/queued/controlqueued", headers=self.h,
+                         json_body={"queued_id": queued_id, "operation": "delete", "type": "torrent"}))
+
     @staticmethod
     def ready(t: dict) -> bool:
         return bool(t) and bool(t.get("download_finished") or t.get("download_present")) and bool(t.get("files"))

@@ -50,6 +50,8 @@ def _load() -> None:
 
 def _upd(j: dict, **kw) -> None:
     with _LOCK:
+        if j.get("status") == "cancelled" and kw.get("status") not in (None, "cancelled"):
+            kw.pop("status")          # a cancel always wins over a step that was already in flight
         j.update(kw, updated=time.time())
         if "msg" in kw:
             j.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {kw['msg']}")
@@ -247,11 +249,22 @@ def _pipeline(j: dict) -> None:
                     # public: no seeding, so a finished film frees its TorBox slot straight away
                     r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
                 r = r or {}
+                if _stopped(j):   # cancelled while TorBox was accepting it: take it back off TorBox
+                    try:
+                        if r.get("torrent_id"):
+                            tb.delete(r["torrent_id"])
+                        elif r.get("queued_id"):
+                            tb.delete_queued(r["queued_id"])
+                    except Exception:
+                        pass
+                    raise InterruptedError
                 _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
                      torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
                      ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
                      msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
                 break
+            except InterruptedError:
+                raise
             except Exception as e:
                 last = e
                 _upd(j, msg=f"TorBox refused it ({e}); trying the next release")

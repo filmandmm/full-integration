@@ -68,6 +68,11 @@ class TorBox:
         q = next((t for t in self.queued() if hit(t)), None)
         return q, bool(q)
 
+    def start_queued(self, queued_id: int) -> None:
+        """Ask TorBox to start a queued torrent now (it doesn't always pull from its queue when a slot frees up)."""
+        self._ok(request("POST", f"{BASE}/queued/controlqueued", headers=self.h,
+                         json_body={"queued_id": queued_id, "operation": "start", "type": "torrent"}))
+
     def link(self, torrent_id: int, file_id: int) -> str:
         return self._ok(request("GET", f"{BASE}/torrents/requestdl",
                                 params={"token": self.key, "torrent_id": torrent_id, "file_id": file_id, "redirect": "false"}))

@@ -354,6 +354,11 @@ def _torbox(j: dict, s, tb) -> None:
                     else:
                         if j.get("torbox_state") != "queued":
                             _upd(j, torbox_state="queued", msg="waiting in TorBox's queue for a free download slot")
+                        if q and t and t.get("id"):
+                            try:   # nudge it: TorBox starts it if a slot is free, and refuses harmlessly if not
+                                tb.start_queued(t["id"])
+                            except Exception:
+                                pass
                         time.sleep(30)
                         continue
                 t = tb.info(j["torbox_id"])

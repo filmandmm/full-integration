@@ -268,6 +268,11 @@ def run(validate_model: bool = True, log=print) -> dict:
     pool_keys = cand_keys | {cat_key("movie", i) for i in wl_ids} | {cat_key("movie", i) for i in curated_ids}
     # every well-known film the catalogue already holds is a candidate too (Doom, Timecop and the like were sitting there unused)
     pool_keys |= {k for k, v in cat.items() if v.get("media") == "movie" and int(v.get("vote_count") or 0) >= 800}
+    try:                                   # every film in your discovery guide is a candidate
+        from . import guide
+        pool_keys |= {cat_key("movie", i) for i in list(guide.load()["recs"]) if cat_key("movie", i) in cat}
+    except Exception:
+        pass
     from .poolrules import Rules
     rules = Rules(cat, watched_ids)
     pool, excluded = [], {}

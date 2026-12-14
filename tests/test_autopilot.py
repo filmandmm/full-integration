@@ -10,6 +10,8 @@ def _setup(monkeypatch, tmp_path, pool):
     monkeypatch.setattr(autopilot, "library", lambda force=False: lib)
     monkeypatch.setattr(autopilot, "_pool", lambda: pool)
     monkeypatch.setattr(autopilot, "_excluded_ids", lambda: set())
+    from cinema import guide
+    monkeypatch.setattr(guide, "load", lambda: {"recs": {}, "avoid": {}})
     monkeypatch.setattr(autopilot.jobs, "list_jobs", lambda: [])
     from cinema import taste   # fake ids collide with real films; keep the user's real taste rules out of these tests
     monkeypatch.setattr(taste, "load", lambda: {"rules": [], "bad": [], "updated": None})

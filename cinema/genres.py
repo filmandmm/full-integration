@@ -322,9 +322,11 @@ def build(force: bool = False) -> dict:
             topv = [emb["vec"][t] for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
             TV = np.stack(topv) if topv else None
             topids = [t for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
+            from . import guide
+            GR = guide.load()["recs"]
             cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked
                     and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))
-                    and _floor_ok(G, cat.get(f"m{t}") or {}) and nextup.findable(cat.get(f"m{t}") or {}, 40 if G == "Documentary" else 120)]
+                    and (t in GR or _floor_ok(G, cat.get(f"m{t}") or {})) and nextup.findable(cat.get(f"m{t}") or {}, 40 if G == "Documentary" or t in GR else 120)]
             recs = []
             if cand and TV is not None:
                 greg = float(np.median([_REG.get(t) or 0.5 for t in topids]))
@@ -336,7 +338,7 @@ def build(force: bool = False) -> dict:
                     fit = sum(effd.get(k, 0) for k in ks)
                     fit = float(np.clip(fit, -1.5, 1.5))
                     tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
-                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime", "Mystery") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
+                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime", "Mystery") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0) + (0.6 if ids[i] in GR else 0))
                 order = np.argsort(-np.array(rec_scores))
                 dirs = Counter(); ccount = Counter()
                 for j in order:

@@ -126,6 +126,11 @@ def features(tmdb_id: int) -> set[str]:
     out |= {f"genre:{x}" for x in g} | {f"country:{x}" for x in cs} | {f"kw:{x}" for x in kw} | {f"person:{n}" for n in names}
     if "Horror" in g and "Comedy" in g:
         out.add("combo:horror-comedy")
+    kl = {str(k).lower() for k in kw}
+    if y >= 2000 and (kl & {"superhero", "superhero team", "marvel cinematic universe (mcu)", "dc extended universe (dceu)",
+                             "based on comic", "dc universe (dcu)", "superhero teamup"}) and ("superhero" in " ".join(kl) or
+                                                                                         kl & {"marvel cinematic universe (mcu)", "dc extended universe (dceu)", "dc universe (dcu)"}):
+        out.add("combo:modern-superhero")
     if c:
         out |= {f"lead:{p[1]}" for p in cast[:2] if isinstance(p, (list, tuple))}
     if y:

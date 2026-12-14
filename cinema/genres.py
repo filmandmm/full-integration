@@ -48,7 +48,7 @@ def _pool():
 
 
 # how strongly each TMDB genre claims a film it's tagged with: specific genres beat catch-alls (Drama, Thriller, Adventure)
-CLAIM = {"Horror": 1.6, "War": 1.6, "Science Fiction": 1.1, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
+CLAIM = {"Horror": 1.6, "War": 1.6, "Science Fiction": 2.0, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
          "Fantasy": 0.4, "Mystery": 0.3, "History": 0.2, "Thriller": 0.0, "Adventure": -0.3, "Drama": -0.8}
 
 
@@ -65,6 +65,19 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     score = {g: (3 - min(k, 3)) + CLAIM[g] for k, g in enumerate(gl)}
     if "Action" in score and ({"History", "War"} & set(gl) or rr < 0.4):   # epics and slow films aren't action
         score["Action"] -= 3
+    # Sci-fi means serious, idea-driven science fiction (Aniara, Interstellar, Stalker, Solaris): not animation,
+    # superheroes, YA dystopias, family films or comic-book adventure; those lean to Adventure/Action/Fantasy instead
+    if "Science Fiction" in score:
+        hero = "superhero" in " ".join(kw) or "based on comic" in kw
+        ya = bool(kw & {"based on young adult novel", "young adult", "teen movie", "teenager"}) and "dystopia" in kw
+        if hero or ya or "Comedy" in gl or {"Animation", "Family"} & set(nextup._lit(c.get("genres"), [])) or (rr > 1.6 and "Action" in gl) or ({"Action", "Adventure"} <= set(gl) and rr > 1.0) or ("Adventure" in gl and (rr > 1.8 or "Fantasy" in gl)):
+            score["Science Fiction"] -= 4
+            if hero and "Adventure" not in score:
+                score["Adventure"] = 2.5
+            if hero:
+                score["Adventure"] = max(score.get("Adventure", 0), max(score.values()) + 0.1)
+    if {"Animation"} & set(nextup._lit(c.get("genres"), [])) and "Science Fiction" in score and len(score) == 1:
+        return set()
     g = max(score, key=score.get)
     if g in ("Crime", "Thriller", "Mystery") and kw & NOIR:
         return {"Neo-noir"}
@@ -201,7 +214,9 @@ def build(force: bool = False) -> dict:
             TV = np.stack(topv) if topv else None
             topids = [t for t, r in top if t in emb["vec"] and r >= max(4.0, gm)]
             cand = [i for i, t in enumerate(ids) if G in pool_g[i] and t not in seen and t not in blocked
-                    and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))]
+                    and not nextup._JUNK.search(str((cat.get(f"m{t}") or {}).get("title") or ""))
+                    and (G != "Science Fiction" or (float((cat.get(f"m{t}") or {}).get("vote_avg") or 0) >= 6.2
+                                                    and int((cat.get(f"m{t}") or {}).get("vote_count") or 0) >= 150))]
             recs = []
             if cand and TV is not None:
                 greg = float(np.median([_REG.get(t) or 0.5 for t in topids]))
@@ -213,7 +228,7 @@ def build(force: bool = False) -> dict:
                     fit = sum(effd.get(k, 0) for k in ks)
                     fit = float(np.clip(fit, -1.5, 1.5))
                     tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
-                    rec_scores.append(base[i] + 0.35 * fit + 0.9 * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
+                    rec_scores.append(base[i] + 0.35 * fit + (2.0 if G == "Science Fiction" else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0))
                 order = np.argsort(-np.array(rec_scores))
                 dirs = Counter(); ccount = Counter()
                 for j in order:

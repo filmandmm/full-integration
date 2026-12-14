@@ -579,3 +579,12 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .ggood { color: var(--gold); } .gbad { color: var(--bad); }
 .gfold summary::after { content: none !important; }
 .rutnote { margin-top: 12px; border-left: 3px solid var(--accent); }
+
+.dl { background: var(--card, rgba(255,255,255,.04)); border-radius: 14px; padding: 12px 14px; margin: 10px 0; }
+.dl-top { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.dl-st { margin-left: auto; font-size: 13px; opacity: .85; }
+.dl-bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.08); margin: 8px 0 6px; overflow: hidden; }
+.dl-bar i { display: block; height: 100%; background: var(--accent); transition: width .6s ease; }
+.dl[data-st="failed"] .dl-bar i { background: #c0504d; }
+.dl-path { font-family: ui-monospace, monospace; opacity: .7; word-break: break-all; }
+.small.bad { color: #e07a73; }

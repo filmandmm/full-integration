@@ -74,6 +74,10 @@ def _base() -> dict:
     S = P["E"] @ G.T
     nn = S.argmax(1)
     near = S.max(1)
+    # and the nearest film that didn't work for you (2★ or less), for an honest "might disappoint" note
+    bad = [i for i, x in rated.items() if x.get("r") is not None and x["r"] <= 2 and i in emb["vec"]]
+    Sb = P["E"] @ np.stack([emb["vec"][i] for i in bad]).T if bad else np.zeros((len(ids), 1))
+    nb, nbs = Sb.argmax(1), Sb.max(1)
     # centroid of everything rated, for "something different"
     allv = np.stack([emb["vec"][i] for i in rated if i in emb["vec"]])
     cen = allv.mean(0); cen /= max(np.linalg.norm(cen), 1e-6)
@@ -95,7 +99,7 @@ def _base() -> dict:
                      "dir": _name((crew.get("director") or [None])[0]) if isinstance(crew, dict) else None,
                      "vc": int(c.get("vote_count") or 0), "va": float(c.get("vote_avg") or 0), "b": c.get("backdrop")})
     reg = np.nan_to_num(nextup._registers(), nan=0.5)
-    _C.update(sig=id(emb), reg=reg, ids=ids, rt=rt, yr=yr, mu=mu, generic=generic, near=near, nn=nn, good=good,
+    _C.update(sig=id(emb), reg=reg, bad=bad, nb=nb, nbs=nbs, ids=ids, rt=rt, yr=yr, mu=mu, generic=generic, near=near, nn=nn, good=good,
               cdist=P["E"] @ cen, meta=meta, seen_c=seen_c, seen_d=seen_d, seen_g=seen_g, q_near=float(np.quantile(near, 0.35)))
     return _C
 
@@ -177,8 +181,17 @@ def _card(i: int, why: str) -> dict:
 
 
 def _like(i: int) -> str:
-    B = _base(); r = nextup._embeddings()["rated"][B["good"][B["nn"][i]]]
-    return f"like {r.get('t')}, your {r.get('r'):g}★"
+    """Why, in a few words: the film you loved it's closest to and what they share (a named territory when they
+    share one), plus the film you disliked it most resembles when that resemblance is about as strong."""
+    from . import territories as TR
+    B = _base(); R = nextup._embeddings()["rated"]
+    gid = B["good"][B["nn"][i]]; r = R[gid]
+    common = [TR.LABEL[k] for k, _, _ in TR.T if k in TR.of(B["ids"][i]) and k in TR.of(gid)]
+    out = f"like {r.get('t')}, your {r.get('r'):g}★" + (f" · {common[0].lower()}" if common else "")
+    if B["bad"] and B["nbs"][i] >= B["near"][i] - 0.02:
+        b = R[B["bad"][B["nb"][i]]]
+        out += f" · risk: also close to {b.get('t')} ({b.get('r'):g}★)"
+    return out
 
 
 def lanes(seed: str = "") -> dict:

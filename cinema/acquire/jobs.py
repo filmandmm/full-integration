@@ -26,7 +26,8 @@ FILE = PATHS.state / "plex_jobs.json"
 _LOCK = threading.RLock()
 _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
-_WORKERS = threading.BoundedSemaphore(3)        # at most 3 films moving at once
+_WORKERS = threading.BoundedSemaphore(12)       # films being searched for / waited on at TorBox at once
+_COPY = threading.BoundedSemaphore(3)           # at most 3 films copying into your Plex folder at once
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 
 
@@ -59,7 +60,7 @@ def _upd(j: dict, **kw) -> None:
 def list_jobs() -> list[dict]:
     with _LOCK:
         _load()
-        return sorted(({k: v for k, v in j.items() if k not in ("candidates",)} for j in _JOBS.values()),
+        return sorted(({**{k: v for k, v in j.items() if k not in ("candidates", "trace")}, "where": where(j)} for j in _JOBS.values()),
                       key=lambda j: j.get("created", 0), reverse=True)
 
 
@@ -77,6 +78,31 @@ def cancel(job_id: str) -> bool:
         _STOP.add(job_id)
         _upd(j, status="cancelled", msg="cancelled from the app")
         return True
+
+
+def where(j: dict) -> str:
+    """The folder a film lands in (known before it arrives), so the app can always say where it's going."""
+    if j.get("folder"):
+        return j["folder"]
+    try:
+        return str(Path(load().movies_dir) / folder_name(j.get("title") or "", j.get("year"), j["tmdb"]))
+    except Exception:
+        return ""
+
+
+def reveal(job_id: str) -> dict:
+    """Open the film's folder in Explorer on this PC (with the video selected when it's there)."""
+    import subprocess
+    j = get(job_id)
+    if not j:
+        return {"ok": False, "error": "no such job"}
+    folder = Path(where(j))
+    if not folder.exists():
+        return {"ok": False, "error": f"not on disk yet; it will be saved to {folder}"}
+    vids = sorted((f for f in folder.iterdir() if f.suffix.lower() in (".mkv", ".mp4", ".avi", ".m4v", ".ts")), key=lambda f: -f.stat().st_size)
+    args = ["explorer", f"/select,{vids[0]}"] if vids else ["explorer", str(folder)]
+    subprocess.Popen(args)
+    return {"ok": True, "path": str(vids[0] if vids else folder)}
 
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
@@ -218,8 +244,11 @@ def _pipeline(j: dict) -> None:
                     blob = request("GET", c["torrent_url"], raw=True, timeout=60)
                     r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
                 else:
-                    r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"])
-                _upd(j, status="torbox", torbox_id=r.get("torrent_id"), chosen={k: c.get(k) for k in
+                    # public: no seeding, so a finished film frees its TorBox slot straight away
+                    r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
+                r = r or {}
+                _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
+                     torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
                      ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
                      msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
                 break
@@ -234,6 +263,16 @@ def _pipeline(j: dict) -> None:
         while True:
             if _stopped(j):
                 raise InterruptedError
+            if not j.get("torbox_id"):
+                # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
+                t, q = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"), (j.get("chosen") or {}).get("title"))
+                if t and not q:
+                    _upd(j, torbox_id=t["id"], msg="TorBox started it")
+                else:
+                    if j.get("torbox_state") != "queued":
+                        _upd(j, torbox_state="queued", msg="waiting in TorBox's queue for a free download slot")
+                    time.sleep(30)
+                    continue
             t = tb.info(j["torbox_id"])
             if TorBox.ready(t):
                 j["files"] = t["files"]
@@ -247,6 +286,13 @@ def _pipeline(j: dict) -> None:
         _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
     # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
     if j["status"] == "downloading":
+        with _COPY:
+            _copy(j, s, tb)
+    _finish(j, s, tb, plex)
+
+
+def _copy(j: dict, s, tb) -> None:
+    if True:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
         if not files:
             raise RuntimeError("the torrent has no video file")
@@ -285,6 +331,9 @@ def _pipeline(j: dict) -> None:
             download(url, dest, progress=prog, should_stop=lambda: _stopped(j))
             done_before += f.get("size") or 0
         _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, msg=f"saved to {folder}")
+
+
+def _finish(j: dict, s, tb, plex) -> None:
     # 5. tell Plex -------------------------------------------------------------------------
     if j["status"] == "scanning":
         sec = j.get("section") or (plex.section_for(s.movies_dir, s.plex_section) or {}).get("id")

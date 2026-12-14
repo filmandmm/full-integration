@@ -289,6 +289,16 @@ class Handler(SimpleHTTPRequestHandler):
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
                             body.get("hash") or None)
             return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
+        if self.path == "/api/plex/reveal":
+            from .acquire import jobs
+            return self._json(200, jobs.reveal(str(body.get("id") or "")))
+        if self.path == "/api/plex/retry":
+            from .acquire import jobs
+            j = jobs.get(str(body.get("id") or ""))
+            if not j:
+                return self._json(404, {"error": "no such job"})
+            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"))
+            return self._json(202, {k: v for k, v in n.items() if k != "candidates"})
         if self.path == "/api/plex/cancel":
             from .acquire import jobs
             return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})

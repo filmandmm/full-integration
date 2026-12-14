@@ -50,6 +50,24 @@ class TorBox:
             d = next((t for t in d if isinstance(t, dict) and str(t.get("id")) == str(torrent_id)), {})
         return d or {}
 
+    def mylist(self) -> list[dict]:
+        return self._ok(request("GET", f"{BASE}/torrents/mylist", params={"bypass_cache": "true"}, headers=self.h)) or []
+
+    def queued(self) -> list[dict]:
+        """Torrents TorBox is holding until one of the plan's download slots frees up."""
+        return self._ok(request("GET", f"{BASE}/queued/getqueued", params={"type": "torrent", "bypass_cache": "true"},
+                                headers=self.h)) or []
+
+    def find(self, hash_: str | None = None, name: str | None = None) -> tuple[dict | None, bool]:
+        """(torrent, still_queued): look a torrent up by hash or name in the active list, then in TorBox's queue."""
+        def hit(t):
+            return (hash_ and (t.get("hash") or "").lower() == hash_.lower()) or (name and t.get("name") == name)
+        t = next((t for t in self.mylist() if hit(t)), None)
+        if t:
+            return t, False
+        q = next((t for t in self.queued() if hit(t)), None)
+        return q, bool(q)
+
     def link(self, torrent_id: int, file_id: int) -> str:
         return self._ok(request("GET", f"{BASE}/torrents/requestdl",
                                 params={"token": self.key, "torrent_id": torrent_id, "file_id": file_id, "redirect": "false"}))

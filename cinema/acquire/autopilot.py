@@ -70,7 +70,7 @@ def update_settings(new: dict) -> dict:
             d = DEFAULTS[k]
             cur[k] = bool(v) if isinstance(d, bool) else type(d)(v)
         cur.pop("per_day", None)
-        cur["shelf"] = max(0, min(40, int(cur["shelf"])))
+        cur["shelf"] = max(0, min(1000, int(cur["shelf"])))   # free space (min_free_gb) is the real limit
         cur["variety"] = max(0.0, min(1.0, float(cur["variety"])))
         cur["max_active"] = max(1, min(4, int(cur["max_active"])))
         _write(st)

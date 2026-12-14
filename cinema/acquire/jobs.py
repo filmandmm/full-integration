@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ..config import PATHS
 from . import release, sources
-from .http import download, request
+from .http import HTTPError, download, request
 from .plex import Plex, folder_name, plex_path, safe_name
 from .settings import AcquireSettings, load
 from .torbox import TorBox
@@ -329,6 +329,20 @@ def _torbox(j: dict, s, tb) -> None:
             while True:
                 if _stopped(j):
                     raise InterruptedError
+                try:   # a rejected TorBox key must say so, then pick up a new key from .env without a restart
+                    tb.mylist()
+                except HTTPError as e:
+                    if e.code in (401, 403):
+                        _upd(j, msg="TorBox rejected the API key. Put a fresh key in .env (TORBOX_API_KEY); it resumes on its own")
+                        time.sleep(60)
+                        try:
+                            for line in (PATHS.root / ".env").read_text(encoding="utf-8").splitlines():
+                                if line.strip().startswith("TORBOX_API_KEY="):
+                                    os.environ["TORBOX_API_KEY"] = line.split("=", 1)[1].strip().strip('"')
+                        except OSError:
+                            pass
+                        tb = TorBox(load())
+                        continue
                 if not j.get("torbox_id"):
                     # TorBox queues a torrent when every download slot on the plan is busy; it has no torrent id until it starts
                     t, q = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"), (j.get("chosen") or {}).get("title"))

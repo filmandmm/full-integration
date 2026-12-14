@@ -82,3 +82,25 @@ def test_art_house_cannot_dominate_by_predicted_rating_alone():
     top = np.argsort(-rel)[:300]
     art = sum((nextup.register(int(P["ids"][i])) or 0) < 0.4 for i in top)
     assert art / 300 < 0.6
+
+
+@needs_bundle
+def test_watchlist_row_only_holds_unwatched_watchlist_films():
+    from cinema import explore
+    row = next((L for L in explore.lanes("invariant4")["lanes"] if L["k"] == "wl"), None)
+    if row:
+        ids = {x["id"] for x in row["items"]}
+        assert ids <= explore._watchlist() and not ids & nextup._seen()
+
+
+@needs_bundle
+def test_next_keeps_rewatches_apart_from_new_films():
+    r = nextup.report()
+    if not r.get("last"):
+        pytest.skip("no last watch")
+    seen = nextup._seen()
+    for x in r["items"]:
+        if x.get("lane") == "rewatch":
+            assert x["id"] in nextup._embeddings()["rated"]
+        else:
+            assert x["id"] not in seen and x["id"] != r["last"]["id"]

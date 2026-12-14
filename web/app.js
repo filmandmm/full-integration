@@ -346,6 +346,8 @@
     similar: ["Close match", "same feel, pace and look"],
     flip: ["Complete 180", "the opposite in pace, mood and genre"],
     inspired: ["Inspired picks", "a hidden link to it"],
+    reliable: ["Reliable and easy", "well liked, easy to get into"],
+    rewatch: ["Rewatch a favourite", "films you've loved more than once"],
   };
   const tellVal = (N, k) => N.tell?.[k] ?? (k === "overall" ? N.last?.rating : null);
   function tellView(N) {
@@ -397,7 +399,7 @@
     const sw = (L.sw || []).map(hex).filter(Boolean);
     const panel = S.heroPanel;
     let lastSec = null;
-    const tiers = groups.map(([g, its], k) => { const [sec, lane] = g.split(":"); const head = sec !== lastSec ? `<h2 class="sec-h">${sec === "en" ? "In English" : "Foreign language"}</h2>` : ""; lastSec = sec;
+    const tiers = groups.map(([g, its], k) => { const [sec, lane] = g.split(":"); const head = sec !== lastSec ? `<h2 class="sec-h">${sec === "en" ? "In English" : sec === "xx" ? "Foreign language" : "Other ways to go"}</h2>` : ""; lastSec = sec;
       return `${head}<section class="tier2 ${S.tierOpen[g] ? "open" : ""}" data-tier="${g}" style="--k:${k % 3}">
       <button class="tier-h" data-tiertoggle="${g}" aria-expanded="${!!S.tierOpen[g]}"><span class="tier-n">0${k % 3 + 1}</span><span class="tier-t"><b>${h(TT[lane] || LANE[lane]?.[0] || lane)}</b><small>${h(LANE[lane]?.[1] || "")}</small></span><span class="tier-c">${its.length}</span><span class="tier-x" aria-hidden="true"></span></button>
       ${S.tierOpen[g] ? rail(its.map((it, i) => fcard(it, i)).join("")) : ""}</section>`; }).join("");

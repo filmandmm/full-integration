@@ -228,8 +228,8 @@ def lanes(seed: str = "") -> dict:
         rare = {c for c, k in Counter(m["c"] for m in B["meta"]).items() if c and B["seen_c"].get(c, 0) <= 6}
         add("world", "Countries you rarely watch", "Strong picks from places you've barely explored.",
             pk.take(np.array([m["c"] in rare for m in B["meta"]])), lambda i: f"{__import__("cinema.taste", fromlist=["x"]).CNAME.get(B['meta'][i]['c'], B['meta'][i]['c'])} · " + _like(i))
-        decs = [d for d in ("192", "193", "194", "195", "196", "197", "198", "199", "200", "201", "202")]
-        dec = rng.choice(decs)
+        # your history is 79% post-1999; the 70s-90s get most of the turns (their studio and genre films included)
+        dec = rng.choices(["195", "196", "197", "198", "199", "200", "201", "202"], weights=[1, 1, 3, 3, 3, 1.5, 1, 1])[0]
         add("decade", f"From the {dec}0s", "A different decade every day.",
             pk.take(np.array([str(int(y))[:3] == dec for y in B["yr"]])))
         gs = [g for g, k in Counter(g for m in B["meta"] for g in m["g"]).most_common(16) if g not in ("Drama",)]
@@ -245,11 +245,39 @@ def lanes(seed: str = "") -> dict:
             pk.take(np.array([0 < m["va"] < 6.3 and m["vc"] >= 80 for m in B["meta"]]), temp=0.3),
             lambda i: f"crowd {B['meta'][i]['va']:.1f}/10 · " + _like(i))
         add("short", "Under 100 minutes", "For a shorter night.", pk.take(B["rt"] <= 100))
+        wl = _watchlist()
+        if wl:
+            add("wl", "Already on your watchlist", "Films you saved, re-ranked for what you actually enjoy.",
+                pk.take(np.array([i in wl for i in B["ids"]]), temp=0.3, top=400), lambda i: "on your watchlist · " + _like(i))
         rw = rewatch(rng)
         if rw:
             out.append({"k": "rewatch", "title": "Rewatch a favourite", "blurb": "Films you loved enough to see more than once. Kept apart from new discoveries.", "items": rw, "seen": True})
         _note([x["id"] for L in out if not L.get("seen") for x in L["items"]])
         return {"lanes": out, "pool": n}
+
+
+def _watchlist() -> set[int]:
+    if "wl" not in _C:
+        try:   # the whole Letterboxd watchlist (not just the 80 the old ranking kept), matched to TMDB
+            from .catalog import load_matches
+            from .ingest import load_export
+            keys = set(load_export().watchlist.get("key", []))
+            mt = load_matches()
+            _C["wl"] = set(mt[mt["key"].isin(keys) & (mt["media_type"] == "movie")]["tmdb_id"].dropna().astype(int))
+        except Exception:
+            _C["wl"] = set()
+    return _C["wl"]
+
+
+def after(last_id: int, n: int = 10) -> dict:
+    """Two of the six follow-up paths for Next: a reliable, easy watch and a rewatch of a proven favourite."""
+    with _L:
+        B = _base(); pk = _Picker(time.strftime("%Y%m%d") + f"after{last_id}")
+        easy = {"Action", "Thriller", "Comedy", "Adventure", "Crime", "Romance", "Science Fiction"}
+        rel = pk.take(np.array([m["vc"] >= 1500 and m["va"] >= 6.5 and bool(easy & set(m["g"])) and "Horror" not in m["g"] for m in B["meta"]]) & (B["reg"] >= 0.4), n=n, temp=0.25, balance=False)
+        rw = [x for x in rewatch(random.Random(f"{last_id}"), n + 1) if x["id"] != last_id][:n]
+        return {"reliable": [_card(i, f"{B['meta'][i]['va']:.1f}/10 from {B['meta'][i]['vc']:,} viewers · " + _like(i)) for i in rel],
+                "rewatch": rw}
 
 
 def rewatch(rng, n: int = 10) -> list[dict]:

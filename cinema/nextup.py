@@ -817,7 +817,17 @@ def report(force: bool = False) -> dict:
             it["sec"] = "en"
         for it in f.get("items", []):
             it["sec"] = "xx"
-        r["items"] = r.get("items", []) + f.get("items", [])
+        extra = []
+        try:
+            from . import explore
+            ex = explore.after(last["id"])
+            for lane in ("reliable", "rewatch"):
+                for it in ex[lane]:
+                    extra.append(dict(it, sec="more", lane=lane, why=it.get("short")))
+        except Exception:
+            pass
+        r["items"] = r.get("items", []) + f.get("items", []) + extra
+        r["tiers"] = (r.get("tiers") or []) + [["reliable", "Reliable and easy"], ["rewatch", "Rewatch a favourite"]]
         d = r.get("film") or f.get("film") or {}
         last.update(b=_backdrop(last["id"]), sw=(_colours().get(str(last["id"])) or {}).get("sw"), p=last.get("p") or d.get("p"), dir=d.get("dir"), g=d.get("g"), c=d.get("c"),
                     t=last.get("t") or d.get("t"), y=last.get("y") or d.get("y"))

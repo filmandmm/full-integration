@@ -147,7 +147,31 @@ def torrentio(s: AcquireSettings, film: dict) -> list[dict]:
     return out
 
 
-SOURCES = {"torbox": torbox_search, "seedpool": seedpool, "prowlarr": prowlarr, "zilean": zilean, "torrentio": torrentio}
+def knaben(s: AcquireSettings, film: dict) -> list[dict]:
+    """Knaben: a free index that aggregates the big public trackers, where FraMeSToR, CiNEPHiLES, FGT and other remux
+    groups' releases get mirrored. Two passes (plain title+year, and title+year+remux) so remuxes aren't buried."""
+    if not film.get("title"):
+        return []
+    base = f"{film['title']} {film.get('year') or ''}".strip()
+    out, got = [], set()
+    yr = str(film.get("year") or "")
+    for q in (base, base + " remux", base + " 2160p"):
+        d = request("POST", s.knaben_url, json_body={"search_type": "score", "search_field": "title", "query": q, "size": 100,
+                                                 "hide_unsafe": True, "hide_xxx": True, "categories": [3000000]},
+                    headers={"User-Agent": "Mozilla/5.0"}, timeout=30) or {}
+        for r in d.get("hits", []) if isinstance(d, dict) else []:
+            h = (r.get("hash") or "").lower()
+            t = r.get("title") or ""
+            norm = lambda x: re.sub(r"[^a-z0-9]+", " ", x.lower()).strip()
+            if not h or h in got or (yr and yr not in t) or norm(film["title"]) not in norm(t):   # right film, right year
+                continue
+            got.add(h)
+            out.append({"title": t, "size": r.get("bytes"), "seeders": r.get("seeders"), "hash": h,
+                        "magnet": magnet_for(h, t), "private": False, "tracker": r.get("tracker"), "source": "Knaben"})
+    return out
+
+
+SOURCES = {"knaben": knaben, "torbox": torbox_search, "seedpool": seedpool, "prowlarr": prowlarr, "zilean": zilean, "torrentio": torrentio}
 
 
 def search_all(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], dict]:

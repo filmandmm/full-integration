@@ -50,6 +50,7 @@ class AcquireSettings:
     prowlarr_indexers: str = field(default_factory=lambda: _s("PROWLARR_INDEXER_IDS"))  # comma list; blank = all
     # --- Public hash indexes (optional, on by default) ---
     zilean_url: str = field(default_factory=lambda: _s("ZILEAN_URL", "").rstrip("/"))
+    knaben_url: str = field(default_factory=lambda: _s("KNABEN_URL", "https://api.knaben.org/v1").rstrip("/"))
     torrentio_url: str = field(default_factory=lambda: _s("TORRENTIO_URL", "https://torrentio.strem.fun").rstrip("/"))
     # --- Choice ---
     max_resolution: int = field(default_factory=lambda: int(_f("ACQUIRE_MAX_RESOLUTION", 2160)))
@@ -76,6 +77,8 @@ class AcquireSettings:
             out.append("zilean")
         if self.torrentio_url and self.torrentio_url.lower() != "off":
             out.append("torrentio")
+        if self.knaben_url and self.knaben_url.lower() != "off":
+            out.append("knaben")
         return out
 
     def missing(self) -> list[str]:

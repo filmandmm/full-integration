@@ -258,7 +258,13 @@ def lanes(seed: str = "") -> dict:
         add("different", "Something different", "Far from what you usually watch, but likely to land.",
             pk.take(B["cdist"] <= np.quantile(B["cdist"], 0.2)))
         action = np.array([bool({"Action", "Adventure", "Science Fiction", "Thriller"} & set(m["g"])) for m in B["meta"]])
-        add("popcorn", "Big, loud and fun", "Set pieces, chases and spectacle that fit you.", pk.take(action & (B["reg"] > 1.3), temp=0.3, balance=False))
+        add("popcorn", "Big, loud and fun", "Set pieces, chases and spectacle that fit you.",
+            pk.take(action & (B["reg"] > 1.3) & np.array([m["vc"] >= 500 for m in B["meta"]]), temp=0.3, balance=False))
+        # pulpy, stylised genre action in the John Woo / Paul W.S. Anderson vein: kinetic, well-known enough, no epics
+        pulp = np.array([("Action" in m["g"]) and not ({"History", "War", "Drama"} & set(m["g"])) and m["vc"] >= 400
+                         and bool({"Science Fiction", "Thriller", "Crime", "Horror"} & set(m["g"])) for m in B["meta"]])
+        add("pulp", "Pulpy, stylish action", "Woo and Paul W.S. Anderson territory: gunfights, premises and excess.",
+            pk.take(pulp & (B["reg"] > 0.9), temp=0.35, top=400, balance=False))
         add("underrated", "Underrated", "Films the crowd shrugged at (under 6.3 on TMDB) that you'll likely enjoy.",
             pk.take(np.array([0 < m["va"] < 6.3 and m["vc"] >= 80 for m in B["meta"]]), temp=0.3),
             lambda i: f"crowd {B['meta'][i]['va']:.1f}/10 · " + _like(i))

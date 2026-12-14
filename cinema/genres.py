@@ -30,6 +30,7 @@ GENRES = ["Drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "
           "Adventure", "Fantasy", "War", "History", "Neo-noir", "Slow cinema"]
 NOIR = {"neo-noir", "film noir", "noir"}
 SHORT = {"Science Fiction": "Sci-fi"}
+POPMIX = {"Action", "Thriller", "Crime", "Horror", "Science Fiction", "Comedy", "Adventure", "Mystery", "Romance"}
 
 
 def _pool():
@@ -53,6 +54,9 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     r = reg.get(tid)
     if r is not None and r <= -0.35:
         g.add("Slow cinema")
+    # Action means action-driven genre film: epics, war and period dramas with set pieces (Ran) go to War / History
+    if "Action" in g and (g & {"History", "War"} or (r is not None and r < 0.4)):
+        g.discard("Action")
     return g
 
 
@@ -210,16 +214,23 @@ def build(force: bool = False) -> dict:
                                  "mu": round(float(mu[i] + adj[i]), 2), "lo": float(lo[i]), "hi": float(hi[i]),
                                  "short": f"like {fav.get('t')} ({fav.get('r'):g}★)" + (" · " + ", ".join(_label(k) for k, _ in shared) if shared else ""),
                                  "risk": ("watch out: " + _label(risk[0][0])) if risk else ""})
+                    recs[-1]["_v"] = int(c.get("vote_count") or 0)
                     recs[-1]["_b"] = 0 if (_REG.get(t) or 0) < 0.4 else 2 if (_REG.get(t) or 0) > 1.3 else 1
                     if len(recs) >= 180:
                         break
-                # balance: interleave art-house, middle-ground and kinetic genre films so neither side takes over
-                lanes_ = [[x for x in recs if x["_b"] == b] for b in (0, 1, 2)]
-                mixed = []
+                # balance: for the genre-driven pages, mix well-known, mid-known and lesser-known films (2:2:1) so obscure
+                # titles can't take over; elsewhere interleave art-house, middle-ground and kinetic films
+                if G in POPMIX:
+                    pop = lambda x: 0 if x["_v"] >= 2000 else 1 if x["_v"] >= 300 else 2
+                    lanes_ = [[x for x in recs if pop(x) == b] for b in (0, 1, 2)]
+                    pattern = [0, 1, 0, 1, 2]
+                else:
+                    lanes_ = [[x for x in recs if x["_b"] == b] for b in (0, 1, 2)]
+                    pattern = [0, 1, 2]
+                mixed, k = [], 0
                 while len(mixed) < 60 and any(lanes_):
-                    for L in lanes_:
-                        if L and len(mixed) < 60:
-                            mixed.append(L.pop(0))
+                    L = lanes_[pattern[k % len(pattern)]]; k += 1
+                    mixed.append((L or next(L2 for L2 in lanes_ if L2)).pop(0))
                 # spread countries: at most 2 from one non-US country in any run of 12
                 spread, rest = [], list(mixed)
                 while rest:
@@ -229,7 +240,7 @@ def build(force: bool = False) -> dict:
                             spread.append(rest.pop(j)); break
                     else:
                         spread.append(rest.pop(0))
-                recs = [{k: v for k, v in x.items() if k != "_b"} for x in spread]
+                recs = [{k: v for k, v in x.items() if k not in ("_b", "_v")} for x in spread]
             out.append({
                 "g": G, "label": SHORT.get(G, G), "n": len(mine), "avg": round(gm, 2), "vs": round(gm - gmean, 2),
                 "hit": round(sum(r >= 4 for _, r in mine) / len(mine), 2),

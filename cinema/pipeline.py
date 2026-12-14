@@ -266,6 +266,8 @@ def run(validate_model: bool = True, log=print) -> dict:
                 if pd.notna(tid):
                     curated_ids.setdefault(int(tid), []).append(L["title"])
     pool_keys = cand_keys | {cat_key("movie", i) for i in wl_ids} | {cat_key("movie", i) for i in curated_ids}
+    # every well-known film the catalogue already holds is a candidate too (Doom, Timecop and the like were sitting there unused)
+    pool_keys |= {k for k, v in cat.items() if v.get("media") == "movie" and int(v.get("vote_count") or 0) >= 800}
     from .poolrules import Rules
     rules = Rules(cat, watched_ids)
     pool, excluded = [], {}

@@ -175,6 +175,9 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
     G = {"action": 28, "thriller": 53, "crime": 80, "scifi": 878, "horror": 27, "comedy": 35, "adventure": 12, "mystery": 9648, "war": 10752}
     jobs = [dict(with_genres=g, sort_by="vote_count.desc", page=p, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"})
             for g in list(G.values()) + [10749] for y in range(1960, 2030, 5) for p in (1, 2, 3)]
+    # go deeper for the genre-driven heart of your taste (action, thriller, sci-fi): mid-budget films live on pages 4-8
+    jobs += [dict(with_genres=g, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"},
+                  sort_by="vote_count.desc", page=p) for g in (28, 53, 878) for y in range(1975, 2030, 5) for p in (4, 5, 6, 7, 8)]
     # blind spots named in your directive: Black cinema, working-class stories, hip-hop and music, sports, heists
     kws = []
     for q in ("african american", "hood film", "blaxploitation", "working class", "hip-hop", "musician", "boxing",
@@ -191,7 +194,10 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
               "Brian De Palma", "Renny Harlin", "Peter Hyams", "Antoine Fuqua", "John Carpenter", "Alex Proyas",
               "Mark Neveldine", "Brian Taylor", "Ilya Naishuller", "Tsui Hark", "Johnnie To", "Ringo Lam", "Park Chan-wook",
               "Kim Jee-woon", "Takashi Miike", "Sion Sono", "F. Gary Gray", "John Singleton", "Spike Lee", "Ernest R. Dickerson",
-              "Bill Duke", "Hype Williams", "Tony Gilroy", "Joe Carnahan", "David Ayer", "Simon West", "Jan de Bont")
+              "Bill Duke", "Hype Williams", "Tony Gilroy", "Joe Carnahan", "David Ayer", "Simon West", "Jan de Bont",
+              "Paul W.S. Anderson", "Russell Mulcahy", "Stephen Norrington", "Len Wiseman", "Kurt Wimmer", "Neil Marshall",
+              "Christophe Gans", "Andrzej Bartkowiak", "Paul Anderson", "Robert Rodriguez", "Luc Besson", "Pierre Morel",
+              "Louis Leterrier", "Chad Stahelski", "David Leitch", "Timur Bekmambetov", "Michael Davis")
     def _pid(n):
         r = api.search_person(n)
         return r[0]["id"] if r else None

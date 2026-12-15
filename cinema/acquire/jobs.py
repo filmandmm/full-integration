@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ..config import PATHS
 from . import release, sources
-from .http import HTTPError, download, request
+from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, safe_name
 from .settings import AcquireSettings, load
 from .torbox import TorBox
@@ -29,7 +29,7 @@ _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
 _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
-_COPY = threading.BoundedSemaphore(2)           # at most 2 films copying into your Plex folder at once
+_COPY = threading.BoundedSemaphore(1)           # one copy fills the whole line, so films land sooner one after another
 TB_MAX = 2                                      # at most 2 films downloading at TorBox at once
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
@@ -441,7 +441,7 @@ def _pipeline(j: dict) -> None:
             j["files"] = tb.info(j["torbox_id"]).get("files") or []
         _claim_room(j, s, _to_write(j, s))
         if _COPY._value == 0:
-            _upd(j, msg="waiting its turn: 2 films copy to your PC at a time")
+            _upd(j, msg="waiting its turn: films copy to your PC one at a time, at full speed")
         with _COPY:
             _copy(j, s, tb)
     _finish(j, s, tb, plex)
@@ -643,7 +643,6 @@ def _copy(j: dict, s, tb) -> None:
             if dest.exists() and dest.stat().st_size == (f.get("size") or -1):
                 done_before += f.get("size") or 0
                 continue
-            url = tb.link(j["torbox_id"], f["id"])
             base = done_before
             last_save = [0.0]
 
@@ -653,7 +652,7 @@ def _copy(j: dict, s, tb) -> None:
                     if j["id"] in _SPACE:          # what's written is already off the drive's free space
                         _SPACE[j["id"]] = max(0, total - base - done)
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
-            download(url, dest, progress=prog, should_stop=lambda: _stopped(j))
+            fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog, should_stop=lambda: _stopped(j))
             done_before += f.get("size") or 0
         with _TURN:
             _SPACE.pop(j["id"], None)

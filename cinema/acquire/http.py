@@ -1,8 +1,11 @@
 """Small stdlib HTTP helpers (JSON, multipart upload, streamed download with resume)."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
+import threading
 import time
 import uuid
 import urllib.error
@@ -113,4 +116,114 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
             if attempt == 5:
                 raise HTTPError(0, f"download failed: {e}") from None
         time.sleep(5 * (attempt + 1))
+    return dest
+
+
+# ------------------------------------------------------------------ fast downloads
+CONNECTIONS = 16          # one connection to TorBox swings between 2 and 16 MB/s; many together fill the line
+PIECE = 32 << 20          # each connection fetches the film in pieces of this size
+
+
+def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = CONNECTIONS, piece: int = PIECE) -> Path:
+    """Download over many connections at once into ``dest.part``, then rename. ``link()`` returns the address and is
+    asked again if it expires. Finished pieces are listed in ``dest.part.json``, so a restart only repeats the pieces
+    that were in flight; a ``.part`` without that list (from ``download``) counts as complete up to its length."""
+    url = [link()]
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url[0], headers={"User-Agent": UA, "Range": "bytes=0-0"}), timeout=60) as r:
+            m = re.match(r"bytes 0-0/(\d+)", r.headers.get("Content-Range") or "") if r.status == 206 else None
+            total = int(m.group(1)) if m else 0
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        total = 0
+    part = dest.with_name(dest.name + ".part")
+    book = dest.with_name(dest.name + ".part.json")
+    if total < 2 * piece and not book.exists():     # subtitles, or a server without ranges
+        return download(url[0], dest, progress=progress, should_stop=should_stop)
+    if not total:
+        raise HTTPError(0, "download failed: the server didn't answer")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    n = (total + piece - 1) // piece
+    size = lambda i: min(piece, total - i * piece)
+    have: set[int] = set()
+    if part.exists():
+        try:
+            b = json.loads(book.read_text()) if book.exists() else None
+            if b is None:
+                have = {i for i in range(n) if i * piece + size(i) <= part.stat().st_size}
+            elif b["total"] == total and b["piece"] == piece:
+                have = {i for i in b["have"] if i * piece + size(i) <= part.stat().st_size}
+        except (ValueError, KeyError, OSError):
+            pass
+    else:
+        part.touch()
+    todo = [i for i in range(n) if i not in have][::-1]
+    lock, done, bad = threading.Lock(), [sum(map(size, have))], []
+
+    def keep() -> None:                      # caller holds the lock
+        try:
+            book.write_text(json.dumps({"total": total, "piece": piece, "have": sorted(have)}))
+        except OSError:
+            pass                             # briefly locked by another program: the next piece saves it
+
+    def one(i: int, f) -> None:
+        start, want = i * piece, size(i)
+        for attempt in range(8):
+            got, u = 0, url[0]
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": UA, "Range": f"bytes={start}-{start + want - 1}"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    if r.status != 206:
+                        raise ConnectionError("the server ignored the range")
+                    f.seek(start)
+                    while got < want:
+                        if bad or should_stop and should_stop():
+                            raise InterruptedError("cancelled")
+                        buf = r.read(min(1 << 20, want - got))
+                        if not buf:
+                            raise ConnectionError("download ended early")
+                        f.write(buf)
+                        got += len(buf)
+                        with lock:
+                            done[0] += len(buf)
+                            if progress:
+                                progress(done[0], total)
+                f.flush()
+                with lock:
+                    have.add(i)
+                    keep()
+                return
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+                with lock:
+                    done[0] -= got
+                    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410) and url[0] == u:
+                        url[0] = link()      # the address expired: get a fresh one
+                if attempt == 7:
+                    raise HTTPError(getattr(e, "code", 0) or 0, f"download failed: {type(e).__name__}") from None
+                time.sleep(min(30, 1 + 2 * attempt))
+
+    def worker() -> None:
+        try:
+            with open(part, "r+b") as f:
+                while not bad:
+                    with lock:
+                        if not todo:
+                            return
+                        i = todo.pop()
+                    one(i, f)
+        except BaseException as e:
+            bad.append(e)
+
+    with lock:
+        keep()
+    ts = [threading.Thread(target=worker, daemon=True) for _ in range(connections)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    if bad:
+        raise next((e for e in bad if not isinstance(e, InterruptedError)), bad[0])
+    if len(have) != n or part.stat().st_size != total:
+        raise HTTPError(0, "download failed: the file is incomplete")
+    os.replace(part, dest)
+    book.unlink(missing_ok=True)
     return dest

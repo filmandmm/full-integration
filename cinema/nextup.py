@@ -128,7 +128,9 @@ def _from_rss() -> dict | None:
     best = None
     try:
         from .rss import fetch
-        for e in fetch():
+        entries = fetch()
+        _remember({int(e["tmdb_id"]) for e in entries if e.get("tmdb_id") and e.get("media_type") == "movie"})
+        for e in entries:
             if e.get("tmdb_id") and e.get("media_type") == "movie":
                 t = max(_ts(e.get("published")), _ts(e.get("watched_date")))
                 if not best or t > best["at"]:
@@ -270,9 +272,53 @@ def _watched_ids() -> set[int]:
     return out
 
 
+LIVE = PATHS.state / "live_seen.json"
+
+
+def _remember(ids: set[int]) -> None:
+    """Films from your live Letterboxd feed. The feed only holds the last 50, so every one it ever shows is kept."""
+    old = _live_file()
+    if ids - old:
+        LIVE.write_text(json.dumps(sorted(old | ids)), encoding="utf-8")
+
+
+def _live_file() -> set[int]:
+    try:
+        return {int(i) for i in json.loads(LIVE.read_text(encoding="utf-8"))}
+    except Exception:
+        return set()
+
+
+def live_seen() -> set[int]:
+    """Films you've watched since the last Letterboxd export and rebuild: the live Letterboxd feed, films you told the
+    app about, films you marked as your last watch, and films Plex has played to the end."""
+    _from_rss()                       # refreshes the file above at most every 10 minutes
+    out = _live_file()
+    try:
+        from .rss import load as rss_load
+        r = rss_load()
+        if len(r):
+            out |= {int(i) for i in r[r["media_type"] == "movie"]["tmdb_id"].dropna()}
+    except Exception:
+        pass
+    try:
+        out |= {int(i) for i in json.loads(TELL.read_text(encoding="utf-8"))}
+    except Exception:
+        pass
+    m = _manual()
+    if m and m.get("id"):
+        out.add(int(m["id"]))
+    try:
+        from .acquire import autopilot
+        out |= {int(i) for i in (autopilot.library().get("watched") or ())}
+    except Exception:
+        pass
+    return out
+
+
 def _seen() -> set[int]:
     emb = _embeddings()
-    out = set(emb["rated"]) | _watched_ids()
+    out = set(emb["rated"]) | _watched_ids() | live_seen()
     fb = PATHS.state / "feedback.jsonl"
     if fb.exists():
         for ln in fb.read_text(encoding="utf-8").splitlines():

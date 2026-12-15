@@ -157,3 +157,32 @@ def test_torrentleech_copies_go_first_within_a_quality():
                       {"title": n.format("BYNDR"), "size": 13 * GB, "seeders": 300, "source": "Prowlarr · TorrentLeech", "tracker": "TorrentLeech"},
                       {"title": "Film.2026.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 30 * GB, "seeders": 5, "source": "Knaben"}])
     assert [c["group"] for c in r] == ["FraMeSToR", "BYNDR", "FLUX"]      # a remux still beats any web copy
+
+
+def test_hdr_always_beats_a_copy_without_it():
+    from cinema.acquire import release
+    W = "Film.2026.2160p.AMZN.WEB-DL.DDP5.1.{}H.265-{}"
+    def order(*cs):
+        return [c["title"] for c in release.hdr_first(release.rank([{"seeders": 50, "source": "x", **c} for c in cs]))]
+    sdr = {"title": W.format("", "BYNDR"), "size": 13 * GB, "seeders": 900, "cached": True, "tracker": "TorrentLeech"}
+    for tag in ("HDR.", "DV.", "DV.HDR10P.", "HDR10+.", "DoVi."):
+        assert order(sdr, {"title": W.format(tag, "CHORTLE"), "size": 17 * GB})[0] != sdr["title"], tag
+    disc = {"title": "Film.1995.2160p.UHD.BluRay.REMUX.HEVC.DTS-HD.MA.5.1-FGT", "size": 60 * GB}
+    enc = {"title": "Film.1995.UHD.BluRay.2160p.DV.HDR.x265-BHDStudio", "size": 20 * GB}
+    remux = {"title": "Film.1995.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 25 * GB, "seeders": 900}
+    assert order(remux, disc)[0] == disc["title"]                       # a big HDR copy beats a small one without it
+    assert order(remux, disc, enc) == [enc["title"], disc["title"], remux["title"]]     # and a smaller HDR one leads
+    # a dead, tiny or SDR-labelled copy doesn't count
+    assert order(remux, {**disc, "seeders": 0}, {"title": W.format("HDR.", "x"), "size": 4 * GB},
+                 {"title": "Film.1995.2160p.UHD.BluRay.SDR.REMUX.HEVC-FGT", "size": 60 * GB})[0] == remux["title"]
+
+
+def test_waiting_films_look_again_when_an_hdr_copy_exists(q, tmp_path):
+    S = type("S", (), {"max_size_gb": 70, "movies_dir": str(tmp_path)})()
+    sdr = {"title": "F.1990.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 30 * GB, "score": 9, "seeders": 5}
+    hdr = {"title": "F.1990.2160p.UHD.BluRay.DV.HDR.x265-BiTOR", "size": 16 * GB, "score": 5, "seeders": 5, "res": 2160, "source": "bluray"}
+    a = q("a", year=1990, status="downloading", torbox_id=4, chosen=sdr, candidates=[sdr, hdr], files=[{"name": "f.mkv", "size": 9}])
+    jobs._repick(a, S)
+    assert a["status"] == "queued" and "torbox_id" not in a and a["stalled_ids"] == [4]
+    b = q("b", year=1990, candidates=[sdr]); jobs._repick(b, S)
+    assert b["status"] == "adding"

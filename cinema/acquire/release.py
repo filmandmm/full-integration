@@ -47,7 +47,7 @@ def parse(name: str) -> dict:
         src = None
     out["source"] = src
     ex = []
-    if re.search(r"\b(hdr|hdr10|hdr10plus|hdr10\+)\b", low):
+    if re.search(r"\b(hdr|hdr10|hdr10p|hdr10plus|hlg)\b", low):      # "hdr10+" ends at the 0, so it matches too
         ex.append("hdr")
     if re.search(r"\b(dv|dovi|dolby ?vision)\b", tok):
         ex.append("dv")
@@ -151,6 +151,29 @@ def rank(cands: list[dict], **kw) -> list[dict]:
 
 
 LEAN_GB = 42      # above this a film counts as a big one
+
+
+def is_hdr(c: dict) -> bool:
+    """HDR or Dolby Vision. 4K discs are HDR unless the name says SDR, and many remux names leave the tag out; a 4K
+    web copy without a tag is not HDR."""
+    p = parse(c.get("title", ""))
+    if re.search(r"\bsdr\b", (c.get("title") or "").lower()):
+        return False
+    return bool({"hdr", "dv"} & set(p["extras"])) or (p["res"] == 2160 and p["source"] in ("remux", "bluray"))
+
+
+def hdr_first(ranked: list[dict]) -> list[dict]:
+    """Cedric's rule (2026-12-15): never pick a copy without HDR/DV when one with it exists. Copies nobody is sharing,
+    from groups on the avoid list, or squeezed to under 10 GB don't count as existing."""
+    avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
+
+    def usable(c):
+        return (c.get("score") != -math.inf and is_hdr(c) and (c.get("res") or 0) >= 1080
+                and not 0 < (c.get("size") or 0) < 10e9 and (c.get("group") or "").lower() not in avoid
+                and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
+    yes = [c for c in ranked if usable(c)]
+    ids = {id(c) for c in yes}
+    return lean(yes) + lean([c for c in ranked if id(c) not in ids])
 
 
 def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:

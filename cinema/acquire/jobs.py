@@ -236,7 +236,7 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
             log(f"  TorBox cache check failed: {e}")
     if s.min_seeders:
         cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
-    return release.lean(release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb))), report
+    return release.hdr_first(release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb))), report
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -392,10 +392,33 @@ def _run(job_id: str) -> None:
         _end_turn(j)
 
 
+def _repick(j: dict, s) -> None:
+    """A film that was waiting when the HDR rule arrived: if it's set to a copy without HDR/DV and one with it was on
+    offer, search again (once) so it gets the HDR copy. Skipped once part of it is on the drive."""
+    if j.get("hdr_checked") or j.get("upgrade") or j.get("pick") or j["status"] not in ("adding", "torbox", "downloading"):
+        return
+    j["hdr_checked"] = True
+    cands = j.get("candidates") or []
+    cur = (j.get("chosen") if j.get("torbox_id") or j["status"] != "adding" else None) or (cands or [{}])[0]
+    best = (release.hdr_first([c for c in cands if (c.get("size") or 0) <= s.max_size_gb * 1e9]) or [{}])[0]
+    if not best or release.is_hdr(cur) or not release.is_hdr(best):
+        return
+    if j.get("files"):
+        d = _dest(j, s, release.pick_files(j["files"])[0])
+        if d.exists() or d.with_name(d.name + ".part").exists():
+            return
+    if j.get("torbox_id"):
+        j.setdefault("stalled_ids", []).append(j["torbox_id"])      # lets free_slots stop it; nothing is deleted
+    for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "_best_p", "_best_t"):
+        j.pop(k, None)
+    _upd(j, status="queued", progress=0.0, msg="looking again: an HDR or Dolby Vision copy exists")
+
+
 def _pipeline(j: dict) -> None:
     if _stopped(j):
         raise InterruptedError
     s = load()
+    _repick(j, s)
     if s.missing():
         raise RuntimeError("Add to Plex isn't set up yet: add " + ", ".join(s.missing()) + " to .env (see docs/ADD_TO_PLEX.md)")
     tb = TorBox(s.torbox_key)

@@ -262,6 +262,11 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or
               (j["status"] in ("done", "in_plex") and (j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600))}
     skip = tried | active | _excluded_ids() | lib["tmdb"]
+    try:
+        from .. import nextup
+        skip |= nextup._seen()               # never fetch something you've already watched, even after you delete it
+    except Exception:
+        pass
     cands = [f for f in _pool() if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
              f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor

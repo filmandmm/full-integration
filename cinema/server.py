@@ -136,7 +136,9 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json(200, palettes.report(start=True))
                 from .nextup import _embeddings
                 ids = [int(i) for i in _embeddings()["pool"]["ids"]]
-                return self._json(200, {**taste.load(), **taste.pool_adjustments(ids)})
+                from .nextup import live_seen
+                P = taste.pool_adjustments(ids)
+                return self._json(200, {**taste.load(), **P, "blocked": sorted(set(P["blocked"]) | live_seen())})
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path == "/api/plex/autopilot":
@@ -247,7 +249,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if body.get("reset"):
                     taste.reset()
                 ids = [int(i) for i in _embeddings()["pool"]["ids"]]
-                return self._json(200, {**taste.load(), **taste.pool_adjustments(ids), "added": added})
+                from .nextup import live_seen
+                P = taste.pool_adjustments(ids)
+                return self._json(200, {**taste.load(), **P, "blocked": sorted(set(P["blocked"]) | live_seen()), "added": added})
             except Exception as e:
                 return self._json(400, {"error": str(e)[:300]})
         if self.path == "/api/discover/duel":

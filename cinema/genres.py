@@ -413,5 +413,6 @@ def summary() -> dict:
 def one(name: str) -> dict:
     for g in build()["genres"]:
         if g["g"] == name:
-            return g
+            seen = nextup._seen()       # the page is built once, so drop anything you've watched since
+            return {**g, "recs": [x for x in g["recs"] if x["id"] not in seen]}
     return {"error": "unknown genre"}

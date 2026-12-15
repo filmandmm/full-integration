@@ -224,10 +224,16 @@ def analyse(rated: pd.DataFrame, films: list[dict], y: np.ndarray, th: np.ndarra
             out.update(extra)
         return out
 
+    # the same rules as every other page: nothing too obscure to find, no serials, nothing your Profile rules block
+    from . import taste
+    from .nextup import findable
+    blocked = set(taste.pool_adjustments([int(p["id"]) for p in pool])["blocked"])
+    off = {j for j, p in enumerate(pool) if int(p["id"]) in blocked or not findable(p)}
+
     def select(score, k, exclude: set, lam=0.75, avoid_dirs: set = frozenset()):
         """MMR in theme space with one film per director and no recently-watched directors (soft)."""
         chosen, dirs_used = [], set()
-        order = [j for j in np.argsort(-score)[:600] if j not in exclude and np.isfinite(score[j])]
+        order = [j for j in np.argsort(-score)[:3000] if j not in exclude and j not in off and np.isfinite(score[j])]
         while order and len(chosen) < k:
             best, bj = -1e9, None
             for j in order[:200]:

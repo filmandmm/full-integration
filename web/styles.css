@@ -603,3 +603,4 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dsec .hublane{margin-top:16px}
 .dsec .hublane h3{margin:0 0 2px;font-size:1.05rem}
 .dsec .hublane .lede{margin:0 0 8px}
+@media (max-width: 420px) { .top .edge { display: none; } .top { gap: 6px; } .labbtn { padding: 6px 9px; letter-spacing: .04em; } .top .labbtn + .labbtn { margin-left: 0; } }

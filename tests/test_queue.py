@@ -140,3 +140,11 @@ def test_space_is_kept_for_films_asked_for_by_name(q, monkeypatch):
     assert not jobs._fits(other, 30 * GB)
     now["status"] = "done"
     assert jobs._fits(other, 30 * GB)
+
+
+def test_plex_lookup_takes_the_year_as_text(monkeypatch):
+    from cinema.acquire.plex import Plex
+    p = Plex("http://x", "t")
+    monkeypatch.setattr(p, "_get", lambda *a, **k: {"MediaContainer": {"Metadata": [{"title": "Film", "year": 2016, "ratingKey": "5"}]}})
+    assert p.find("1", None, None, "Film", "2017")["key"] == "5"
+    assert p.find("1", None, None, "Film", "2010") is None

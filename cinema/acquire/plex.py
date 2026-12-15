@@ -42,6 +42,7 @@ class Plex:
 
     def find(self, section: str, tmdb_id: int | None, imdb_id: str | None, title: str, year: int | None) -> dict | None:
         """Is the film already in the library? Checks external ids first, then title + year."""
+        year = int(year) if str(year or "").isdigit() else None       # films added from the app carry it as text
         d = self._get(f"/library/sections/{section}/all", type=1, includeGuids=1, title=title) or {}
         items = (d.get("MediaContainer") or {}).get("Metadata", [])
         want = {f"tmdb://{tmdb_id}" if tmdb_id else None, f"imdb://{imdb_id}" if imdb_id else None} - {None}

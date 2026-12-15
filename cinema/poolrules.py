@@ -89,6 +89,9 @@ class Rules:
         rt = f.get("runtime") or 0
         if rt < MIN_RUNTIME:
             return "short or unknown runtime"
+        from . import guide
+        if guide.vouched(f):       # on your discovery guide
+            return None
         if kws & STAGE_KW:
             return "filmed stage production"
         if kws & REEDIT_KW:

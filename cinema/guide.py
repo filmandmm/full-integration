@@ -77,3 +77,18 @@ def bonus(tid: int) -> float:
 def why(tid: int) -> str | None:
     x = load()["recs"].get(tid)
     return x["why"] if x else None
+
+
+# The guide's documentaries that play like films (staged, essayistic, archive-driven or stylised). The rest are
+# interview-led, which you said you don't want, so the normal documentary rules still apply to them.
+FILMLIKE_DOCS = {"the arbor", "the thin blue line", "the look of silence", "american movie", "fire of love", "the imposter",
+                 "fast, cheap & out of control", "cameraperson", "sherman's march", "stories we tell", "the gleaners and i",
+                 "grizzly man", "lessons of darkness", "man on wire", "tabloid", "senna", "stop making sense", "gimme shelter",
+                 "the decline of western civilization", "mr. death: the rise and fall of fred a. leuchter, jr."}
+
+
+def vouched(f: dict) -> bool:
+    """A hand-picked film skips the pool's TV-film, concert and documentary filters (never the seen or length ones)."""
+    if int(f.get("id") or 0) not in load()["recs"]:
+        return False
+    return "Documentary" not in (f.get("genres") or []) or (f.get("title") or "").lower() in FILMLIKE_DOCS

@@ -479,7 +479,7 @@ def _torbox(j: dict, s, tb) -> None:
                         raise InterruptedError
                     _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
                          torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
-                         ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash")},
+                         ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash", "private", "tracker")},
                          msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
                     break
                 except InterruptedError:

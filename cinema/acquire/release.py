@@ -133,6 +133,10 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         v = P.get("cached_bonus", 25); s += v; why.append(f"instant on TorBox {v:+.0f}")
     if c.get("private"):
         v = P.get("private_bonus", 0); s += v
+    on = " ".join(str(x) for x in (c.get("tracker"), c.get("source"), *(c.get("also") or []))).lower()
+    for name, v in (P.get("tracker_points") or {}).items():       # Cedric: TorrentLeech first for the top releases
+        if name.lower() in on:
+            s += v; why.append(f"on {name} {v:+.0f}")
     return s, why
 
 

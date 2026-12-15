@@ -164,6 +164,9 @@
   "seeders_weight": 1.5,
   "cached_bonus": 5,
   "private_bonus": 10,
+  "tracker_points": {
+    "torrentleech": 25
+  },
   "reject_words": [
     "sample",
     "trailer",

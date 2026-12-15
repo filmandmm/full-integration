@@ -148,3 +148,12 @@ def test_plex_lookup_takes_the_year_as_text(monkeypatch):
     monkeypatch.setattr(p, "_get", lambda *a, **k: {"MediaContainer": {"Metadata": [{"title": "Film", "year": 2016, "ratingKey": "5"}]}})
     assert p.find("1", None, None, "Film", "2017")["key"] == "5"
     assert p.find("1", None, None, "Film", "2010") is None
+
+
+def test_torrentleech_copies_go_first_within_a_quality():
+    from cinema.acquire import release
+    n = "Film.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-{}"
+    r = release.rank([{"title": n.format("FLUX"), "size": 13 * GB, "seeders": 900, "source": "Torrentio"},
+                      {"title": n.format("BYNDR"), "size": 13 * GB, "seeders": 300, "source": "Prowlarr · TorrentLeech", "tracker": "TorrentLeech"},
+                      {"title": "Film.2026.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 30 * GB, "seeders": 5, "source": "Knaben"}])
+    assert [c["group"] for c in r] == ["FraMeSToR", "BYNDR", "FLUX"]      # a remux still beats any web copy

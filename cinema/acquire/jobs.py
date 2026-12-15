@@ -259,7 +259,14 @@ def _need(j: dict) -> float:
 
 def _fits(j: dict, room: float) -> bool:
     """Is there room for this film on top of every film already on its way?"""
-    return _need(j) <= room - sum(v for k, v in _SPACE.items() if k != j["id"])
+    return _need(j) <= room - sum(v for k, v in _SPACE.items() if k != j["id"]) - _promised(j)
+
+
+def _promised(j: dict) -> float:
+    """Space owed to films asked for by name that haven't claimed it yet, such as just after a restart."""
+    if j.get("rush"):
+        return 0
+    return sum(_need(x) for x in list(_JOBS.values()) if x.get("rush") and x.get("status") in ACTIVE and x["id"] not in _SPACE)
 
 
 def _claim_room(j: dict, s, need: float) -> None:
@@ -274,7 +281,7 @@ def _claim_room(j: dict, s, need: float) -> None:
             spoken = sum(v for k, v in _SPACE.items() if k != j["id"] and
                          (k in _COPYING or (not j.get("rush") and (_JOBS.get(k) or {}).get("rush"))))
             room = _room(s)
-            if need <= room - spoken:
+            if need <= room - spoken - _promised(j):
                 _COPYING.add(j["id"])
                 return
             if not told:

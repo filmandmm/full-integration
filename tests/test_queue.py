@@ -131,3 +131,12 @@ def test_a_locked_job_file_never_fails_a_film(q, monkeypatch):
     monkeypatch.setattr(jobs.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError()))
     jobs._upd(j, msg="still going")
     assert j["msg"] == "still going"
+
+
+def test_space_is_kept_for_films_asked_for_by_name(q, monkeypatch):
+    monkeypatch.setattr(jobs, "_room", lambda s: 30 * GB)
+    now = q("now", rush=True, status="downloading", files=[{"name": "a.mkv", "size": 20 * GB}])
+    other = q("other", candidates=[{"size": 15 * GB}])
+    assert not jobs._fits(other, 30 * GB)
+    now["status"] = "done"
+    assert jobs._fits(other, 30 * GB)

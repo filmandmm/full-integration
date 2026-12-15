@@ -123,3 +123,11 @@ def test_lean_prefers_a_good_smaller_copy():
     rem = {"title": "rem", "size": 31 * GB, "res": 1080, "source": "remux", "score": 7}
     assert [c["title"] for c in lean([big, enc, rem])] == ["rem", "enc", "big"]
     assert lean([big])[0] is big
+
+
+def test_a_locked_job_file_never_fails_a_film(q, monkeypatch):
+    j = q("a")
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    monkeypatch.setattr(jobs.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError()))
+    jobs._upd(j, msg="still going")
+    assert j["msg"] == "still going"

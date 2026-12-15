@@ -44,7 +44,12 @@ def _save() -> None:
     with _LOCK:
         tmp = FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(list(_JOBS.values()), indent=1, default=str), encoding="utf-8")
-        os.replace(tmp, FILE)
+        for wait in (0.05, 0.1, 0.2, 0.5, 1, 0):   # Windows refuses while anything else is reading the file
+            try:
+                os.replace(tmp, FILE)
+                return
+            except PermissionError:
+                time.sleep(wait)                   # still locked after that: the next update saves it, so never fail a film
 
 
 def _load() -> None:

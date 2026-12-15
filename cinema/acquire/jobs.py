@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 import uuid
+import shutil
 from pathlib import Path
 
 from ..config import PATHS
@@ -33,6 +34,8 @@ TB_MAX = 2                                      # at most 2 films downloading at
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
 _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> sort key (lowest goes first)
+_SPACE: dict[str, float] = {}                   # bytes each running film still has to write to your drive
+_COPYING: set[str] = set()                      # films being written right now: their space is spoken for
 YIELD_AFTER = 20 * 60                           # a film stuck in TorBox's own queue this long lets another one go
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 
@@ -148,7 +151,9 @@ def resume(job_id: str) -> bool:
 
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
-           max_gb: float | None = None, origin: str = "button", why: str = "") -> dict:
+           max_gb: float | None = None, origin: str = "button", why: str = "", upgrade: list[str] | None = None) -> dict:
+    """``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
+    replaced once the new one is complete on the drive."""
     with _LOCK:
         _load()
         for j in _JOBS.values():
@@ -157,6 +162,8 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
         j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
              "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": [],
              "max_gb": max_gb, "origin": origin, "why": why}
+        if upgrade:
+            j.update(upgrade=list(upgrade), rush=True)
         _JOBS[j["id"]] = j
         _save()
     threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
@@ -224,30 +231,89 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
             log(f"  TorBox cache check failed: {e}")
     if s.min_seeders:
         cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
-    return release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb)), report
+    return release.lean(release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb))), report
+
+
+# ------------------------------------------------------------------ room on the drive
+def _room(s) -> float:
+    """Bytes that can still be written before the drive reaches the space you want left free."""
+    try:
+        return shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free - s.min_free_gb * 1e9
+    except OSError:
+        return float("inf")
+
+
+def _need(j: dict) -> float:
+    if j["id"] in _SPACE:
+        return _SPACE[j["id"]]
+    if j.get("files"):
+        return sum(f.get("size") or 0 for f in release.pick_files(j["files"]))
+    c = j.get("chosen") if j.get("torbox_id") and j.get("chosen") else (j.get("candidates") or [{}])[0]
+    return c.get("size") or 0
+
+
+def _fits(j: dict, room: float) -> bool:
+    """Is there room for this film on top of every film already on its way?"""
+    return _need(j) <= room - sum(v for k, v in _SPACE.items() if k != j["id"])
+
+
+def _claim_room(j: dict, s, need: float) -> None:
+    """Wait until the film fits, then claim the space. Two films copying at once used to check the drive separately,
+    so both passed and together they went under the limit."""
+    told = False
+    with _TURN:
+        _SPACE[j["id"]] = need
+        while True:
+            if _stopped(j):
+                raise InterruptedError
+            spoken = sum(v for k, v in _SPACE.items() if k != j["id"] and
+                         (k in _COPYING or (not j.get("rush") and (_JOBS.get(k) or {}).get("rush"))))
+            room = _room(s)
+            if need <= room - spoken:
+                _COPYING.add(j["id"])
+                return
+            if not told:
+                told = True
+                _upd(j, msg=_no_room(s, need))
+            _TURN.wait(20)
+
+
+def _no_room(s, need: float) -> str:
+    free = _room(s) / 1e9 + s.min_free_gb
+    return (f"waiting for space: needs {need / 1e9:.0f} GB, the drive has {free:.0f} GB free and {s.min_free_gb:.0f} GB always stays free. "
+            "It starts by itself when there's room")
 
 
 def _take_turn(j: dict, back: bool = False) -> None:
     """Wait for one of the TB_MAX places. Films you asked for now go first, then ones you clicked, then autopilot;
     inside each group, ones TorBox already has, then oldest first. ``back`` = go behind everyone (it was stuck)."""
     if j.get("rush"):                # asked for by name, right now: never waits behind the line
+        with _TURN:
+            _SPACE.setdefault(j["id"], _need(j))
         return
+    s = load()
     c0 = (j.get("candidates") or [{}])[0]
     key = (bool(back), j.get("origin") == "autopilot", not c0.get("cached"), time.time() if back else j.get("created", 0), j["id"])
     with _TURN:
         if j["id"] in _HOLD:
             return
         _WAIT[j["id"]] = key
-        told = False
+        told = None
         try:
-            while not (len(_HOLD) < TB_MAX and min(_WAIT, key=_WAIT.get) == j["id"]):
+            while True:
+                room = _room(s)        # films that don't fit step aside, so smaller ones can fill the space that's left
+                able = [i for i in _WAIT if i in _JOBS and _fits(_JOBS[i], room)]
+                if len(_HOLD) < TB_MAX and able and min(able, key=_WAIT.get) == j["id"]:
+                    break
                 if _stopped(j):
                     raise InterruptedError
-                if not told:
-                    told = True
-                    _upd(j, msg=f"queued here: {TB_MAX} downloads run at a time")
+                why = "line" if j["id"] in able else "room"
+                if why != told:
+                    told = why
+                    _upd(j, msg=f"queued here: {TB_MAX} downloads run at a time" if why == "line" else _no_room(s, _need(j)))
                 _TURN.wait(5)
             _HOLD.add(j["id"])
+            _SPACE[j["id"]] = _need(j)
         finally:
             _WAIT.pop(j["id"], None)
             _TURN.notify_all()
@@ -308,6 +374,9 @@ def _run(job_id: str) -> None:
     except Exception as e:
         _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
     finally:
+        with _TURN:
+            _SPACE.pop(j["id"], None)
+            _COPYING.discard(j["id"])
         _end_turn(j)
 
 
@@ -329,7 +398,7 @@ def _pipeline(j: dict) -> None:
             if sec:
                 j["section"] = sec["id"]
                 hit = plex.find(sec["id"], film["tmdb"], film["imdb"], film["title"], film["year"])
-                if hit:
+                if hit and not j.get("upgrade"):
                     return _upd(j, status="in_plex", progress=1.0, msg=f"already in Plex: {hit['title']} ({hit.get('year')})")
         except Exception as e:
             _upd(j, msg=f"Plex check skipped: {e}")
@@ -342,6 +411,9 @@ def _pipeline(j: dict) -> None:
         _upd(j, sources=report, n_found=len(cands))
         if j.get("pick"):
             good = [c for c in good if c.get("hash") == j["pick"]] + [c for c in good if c.get("hash") != j["pick"]]
+        if j.get("upgrade"):
+            by = {release.norm(c["title"].removesuffix(".mkv")): c for c in reversed(good)}
+            good = [by[k] for k in (release.norm(t) for t in j["upgrade"]) if k in by]
         if not good:
             raise RuntimeError(f"no usable release found ({len(cands)} seen)")
         j["candidates"] = good[:8]
@@ -353,6 +425,9 @@ def _pipeline(j: dict) -> None:
         finally:
             _end_turn(j)
     if j["status"] == "downloading":
+        if not j.get("files"):
+            j["files"] = tb.info(j["torbox_id"]).get("files") or []
+        _claim_room(j, s, _to_write(j, s))
         if _COPY._value == 0:
             _upd(j, msg="waiting its turn: 2 films copy to your PC at a time")
         with _COPY:
@@ -502,6 +577,39 @@ def _torbox(j: dict, s, tb) -> None:
         # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
 
 
+def _dest(j: dict, s, f: dict) -> Path:
+    """Where the film's video goes. An upgrade lands beside the copy it replaces until it's complete."""
+    name = folder_name(j["title"], j.get("year"), j["tmdb"])
+    return Path(s.movies_dir) / name / (name + (".upgrade" if j.get("upgrade") else "") + os.path.splitext(f["name"])[1].lower())
+
+
+def _to_write(j: dict, s) -> float:
+    files = release.pick_files(j.get("files") or [], s.download_subtitles)
+    if not files:
+        return 0
+    d = _dest(j, s, files[0])
+    have = sum(x.stat().st_size for x in (d, d.with_name(d.name + ".part")) if x.exists())
+    return max(0, sum(f.get("size") or 0 for f in files) - have)
+
+
+def _swap_in(j: dict, new: Path, size: int | None) -> None:
+    """The better copy is complete: put it in the old one's place."""
+    if size and new.stat().st_size != size:
+        raise RuntimeError("the better copy arrived incomplete; the old one was kept")
+    final = new.with_name(new.name.replace(".upgrade", ""))
+    for attempt in range(30):
+        try:
+            os.replace(new, final)
+            break
+        except PermissionError:             # being watched right now: try again for half an hour
+            if attempt == 29:
+                raise RuntimeError("the old copy is in use, so it wasn't replaced; press retry after watching")
+            time.sleep(60)
+    for old in final.parent.iterdir():      # an old copy with another extension would show up as a second version
+        if old != final and old.stem == final.stem and old.suffix.lower() in release.VIDEO_EXT:
+            old.unlink()
+
+
 def _copy(j: dict, s, tb) -> None:
     if True:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
@@ -510,20 +618,12 @@ def _copy(j: dict, s, tb) -> None:
         name = folder_name(j["title"], j.get("year"), j["tmdb"])
         folder = Path(s.movies_dir) / name
         total = sum(f.get("size") or 0 for f in files) or 1
-        # never fill the drive: keep MIN_FREE_GB (default 50) free after this film lands
-        import shutil
-        have = sum((folder / (name + os.path.splitext(f["name"])[1].lower())).stat().st_size
-                   for f in files[:1] if (folder / (name + os.path.splitext(f["name"])[1].lower())).exists())
-        free = shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free
-        if free - (total - have) < s.min_free_gb * 1e9:
-            raise RuntimeError(f"not enough space: {free / 1e9:.0f} GB free, this film needs {total / 1e9:.0f} GB and "
-                               f"{s.min_free_gb:.0f} GB must stay free. Free some space, then press retry.")
         done_before = 0
         main_ext = os.path.splitext(files[0]["name"])[1].lower()
         for i, f in enumerate(files):
             ext = os.path.splitext(f["name"])[1].lower()
             if i == 0:
-                dest = folder / (name + ext)
+                dest = _dest(j, s, f)
             else:   # keep subtitle language hints: 'Movie (2014) {tmdb-1}.en.srt'
                 stem = os.path.splitext(os.path.basename(f.get("short_name") or f["name"]))[0]
                 lang = stem.rsplit(".", 1)[-1] if "." in stem and len(stem.rsplit(".", 1)[-1]) <= 12 else safe_name(stem)[:30]
@@ -538,9 +638,15 @@ def _copy(j: dict, s, tb) -> None:
             def prog(done, tot, base=base):
                 if time.time() - last_save[0] > 2:
                     last_save[0] = time.time()
+                    if j["id"] in _SPACE:          # what's written is already off the drive's free space
+                        _SPACE[j["id"]] = max(0, total - base - done)
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
             download(url, dest, progress=prog, should_stop=lambda: _stopped(j))
             done_before += f.get("size") or 0
+        with _TURN:
+            _SPACE.pop(j["id"], None)
+        if j.get("upgrade"):
+            _swap_in(j, _dest(j, s, files[0]), files[0].get("size"))
         _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, msg=f"saved to {folder}")
 
 

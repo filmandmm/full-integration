@@ -9,7 +9,8 @@ from cinema.acquire import jobs
 @pytest.fixture
 def q(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "FILE", tmp_path / "jobs.json")
-    for n, v in (("_JOBS", {}), ("_HOLD", set()), ("_WAIT", {}), ("_STOP", set()), ("_PAUSE", set())):
+    for n, v in (("_JOBS", {}), ("_HOLD", set()), ("_WAIT", {}), ("_STOP", set()), ("_PAUSE", set()),
+                 ("_SPACE", {}), ("_COPYING", set()), ("_room", lambda s: 1e15)):
         monkeypatch.setattr(jobs, n, v)
 
     def mk(i, **kw):
@@ -67,3 +68,58 @@ def test_free_slots_only_stops_our_idle_torrents(q):
             self.stopped.append(i)
     tb = TB(); jobs.free_slots(tb)
     assert tb.stopped == [2, 3]
+
+
+GB = 1e9
+
+
+def test_films_that_dont_fit_step_aside_and_start_when_there_is_room(q, monkeypatch):
+    room = [30 * GB]
+    monkeypatch.setattr(jobs, "_room", lambda s: room[0])
+    got = []
+
+    def go(i, gb, t):
+        j = q(i, candidates=[{"size": gb * GB}], created=t)
+        threading.Thread(target=lambda: (jobs._take_turn(j), got.append(i)), daemon=True).start()
+        time.sleep(0.2)
+    go("big", 60, 1); go("small", 20, 2); go("also", 15, 3)
+    assert got == ["small"]                      # 20 of 30 GB spoken for, so 15 more doesn't fit
+    room[0] = 200 * GB
+    with jobs._TURN:
+        jobs._TURN.notify_all()
+    time.sleep(0.3)
+    assert got == ["small", "big"]
+
+
+def test_two_copies_at_once_cannot_both_claim_the_same_space(q, monkeypatch):
+    monkeypatch.setattr(jobs, "_room", lambda s: 40 * GB)
+    got = []
+    S = type("S", (), {"min_free_gb": 50})()
+    for i in ("a", "b"):
+        j = q(i)
+        threading.Thread(target=lambda j=j: (jobs._claim_room(j, S, 30 * GB), got.append(j["id"])), daemon=True).start()
+        time.sleep(0.2)
+    assert got == ["a"]
+    with jobs._TURN:
+        jobs._COPYING.discard("a"); jobs._SPACE.pop("a"); jobs._TURN.notify_all()
+    time.sleep(0.2)
+    assert got == ["a", "b"]
+
+
+def test_upgrade_replaces_the_old_file_only_when_complete(tmp_path):
+    old, new = tmp_path / "F.mkv", tmp_path / "F.upgrade.mkv"
+    old.write_bytes(b"old"); new.write_bytes(b"better")
+    with pytest.raises(RuntimeError):
+        jobs._swap_in({}, new, 99)
+    assert old.read_bytes() == b"old"
+    jobs._swap_in({}, new, 6)
+    assert old.read_bytes() == b"better" and not new.exists()
+
+
+def test_lean_prefers_a_good_smaller_copy():
+    from cinema.acquire.release import lean
+    big = {"title": "big", "size": 60 * GB, "res": 2160, "source": "remux", "score": 9}
+    enc = {"title": "enc", "size": 11 * GB, "res": 2160, "source": "bluray", "score": 8}
+    rem = {"title": "rem", "size": 31 * GB, "res": 1080, "source": "remux", "score": 7}
+    assert [c["title"] for c in lean([big, enc, rem])] == ["rem", "enc", "big"]
+    assert lean([big])[0] is big

@@ -71,7 +71,7 @@ class Fake(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path.startswith("/stream/movie/"):   # torrentio
             return self._j({"streams": [
-                {"infoHash": HASH, "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe\n👤 25 💾 80.1 GB ⚙️ TorrentLeech"},
+                {"infoHash": HASH, "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe\n👤 25 💾 60.1 GB ⚙️ TorrentLeech"},
                 {"infoHash": "b" * 40, "title": "Interstellar.2014.1080p.BluRay.x264-YIFY\n👤 900 💾 2.1 GB ⚙️ YTS"}]})
         if u.path == "/v1/api/torrents/mylist":
             STATE["polls"] += 1
@@ -121,7 +121,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
     monkeypatch.setattr(jobs, "film_info", lambda tid, t="", y=None: {"tmdb": tid, "title": "Interstellar", "year": 2014, "imdb": "tt0816692", "alt": []})
     for k, v in {"TORBOX_API_KEY": "tb-key", "TORBOX_SEARCH": "0", "PLEX_URL": base, "PLEX_TOKEN": "plex-token",
-                 "PLEX_MOVIES_DIR": srv.movies, "ZILEAN_URL": "off", "TORRENTIO_URL": base, "SEEDPOOL_API_KEY": "",
+                 "PLEX_MOVIES_DIR": srv.movies, "ZILEAN_URL": "off", "TORRENTIO_URL": base, "KNABEN_URL": base + "/knaben", "SEEDPOOL_API_KEY": "",
                  "PROWLARR_API_KEY": ""}.items():
         monkeypatch.setenv(k, v)
     jobs._JOBS.clear()
@@ -129,8 +129,9 @@ def fake(tmp_path, monkeypatch):
     srv.shutdown()
 
 
-def test_pipeline_end_to_end(fake):
+def test_pipeline_end_to_end(fake, monkeypatch):
     from cinema.acquire import jobs
+    monkeypatch.setattr(jobs, "_room", lambda s: 1e15)
     j = jobs.submit(157336, "Interstellar", 2014)
     for _ in range(200):
         j = jobs.get(j["id"])

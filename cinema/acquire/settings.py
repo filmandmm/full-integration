@@ -54,7 +54,7 @@ class AcquireSettings:
     torrentio_url: str = field(default_factory=lambda: _s("TORRENTIO_URL", "https://torrentio.strem.fun").rstrip("/"))
     # --- Choice ---
     max_resolution: int = field(default_factory=lambda: int(_f("ACQUIRE_MAX_RESOLUTION", 2160)))
-    max_size_gb: float = field(default_factory=lambda: _f("ACQUIRE_MAX_SIZE_GB", 120))
+    max_size_gb: float = field(default_factory=lambda: _f("ACQUIRE_MAX_SIZE_GB", 70))
     min_seeders: int = field(default_factory=lambda: int(_f("ACQUIRE_MIN_SEEDERS", 1)))
     min_free_gb: float = field(default_factory=lambda: _f("MIN_FREE_GB", 50))        # always left free on the movies drive
     stall_hours: float = field(default_factory=lambda: _f("ACQUIRE_STALL_HOURS", 3))   # no progress this long = try another release

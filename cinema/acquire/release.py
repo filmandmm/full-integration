@@ -146,6 +146,32 @@ def rank(cands: list[dict], **kw) -> list[dict]:
     return out
 
 
+LEAN_GB = 42      # above this a film counts as a big one
+
+
+def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
+    """Keep very big files rare: when the best release is over ``limit`` GB and a smaller remux or 4K copy exists, the
+    smaller one goes first (remuxes, then the rest). The big ones stay behind it as fallbacks. Order is otherwise unchanged."""
+    ok = [c for c in ranked if c.get("score") != -math.inf]
+    if not ok or (ok[0].get("size") or 0) <= limit * 1e9:
+        return ranked
+    avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
+
+    def good(c):
+        gb, src = (c.get("size") or 0) / 1e9, c.get("source")
+        if not 0 < gb <= limit or not (c.get("seeders") is None or c["seeders"] or c.get("cached")):
+            return False
+        if src == "remux":
+            return (c.get("res") or 0) >= 1080
+        # a 4K encode counts too, but not a tiny one: a 4K label on 8 GB looks worse than a big 1080p remux
+        return src in ("bluray", "web-dl") and c.get("res") == 2160 and gb >= 10 and (c.get("group") or "").lower() not in avoid
+
+    small = [c for c in ok if good(c)]
+    small.sort(key=lambda c: c["source"] != "remux")
+    ids = {id(c) for c in small}
+    return small + [c for c in ranked if id(c) not in ids]
+
+
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:
     """From a finished torrent's file list choose the main video (largest non-sample) and its subtitles."""
     vids = [f for f in files if str(f.get("name", "")).lower().endswith(VIDEO_EXT) and "sample" not in str(f.get("name", "")).lower()]

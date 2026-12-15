@@ -303,7 +303,7 @@ class Handler(SimpleHTTPRequestHandler):
             j = jobs.get(str(body.get("id") or ""))
             if not j:
                 return self._json(404, {"error": "no such job"})
-            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"))
+            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"), upgrade=j.get("upgrade"))
             return self._json(202, {k: v for k, v in n.items() if k != "candidates"})
         if self.path == "/api/plex/cancel":
             from .acquire import jobs

@@ -455,9 +455,14 @@ details.panel summary { cursor: pointer; font-weight: 600; }
 [hidden] { display: none !important; }
 .tellmore { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
 .tellmore summary { font-weight: 600; cursor: pointer; }
-.tellrow { display: grid; grid-template-columns: 130px 1fr 48px; gap: 10px; align-items: center; margin: 6px 0; }
-.tellrow input { width: 100%; accent-color: var(--accent); }
-.tellrow input[data-unset] { opacity: .45; }
+.tellrow { margin: 14px 0; }
+.tellhead { display: flex; justify-content: space-between; align-items: baseline; font-size: 15px; margin-bottom: 4px; }
+.starpick { position: relative; width: 100%; max-width: 320px; cursor: pointer; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; border-radius: 8px; }
+.starpick svg { display: block; width: 100%; height: auto; pointer-events: none; }
+.starpick path { fill: rgba(255, 255, 255, .16); }
+.starpick .on { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--v)) 0 0); pointer-events: none; }
+.starpick .on path { fill: var(--accent); }
+.starpick:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .modetext b { color: var(--accent); }
 .inspired { margin: 4px 0 0; line-height: 1.45; border-left: 2px solid var(--accent); padding-left: 8px; }
 details.tier { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); margin-top: 12px; box-shadow: var(--shadow); }

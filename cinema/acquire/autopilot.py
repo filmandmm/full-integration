@@ -20,6 +20,7 @@ minimum free space left on the movies drive, at most N autopilot downloads at on
 from __future__ import annotations
 
 import json
+import os
 import math
 import shutil
 import threading
@@ -141,6 +142,20 @@ def _excluded_ids() -> set[int]:
     return out
 
 
+def _on_disk(m: dict, roots: dict) -> bool:
+    """False when every copy Plex lists sits on a drive this PC no longer has (a dead or unplugged external)."""
+    files = [p.get("file") or "" for x in m.get("Media", []) for p in x.get("Part", [])]
+    if os.name != "nt" or not files:
+        return True
+    for f in files:
+        drive = os.path.splitdrive(f)[0].upper()
+        if not (len(drive) == 2 and drive[1] == ":"):
+            return True                       # a network or container path: can't judge it from here
+        if roots.setdefault(drive, os.path.exists(drive + os.sep)):
+            return True
+    return False
+
+
 def library(force: bool = False) -> dict:
     """What's in the Plex movie libraries: TMDB/IMDb ids, title+year keys and the country/decade/genre mix."""
     if _T["lib"] and not force and time.time() - _T["lib_t"] < 1800:
@@ -151,9 +166,12 @@ def library(force: bool = False) -> dict:
     tm, keys, watched = set(), set(), set()
     countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
     n = 0
+    roots: dict[str, bool] = {}
     for sec in [x for x in plex.sections() if x["type"] == "movie"]:
         d = plex._get(f"/library/sections/{sec['id']}/all", type=1, includeGuids=1) or {}
         for m in (d.get("MediaContainer") or {}).get("Metadata", []):
+            if not _on_disk(m, roots):
+                continue
             n += 1
             for g in m.get("Guid", []):
                 gid = g.get("id", "")
@@ -239,7 +257,10 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     S = settings or st["settings"]
     lib = library()
     tried = {h["tmdb"] for h in st["history"]}
-    active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or j["status"] in ("done", "in_plex")}
+    # a finished job counts only while Plex still has the film (an hour's grace for the scan), so films lost with a
+    # removed drive can come back
+    active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or
+              (j["status"] in ("done", "in_plex") and (j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600))}
     skip = tried | active | _excluded_ids() | lib["tmdb"]
     cands = [f for f in _pool() if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and

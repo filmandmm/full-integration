@@ -3,8 +3,12 @@ from cinema import nextup
 
 def test_mode_follows_rating_against_your_average():
     assert nextup._mode(5.0, 3.4) == "loved"
-    assert nextup._mode(3.5, 3.4) == "mixed"
-    assert nextup._mode(3.0, 3.4) == "missed"      # a 3★ Erice means switch direction
+    assert nextup._mode(3.5, 3.4) == "liked"       # A Snake of June: more enjoyment than not
+    klute = {"overall": 3.5, "craft": 4, "acting": 4.5, "style": 4, "plot": 3, "score": 4, "t": "Klute", "at": 1.8e9}
+    assert nextup._mode(3.5, 3.4, klute) == "liked"
+    beehive = {"overall": 3.0, "craft": 4, "style": 2.5, "plot": 2, "score": 2.5}
+    assert nextup._mode(3.0, 3.4, beehive) == "mixed"
+    assert nextup._mode(2.5, 3.4) == "missed"
     assert nextup._mode(None, 3.4) == "unrated"
 
 

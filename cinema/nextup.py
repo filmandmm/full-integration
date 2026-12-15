@@ -415,23 +415,33 @@ def _aspect_bonus(last_id: int, cand_id: int, tell: dict) -> float:
 
 
 # ------------------------------------------------------------------------------------------ picks
-def _mode(rating: float | None, mean: float) -> str:
+def _landed(rating: float, tell: dict | None = None) -> float:
+    """How much you enjoyed it: your overall stars, moved up or down by how you scored its parts."""
+    parts = [float(v) for k, v in (tell or {}).items() if k in ASPECTS and k != "overall" and v is not None]
+    return rating if not parts else 0.7 * rating + 0.3 * sum(parts) / len(parts)
+
+
+def _mode(rating: float | None, mean: float, tell: dict | None = None) -> str:
+    """Your own scale, checked against what you said: Klute and A Snake of June at 3.5 were films you enjoyed, The
+    Spirit of the Beehive at 3 was middling. 3.5 and up is always at least "liked"; good sub-scores can lift a 3."""
     if rating is None:
         return "unrated"
-    if rating >= max(4.0, mean + 0.6):
+    if rating >= max(4.0, min(4.5, mean + 0.6)):
         return "loved"
-    if rating <= mean - 0.25:
-        return "missed"
-    return "mixed"
+    x = _landed(rating, tell)
+    if rating >= 3.5 or x >= 3.4:
+        return "liked"
+    return "mixed" if x >= 2.75 else "missed"
 
 
 MODE_TEXT = {
     "loved": "You loved it, so the closest matches come first, then inspired follow-ups, then a full change of direction.",
+    "liked": "You liked it, so we keep going: close matches first, leaning on the parts you rated highest, then inspired follow-ups, then a full change of direction.",
     "mixed": "It was middling for you, so inspired follow-ups lead, then a clear 180; close matches are last and limited to ones you're predicted to like a lot more.",
     "missed": "It didn't land for you, so a clear 180 leads and nothing is by the same director; close matches are last and only the ones predicted well above it.",
     "unrated": "You haven't rated it yet. Rate it in Tell me more and the order of these tiers follows how it landed.",
 }
-ORDER = {"loved": ["similar", "inspired", "flip"], "unrated": ["similar", "inspired", "flip"],
+ORDER = {"loved": ["similar", "inspired", "flip"], "liked": ["similar", "inspired", "flip"], "unrated": ["similar", "inspired", "flip"],
          "mixed": ["inspired", "flip", "similar"], "missed": ["flip", "inspired", "similar"]}
 TIERS = {"similar": "Close match", "flip": "Complete 180", "inspired": "Inspired picks"}
 DARK = ("dread", "melancholy", "grief_loss", "tragedy", "isolation", "alienation", "psychological_unease", "existential",
@@ -697,11 +707,11 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     pids = [int(i) for i in P["ids"]]
     K = np.nan_to_num(_registers(), nan=0.0)
     xk = register(last["id"]) or 0.0
-    far_dir = 1.0 if xk < 0.6 else -1.0
+    far_dir = 1.0 if xk < 1.0 else -1.0      # a 180 means more energy, unless the film was already fast
     tell = tell_get(last["id"]) or {}
     rating = tell.get("overall", last.get("rating"))
     mean = float(np.mean([r["r"] for r in emb["rated"].values() if r.get("r") is not None]) or 3.4)
-    mode = _mode(None if rating is None else float(rating), mean)
+    mode = _mode(None if rating is None else float(rating), mean, tell)
     last_dirs = set(X.get("dir") or [])
     smax = max(float(sims.max()), 1e-6)
     simn = sims / smax
@@ -855,7 +865,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
         used_types[con[0]] = used_types.get(con[0], 0) + 1
         out["inspired"].append(item(i, d, "inspired", [con[1]], con[3]))
     order = ORDER[mode]
-    if rut_state()["rut"]:   # rough patch: lead with the clear change of pace, keep close matches last
+    if rut_state()["rut"] and mode not in ("loved", "liked"):   # rough patch: lead with the clear change of pace, keep close matches last
         order = ["flip", "inspired", "similar"]
     items = [x for tier in order for x in out[tier]]
     _shown_add(last["id"], [x["id"] for x in items])

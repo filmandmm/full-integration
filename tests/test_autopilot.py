@@ -48,3 +48,13 @@ def test_same_director_is_spread_out_and_library_films_skipped(monkeypatch, tmp_
 def test_quality_floor(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path, [f(5, 3.0, "US", 2000, "x")])
     assert autopilot.plan(3) == []
+
+
+def test_films_on_a_removed_drive_do_not_count_as_in_plex(monkeypatch):
+    m = lambda *f: {"Media": [{"Part": [{"file": x} for x in f]}]}
+    monkeypatch.setattr(autopilot.os, "name", "nt")
+    monkeypatch.setattr(autopilot.os.path, "splitdrive", lambda p: (p[:2], p[2:]))
+    roots = {"D:": True, "E:": False}
+    assert autopilot._on_disk(m(r"D:\a.mkv"), roots)
+    assert not autopilot._on_disk(m(r"E:\a.mkv"), roots)
+    assert autopilot._on_disk(m(r"E:\a.mkv", r"D:\a.mkv"), roots)

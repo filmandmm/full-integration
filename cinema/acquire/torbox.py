@@ -84,7 +84,8 @@ class TorBox:
                                 params={"token": self.key, "torrent_id": torrent_id, "file_id": file_id, "redirect": "false"}))
 
     def control(self, torrent_id: int, operation: str) -> None:
-        """operation: pause | resume | reannounce | delete"""
+        """operation: stop_seeding | resume | reannounce | delete. There is no "pause": stop_seeding also stops an
+        unfinished download and frees its slot, and resume picks it up again."""
         self._ok(request("POST", f"{BASE}/torrents/controltorrent", headers=self.h,
                          json_body={"operation": operation, "torrent_id": torrent_id}))
 

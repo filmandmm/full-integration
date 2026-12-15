@@ -351,12 +351,37 @@
     rewatch: ["Rewatch a favourite", "films you've loved more than once"],
   };
   const tellVal = (N, k) => N.tell?.[k] ?? (k === "overall" ? N.last?.rating : null);
+  // five big stars you tap or swipe across: left half of a star = half, right half = whole
+  const STARP = "M12 1.8l3.1 6.5 7.1.9-5.2 4.9 1.3 7.1L12 17.7l-6.3 3.5L7 14.1 1.8 9.2l7.1-.9z";
+  const starRow = (k, label, v) => {
+    const five = `<svg viewBox="0 0 120 24" aria-hidden="true">${[0, 1, 2, 3, 4].map((i) => `<path transform="translate(${i * 24} 0)" d="${STARP}"/>`).join("")}</svg>`;
+    return `<div class="tellrow"><div class="tellhead"><span>${h(label)}</span><b class="mono" data-tellv="${k}">${v == null ? "not rated" : fmt(v, 1) + "★"}</b></div>
+      <div class="starpick" data-tell="${k}" data-v="${v ?? ""}" style="--v:${(v || 0) * 20}%" role="slider" tabindex="0" aria-label="${h(label)}" aria-valuemin="0.5" aria-valuemax="5" aria-valuenow="${v ?? 0}" aria-valuetext="${v == null ? "not rated" : v + " stars"}">${five}<span class="on">${five}</span></div></div>`;
+  };
+  function setStars(el, v) {
+    v = Math.max(0.5, Math.min(5, v)); if (String(v) === el.dataset.v) return;
+    el.dataset.v = v; el.style.setProperty("--v", v * 20 + "%"); el.setAttribute("aria-valuenow", v); el.setAttribute("aria-valuetext", v + " stars");
+    const b = document.querySelector(`[data-tellv="${el.dataset.tell}"]`); if (b) b.textContent = fmt(v, 1) + "★";
+    const id = S.nx?.last?.id; if (S.tellDraft?.id !== id) S.tellDraft = { id, a: {} }; S.tellDraft.a[el.dataset.tell] = v;   // survives a redraw
+    S.tellOpen = true;
+  }
+  const starAt = (el, x) => { const r = el.getBoundingClientRect(); return Math.ceil(((x - r.left) / r.width) * 10) / 2; };
+  let starDrag = null;
+  document.addEventListener("pointerdown", (ev) => { const el = ev.target.closest?.(".starpick"); if (el) { starDrag = { el, x: ev.clientX, moved: false }; } });
+  document.addEventListener("pointermove", (ev) => { if (!starDrag) return; if (!starDrag.moved && Math.abs(ev.clientX - starDrag.x) < 6) return; starDrag.moved = true; setStars(starDrag.el, starAt(starDrag.el, ev.clientX)); });
+  document.addEventListener("pointerup", (ev) => { if (!starDrag) return; setStars(starDrag.el, starAt(starDrag.el, ev.clientX)); starDrag = null; });
+  document.addEventListener("pointercancel", () => { starDrag = null; });   // it was a scroll, not a rating
+  document.addEventListener("keydown", (ev) => {
+    const el = ev.target.closest?.(".starpick"); if (!el) return;
+    const d = { ArrowRight: 0.5, ArrowUp: 0.5, ArrowLeft: -0.5, ArrowDown: -0.5 }[ev.key]; if (!d) return;
+    ev.preventDefault(); setStars(el, (Number(el.dataset.v) || 0) + d);
+  });
   function tellView(N) {
     const L = N.last; const A = N.aspects || {}; const open = S.tellOpen || (!N.tell || !Object.keys(N.tell).length) && false;
-    const row = (k) => { const v = tellVal(N, k); return `<label class="tellrow"><span>${h(A[k])}</span><input type="range" min="0.5" max="5" step="0.5" data-tell="${k}" value="${v ?? 3}" ${v == null ? 'data-unset="1"' : ""}><b class="mono" data-tellv="${k}">${v == null ? "–" : fmt(v, 1) + "★"}</b></label>`; };
+    const row = (k) => { const v = tellVal(N, k); return starRow(k, A[k], S.tellDraft?.id === L.id && S.tellDraft.a[k] != null ? S.tellDraft.a[k] : v); };
     const done = N.tell && Object.keys(N.tell).some((k) => A[k]);
     return `<details class="small tellmore" ${open ? "open" : ""}><summary>${done ? "How you felt about it (edit)" : "Tell me more: how did it land?"}</summary>
-      <p class="muted" style="margin:6px 0">Rate each part and the picks re-plan.</p>
+      <p class="muted" style="margin:6px 0">Tap or swipe the stars. The left half of a star gives you a half.</p>
       ${["overall", "craft", "acting", "style", "plot", "score"].map(row).join("")}
       <div class="row"><button class="btn primary" data-tellsave="${L.id}" data-tt="${h(L.t)}">Save and re-plan</button></div></details>`;
   }
@@ -396,7 +421,9 @@
     const groups = []; for (const it of N.items) { const g = (it.sec || "en") + ":" + it.lane; if (!groups.length || groups.at(-1)[0] !== g) groups.push([g, []]); groups.at(-1)[1].push(it); }
     const TT = Object.fromEntries(N.tiers || []);
     if (!S.tierOpen) S.tierOpen = Object.fromEntries(groups.map(([l]) => [l, true]));
-    const verdict = { loved: "You loved it. Close matches first.", mixed: "Middling for you, so we change direction.", missed: `It didn't land, so we change direction${L.dir?.[0] ? `, with nothing more by ${L.dir[0]}` : ""}.`, unrated: "Rate it and the order adapts." }[N.mode] || "";
+    const best = ["acting", "score", "style", "craft", "plot"].filter((k) => (N.tell?.[k] ?? 0) >= 4).sort((a, b) => N.tell[b] - N.tell[a])[0];
+    const bestW = { acting: "the acting", score: "the score", style: "its style", craft: "the craft", plot: "the story" }[best];
+    const verdict = { loved: "You loved it. Close matches first.", liked: `You liked it${bestW ? `, above all ${bestW}` : ""}. More in that direction first.`, mixed: "Middling for you, so we change direction.", missed: `It didn't land, so we change direction${L.dir?.[0] ? `, with nothing more by ${L.dir[0]}` : ""}.`, unrated: "Rate it and the order adapts." }[N.mode] || "";
     const sw = (L.sw || []).map(hex).filter(Boolean);
     const panel = S.heroPanel;
     let lastSec = null;
@@ -428,16 +455,15 @@
   document.addEventListener("toggle", (ev) => { const t = ev.target; if (t.matches?.("details.tier")) { S.tierOpen = S.tierOpen || {}; S.tierOpen[t.dataset.tier] = t.open; } }, true);
   document.addEventListener("input", (ev) => {
     if (ev.target.id === "lastq") { S.lastQ = ev.target.value; lastSearch(); }
-    if (ev.target.dataset?.tell) { const el = ev.target; delete el.dataset.unset; const b = document.querySelector(`[data-tellv="${el.dataset.tell}"]`); if (b) b.textContent = fmt(Number(el.value), 1) + "★"; }
   });
   document.addEventListener("click", async (ev) => {
     const el = ev.target.closest("[data-tellsave]"); if (!el) return;
     ev.stopPropagation(); const aspects = {};
-    document.querySelectorAll("[data-tell]").forEach((r) => { if (!r.dataset.unset) aspects[r.dataset.tell] = Number(r.value); });
-    if (!Object.keys(aspects).length) return toast("Move at least one slider");
+    document.querySelectorAll("[data-tell]").forEach((r) => { if (r.dataset.v) aspects[r.dataset.tell] = Number(r.dataset.v); });
+    if (!Object.keys(aspects).length) return toast("Tap at least one row of stars");
     el.disabled = true; el.textContent = "Re-planning…";
     try { const r = await fetch("api/next/tell", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: Number(el.dataset.tellsave), title: el.dataset.tt, aspects }) });
-      const d = await r.json(); if (!r.ok) { toast(d.error || "Couldn't save"); } else { S.nx = d; toast("Saved. Your next ten are re-planned."); loadTaste(); } }
+      const d = await r.json(); if (!r.ok) { toast(d.error || "Couldn't save"); } else { S.nx = d; S.tellDraft = null; toast("Saved. Your next ten are re-planned."); loadTaste(); } }
     catch { toast("Can't reach your PC"); }
     render();
   }, true);

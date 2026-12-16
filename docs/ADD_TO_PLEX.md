@@ -52,7 +52,7 @@ PROWLARR_INDEXER_IDS=     # blank = all indexers
 TORRENTIO_URL=https://torrentio.strem.fun   # public hash index; set to off to disable
 ZILEAN_URL=               # a Zilean instance (indexes Debrid Media Manager hashlists), if you run one
 ACQUIRE_MAX_RESOLUTION=2160
-ACQUIRE_MAX_SIZE_GB=70
+ACQUIRE_MAX_SIZE_GB=120
 ACQUIRE_MIN_SEEDERS=1
 TORBOX_DELETE_AFTER=0     # 1 = remove public torrents from TorBox once they're in Plex
 ```

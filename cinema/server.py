@@ -299,6 +299,9 @@ class Handler(SimpleHTTPRequestHandler):
             from .acquire import jobs
             f = jobs.pause if self.path.endswith("pause") else jobs.resume
             return self._json(200, {"ok": f(str(body.get("id") or ""))})
+        if self.path == "/api/plex/size":
+            from .acquire import jobs
+            return self._json(200, {"ok": jobs.answer_size(str(body.get("id") or ""), bool(body.get("big")))})
         if self.path == "/api/plex/reveal":
             from .acquire import jobs
             return self._json(200, jobs.reveal(str(body.get("id") or "")))

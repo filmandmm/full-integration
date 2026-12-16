@@ -150,6 +150,7 @@ def rank(cands: list[dict], **kw) -> list[dict]:
     return out
 
 
+ASK_GB = 50       # Cedric: ask before getting anything bigger than this
 LEAN_GB = 42      # above this a film counts as a big one
 
 

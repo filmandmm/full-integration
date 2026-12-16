@@ -186,3 +186,21 @@ def test_waiting_films_look_again_when_an_hdr_copy_exists(q, tmp_path):
     assert a["status"] == "queued" and "torbox_id" not in a and a["stalled_ids"] == [4]
     b = q("b", year=1990, candidates=[sdr]); jobs._repick(b, S)
     assert b["status"] == "adding"
+
+
+def test_over_50_gb_asks_first(q, monkeypatch):
+    big = {"title": "F.1990.2160p.UHD.BluRay.REMUX.DV.HDR-FraMeSToR", "size": 80 * GB, "res": 2160}
+    small = {"title": "F.1990.1080p.BluRay.REMUX-FraMeSToR", "size": 30 * GB, "res": 1080}
+    j = q("a", status="looking")
+    assert jobs._ask_first(j, [big, small]) and j["status"] == "asking"
+    assert j["ask"]["big"]["gb"] == 80 and j["ask"]["small"]["hdr"] is False
+    ran = []
+    monkeypatch.setattr(jobs, "_run", lambda i: ran.append(i))
+    assert jobs.answer_size("a", False)
+    assert j["candidates"] == [small] and j["status"] == "adding" and "small" not in j
+    assert not jobs.answer_size("a", True)                              # already answered
+    b = q("b", status="looking")
+    jobs._ask_first(b, [big, small]); jobs.answer_size("b", True)
+    assert b["candidates"][0] is big and b["big_ok"]
+    assert not jobs._ask_first(b, [big])                                # doesn't ask twice
+    assert not jobs._ask_first(q("c"), [{**big, "size": 49 * GB}])

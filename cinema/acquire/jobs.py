@@ -76,7 +76,7 @@ def _upd(j: dict, **kw) -> None:
 def list_jobs() -> list[dict]:
     with _LOCK:
         _load()
-        return sorted(({**{k: v for k, v in j.items() if k not in ("candidates", "trace")}, "where": where(j)} for j in _JOBS.values()),
+        return sorted(({**{k: v for k, v in j.items() if k not in ("candidates", "small", "trace")}, "where": where(j)} for j in _JOBS.values()),
                       key=lambda j: j.get("created", 0), reverse=True)
 
 
@@ -89,7 +89,7 @@ def get(job_id: str) -> dict | None:
 def cancel(job_id: str) -> bool:
     with _LOCK:
         j = _JOBS.get(job_id)
-        if not j or (j["status"] not in ACTIVE and j["status"] != "paused"):
+        if not j or (j["status"] not in ACTIVE and j["status"] not in ("paused", "asking")):
             return False
         _STOP.add(job_id)
         _upd(j, status="cancelled", msg="cancelled from the app")
@@ -162,6 +162,10 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
     with _LOCK:
         _load()
         for j in _JOBS.values():
+            if j["tmdb"] == tmdb_id and j["status"] == "asking" and not pick_hash:
+                return j
+            if j["tmdb"] == tmdb_id and j["status"] == "asking":
+                j.update(status="cancelled", msg="you picked a release yourself")
             if j["tmdb"] == tmdb_id and j["status"] in ACTIVE:
                 return j
         j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
@@ -173,6 +177,34 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
         _save()
     threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
     return j
+
+
+def answer_size(job_id: str, big: bool) -> bool:
+    """Your answer to "this one is over 50 GB, do you want it?": the big copy, or the best smaller one."""
+    with _LOCK:
+        j = _JOBS.get(job_id)
+        if not j or j["status"] != "asking" or not (big or j.get("small")):
+            return False
+        if big:
+            j["big_ok"] = True
+        else:
+            j["candidates"] = j["small"]
+        j.pop("small", None); j.pop("ask", None)
+        _upd(j, status="adding", hdr_checked=True, msg="you chose the " + ("big" if big else "smaller") + " copy")
+    threading.Thread(target=_run, args=(job_id,), daemon=True).start()
+    return True
+
+
+def _ask_first(j: dict, good: list[dict]) -> bool:
+    """Over 50 GB: park the film and ask, instead of filling the drive or quietly settling for a lesser copy."""
+    big = good[0]
+    if j.get("big_ok") or j.get("pick") or j.get("upgrade") or (big.get("size") or 0) <= release.ASK_GB * 1e9:
+        return False
+    small = [c for c in good if 0 < (c.get("size") or 0) <= release.ASK_GB * 1e9]
+    show = lambda c: {"title": c["title"], "gb": round(c["size"] / 1e9), "hdr": release.is_hdr(c), "res": c.get("res")}
+    _upd(j, status="asking", candidates=good[:8], small=small[:8], ask={"big": show(big), "small": show(small[0]) if small else None},
+         msg=f"the best copy is {big['size'] / 1e9:.0f} GB: do you want it?")
+    return True
 
 
 def resume_unfinished() -> int:
@@ -400,7 +432,7 @@ def _repick(j: dict, s) -> None:
     j["hdr_checked"] = True
     cands = j.get("candidates") or []
     cur = (j.get("chosen") if j.get("torbox_id") or j["status"] != "adding" else None) or (cands or [{}])[0]
-    best = (release.hdr_first([c for c in cands if (c.get("size") or 0) <= s.max_size_gb * 1e9]) or [{}])[0]
+    best = (release.hdr_first([c for c in cands if (c.get("size") or 0) <= release.ASK_GB * 1e9]) or [{}])[0]
     if not best or release.is_hdr(cur) or not release.is_hdr(best):
         return
     if j.get("files"):
@@ -451,6 +483,10 @@ def _pipeline(j: dict) -> None:
             good = [by[k] for k in (release.norm(t) for t in j["upgrade"]) if k in by]
         if not good:
             raise RuntimeError(f"no usable release found ({len(cands)} seen)")
+        if _ask_first(j, good):
+            return
+        if not (j.get("big_ok") or j.get("pick") or j.get("upgrade")):      # no big copy slips in as a fallback either
+            good = [c for c in good if (c.get("size") or 0) <= release.ASK_GB * 1e9]
         j["candidates"] = good[:8]
         _upd(j, status="adding")
     if j["status"] in ("adding", "torbox"):

@@ -71,7 +71,7 @@ class Fake(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path.startswith("/stream/movie/"):   # torrentio
             return self._j({"streams": [
-                {"infoHash": HASH, "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe\n👤 25 💾 60.1 GB ⚙️ TorrentLeech"},
+                {"infoHash": HASH, "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe\n👤 25 💾 45.1 GB ⚙️ TorrentLeech"},
                 {"infoHash": "b" * 40, "title": "Interstellar.2014.1080p.BluRay.x264-YIFY\n👤 900 💾 2.1 GB ⚙️ YTS"}]})
         if u.path == "/v1/api/torrents/mylist":
             STATE["polls"] += 1

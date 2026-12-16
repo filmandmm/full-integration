@@ -202,7 +202,7 @@
     const p = Math.round((j.progress || 0) * 100);
     return ({ queued: "Queued…", looking: "Finding release…", adding: "Sending to TorBox…", torbox: `TorBox ${p}%`,
       downloading: `To Plex ${p}%`, scanning: "Plex scanning…", done: "In Plex ✓", in_plex: "In Plex ✓",
-      failed: "Failed · retry", cancelled: "＋ Plex", paused: "Paused" })[j.status] || "＋ Plex";
+      failed: "Failed · retry", cancelled: "＋ Plex", paused: "Paused", asking: "Big file: choose" })[j.status] || "＋ Plex";
   }
   function plexBtn(id, t, y) {
     if (!S.server) return "";
@@ -210,11 +210,18 @@
     if (S.plex.lib?.has(id) && !(j && PLEX_ACTIVE.has(j.status))) return `<span class="plexbtn inlib" data-st="in_plex" title="Already in your Plex">In Plex ✓</span>`;
     return `<span class="plexbtn" role="button" tabindex="0" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}" data-st="${h(st)}" aria-label="Add ${h(t)} to Plex">${h(plexLabel(j))}</span>`;
   }
+  // over 50 GB: never fetched without asking
+  function sizeAsk(j) {
+    if (!j || j.status !== "asking" || !j.ask) return "";
+    const { big, small } = j.ask, d = (c) => `${c.gb} GB ${c.res === 2160 ? "4K" : c.res ? c.res + "p" : ""}${c.hdr ? " HDR" : ", no HDR"}`;
+    return `<div class="stack sizeask"><div class="small">The best copy is a big file. Which do you want?</div><div class="row"><button class="btn primary" data-sizebig="${h(j.id)}">${h(d(big))}</button>${small ? `<button class="btn" data-sizesmall="${h(j.id)}">${h(d(small))}</button>` : ""}<button class="btn ghost" data-plexcancel="${h(j.id)}">Skip it</button></div></div>`;
+  }
   function plexPanel(id, t, y) {
     if (!S.server) return "";
     const cfg = S.plex.cfg; const j = S.plex.by.get(id);
     const ch = j?.chosen; const busy = j && PLEX_ACTIVE.has(j.status);
     const setup = cfg && !cfg.ready ? `<p class="small muted" style="margin:0">Not set up yet: add ${h(cfg.missing.join(", "))} to <span class="mono">.env</span> on your PC (see docs/ADD_TO_PLEX.md).</p>` : "";
+    if (j?.status === "asking") return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>${sizeAsk(j)}<div data-plexlist></div></div>`;
     return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>
       <div class="row">${busy ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : `<button class="btn primary" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}">${j && (j.status === "done" || j.status === "in_plex") ? "In Plex ✓" : "Add to Plex"}</button>`}
       <button class="btn ghost" data-plexrel="${id}">Choose release</button></div>
@@ -234,7 +241,7 @@
         const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = d.jobs;
         const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
-        const n = d.jobs.filter((j) => PLEX_ACTIVE.has(j.status)).length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
+        const n = d.jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
     } catch { /* PC unreachable: try again later */ }
     const active = [...S.plex.by.values()].some((j) => PLEX_ACTIVE.has(j.status));
@@ -252,6 +259,7 @@
     const j = S.plex.by.get(id);
     if (j && (j.status === "done" || j.status === "in_plex") && !hash) return toast("Already in Plex");
     if (j && PLEX_ACTIVE.has(j.status)) return toast("Already on its way");
+    if (j && j.status === "asking" && !hash) return go("downloads");
     try {
       const r = await fetch("api/plex/add", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: id, title: t, year: y, hash }) });
       const d = await r.json();
@@ -1126,15 +1134,15 @@
     if (!S.server) return head + `<div class="empty">Open the app from your PC or over Tailscale to see downloads.</div>`;
     const js = [...(S.plex.all || [])];
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
-    const stage = (j) => j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused" })[j.status] || j.status;
+    const stage = (j) => j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
     const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = (j.log || []).at(-1) || "";
       return `<article class="dl" data-st="${h(j.status)}"><div class="dl-top"><b>${h(j.title || "")}</b>${j.year ? ` <span class="muted">${h(j.year)}</span>` : ""}<span class="dl-st">${h(stage(j))}${busy ? ` · ${p}%` : ""}</span></div>
         <div class="dl-bar"><i style="width:${j.status === "done" || j.status === "in_plex" ? 100 : p}%"></i></div>
         ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last ? `<div class="small muted">${h(last.slice(9))}</div>` : ""}
         ${j.where ? `<div class="small dl-path">${h(j.where)}</div>` : ""}
-        <div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
-    const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused";
-    const act = js.filter(live), rest = js.filter((j) => !live(j));
+        ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
+    const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused" || j.status === "asking";
+    const act = js.filter(live).sort((a, b) => (b.status === "asking") - (a.status === "asking")), rest = js.filter((j) => !live(j));
     return head + (act.length ? `<h2 class="sec-h">On the way (${act.length})</h2>${act.map(row).join("")}` : "") + (rest.length ? `<h2 class="sec-h">Finished</h2>${rest.slice(0, 30).map(row).join("")}` : "");
   };
   V.health = () => {
@@ -1280,13 +1288,14 @@
   }
 
   document.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-reveal],[data-retry],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
+    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-sizebig],[data-sizesmall],[data-reveal],[data-retry],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
     if (!el) return;
     if (el.dataset.plex) { ev.preventDefault(); ev.stopPropagation(); return plexAdd(Number(el.dataset.plex), el.dataset.pt, el.dataset.py); }
     if (el.dataset.plexrel) return plexReleases(Number(el.dataset.plexrel));
     if (el.dataset.reveal) { try { const r = await fetch("api/plex/reveal", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.reveal }) }); const d = await r.json(); toast(d.ok ? "Opened on your PC" : d.error); } catch { toast("Couldn't reach your PC"); } return; }
     if (el.dataset.pause || el.dataset.resume) { const op = el.dataset.pause ? "pause" : "resume"; try { await fetch("api/plex/" + op, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.pause || el.dataset.resume }) }); toast(op === "pause" ? "Paused" : "Resumed"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }
     if (el.dataset.retry) { try { await fetch("api/plex/retry", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.retry }) }); toast("Trying again"); } catch { /* offline */ } return refreshPlex(); }
+    if (el.dataset.sizebig || el.dataset.sizesmall) { try { await fetch("api/plex/size", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.sizebig || el.dataset.sizesmall, big: !!el.dataset.sizebig }) }); toast("Got it"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }
     if (el.dataset.plexcancel) { try { await fetch("api/plex/cancel", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.plexcancel }) }); } catch { /* offline */ } return refreshPlex(); }
     if (el.dataset.plexpick !== undefined) { const sh2 = el.closest(".sheet"); if (!el.dataset.plexpick) return; return plexAdd(Number(sh2.dataset.id), sh2.dataset.title, sh2.dataset.year, el.dataset.plexpick); }
     if (el.dataset.tab) { if (el.dataset.tasteGo) { S.taste = el.dataset.tasteGo; S.fm = el.dataset.tasteGo; } return go(el.dataset.tab); }

@@ -239,12 +239,14 @@ def resume_unfinished() -> int:
 
 # ------------------------------------------------------------------ the pipeline
 _CAT: dict = {}
+_CAT_LOCK = threading.Lock()
 
 
 def _catalog() -> dict:
-    if not _CAT:
-        from ..catalog import load_catalog
-        _CAT.update(load_catalog())
+    with _CAT_LOCK:            # 20 films starting together each loaded it, which ran the app out of memory
+        if not _CAT:
+            from ..catalog import load_catalog
+            _CAT.update(load_catalog())
     return _CAT
 
 
@@ -344,8 +346,9 @@ def _claim_room(j: dict, s, need: float) -> None:
 
 def _no_room(s, need: float) -> str:
     free = _room(s) / 1e9 + s.min_free_gb
-    return (f"waiting for space: needs {need / 1e9:.0f} GB, the drive has {free:.0f} GB free and {s.min_free_gb:.0f} GB always stays free. "
-            "It starts by itself when there's room")
+    ahead = need <= _room(s)          # it would fit, but films ahead of it have claimed that space
+    return (f"waiting for space: needs {need / 1e9:.0f} GB, the drive has {free:.0f} GB free and {s.min_free_gb:.0f} GB always stays free"
+            + (", and films ahead of it need the rest" if ahead else "") + ". It starts by itself when there's room")
 
 
 def _take_turn(j: dict, back: bool = False) -> None:

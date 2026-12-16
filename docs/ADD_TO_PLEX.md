@@ -109,3 +109,9 @@ Some releases are never picked: cams and telesyncs, 3D, samples and extras, TV e
 - Prowlarr TorrentLeech definition: https://github.com/Prowlarr/Indexers/blob/master/definitions/v11/torrentleech.yml
 - Plex naming: https://support.plex.tv/articles/naming-and-organizing-your-movie-media-files/
 - Plex partial scan: `GET /library/sections/{id}/refresh?path=…` (https://forums.plex.tv/t/how-to-use-the-new-api-path-parameter/624501)
+
+## Watching while films download
+
+Copying to your PC stops by itself while a big film (20 GB or more, or 25 Mbps and up) plays in Plex, because both use
+the same hard drive. It carries on from where it was once nothing big has played for 15 minutes. Pausing the film counts
+as stopped. TorBox's own downloads keep going, since they don't touch your PC.

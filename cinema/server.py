@@ -330,7 +330,8 @@ class Handler(SimpleHTTPRequestHandler):
 def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer((host, port), Handler)
     try:
-        from .acquire import jobs
+        from .acquire import jobs, watching
+        watching.start()        # no copying while a big film plays in Plex
         n = jobs.resume_unfinished()
         if n:
             print(f"Resuming {n} unfinished Add to Plex job(s)")

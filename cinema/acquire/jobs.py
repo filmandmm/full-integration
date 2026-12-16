@@ -17,7 +17,7 @@ import shutil
 from pathlib import Path
 
 from ..config import PATHS
-from . import release, sources
+from . import release, sources, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, safe_name
 from .settings import AcquireSettings, load
@@ -681,6 +681,18 @@ def _swap_in(j: dict, new: Path, size: int | None) -> None:
             old.unlink()
 
 
+def _wait_for_film(j: dict) -> None:
+    """Hold this copy while a big film plays in Plex, and for 15 minutes after. What's already copied is kept."""
+    told = ""
+    while t := watching.holding():
+        if _stopped(j):
+            raise InterruptedError
+        if t != told:
+            told = t
+            _upd(j, msg=f"on hold while {t} plays in Plex: carries on {watching.IDLE // 60} minutes after it stops")
+        time.sleep(2)
+
+
 def _copy(j: dict, s, tb) -> None:
     if True:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
@@ -711,7 +723,16 @@ def _copy(j: dict, s, tb) -> None:
                     if j["id"] in _SPACE:          # what's written is already off the drive's free space
                         _SPACE[j["id"]] = max(0, total - base - done)
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
-            fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog, should_stop=lambda: _stopped(j))
+            while True:
+                _wait_for_film(j)
+                _upd(j, msg="copying to your PC")
+                try:
+                    fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
+                          should_stop=lambda: _stopped(j) or bool(watching.holding()))
+                    break
+                except InterruptedError:
+                    if _stopped(j):
+                        raise                      # you paused or stopped it; otherwise a film started: wait, then carry on
             done_before += f.get("size") or 0
         with _TURN:
             _SPACE.pop(j["id"], None)

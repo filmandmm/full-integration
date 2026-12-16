@@ -19,7 +19,7 @@ from pathlib import Path
 from ..config import PATHS
 from . import release, sources, watching
 from .http import HTTPError, fetch, request
-from .plex import Plex, folder_name, plex_path, safe_name
+from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
 from .torbox import TorBox
 
@@ -43,7 +43,11 @@ ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 def _save() -> None:
     with _LOCK:
         tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(list(_JOBS.values()), indent=1, default=str), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(list(_JOBS.values()), indent=1, default=str))
+            f.flush()
+            os.fsync(f.fileno())                   # a PC crash once left this file full of blanks: be sure it's on the disk
+        _backup()
         for wait in (0.05, 0.1, 0.2, 0.5, 1, 0):   # Windows refuses while anything else is reading the file
             try:
                 os.replace(tmp, FILE)
@@ -52,14 +56,30 @@ def _save() -> None:
                 time.sleep(wait)                   # still locked after that: the next update saves it, so never fail a film
 
 
-def _load() -> None:
-    if _JOBS or not FILE.exists():
-        return
+def _backup(every: float = 300) -> None:
+    """Keep a copy of the last good list, at most 5 minutes old."""
+    bak = FILE.with_suffix(".backup")
     try:
-        for j in json.loads(FILE.read_text(encoding="utf-8")):
-            _JOBS[j["id"]] = j
-    except Exception:
+        if FILE.exists() and (not bak.exists() or time.time() - bak.stat().st_mtime > every):
+            json.loads(FILE.read_text(encoding="utf-8"))
+            part = bak.with_suffix(".backup-new")
+            with open(part, "wb") as f:
+                f.write(FILE.read_bytes()); f.flush(); os.fsync(f.fileno())
+            os.replace(part, bak)
+    except (OSError, ValueError):
         pass
+
+
+def _load() -> None:
+    if _JOBS:
+        return
+    for p in (FILE, FILE.with_suffix(".backup")):
+        try:
+            for j in json.loads(p.read_text(encoding="utf-8")):
+                _JOBS[j["id"]] = j
+            return
+        except (OSError, ValueError):
+            continue                               # missing, or damaged by a crash: use the backup
 
 
 def _upd(j: dict, **kw) -> None:
@@ -101,7 +121,7 @@ def where(j: dict) -> str:
     if j.get("folder"):
         return j["folder"]
     try:
-        return str(Path(load().movies_dir) / folder_name(j.get("title") or "", j.get("year"), j["tmdb"]))
+        return str(Path(load().movies_dir) / folder_name(j.get("title") or "", j.get("year")))
     except Exception:
         return ""
 
@@ -645,13 +665,18 @@ def _torbox(j: dict, s, tb) -> None:
                     raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
                 time.sleep(15 if p < 0.98 else 5)
             _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
-        # 4. download into <movies>/<Title (Year) {tmdb-id}>/ ---------------------------------------
+        # 4. download into <movies>/<Title (Year)>/ ---------------------------------------
 
 
 def _dest(j: dict, s, f: dict) -> Path:
     """Where the film's video goes. An upgrade lands beside the copy it replaces until it's complete."""
-    name = folder_name(j["title"], j.get("year"), j["tmdb"])
-    return Path(s.movies_dir) / name / (name + (".upgrade" if j.get("upgrade") else "") + os.path.splitext(f["name"])[1].lower())
+    return Path(s.movies_dir) / folder_name(j["title"], j.get("year")) / (
+        _name(j, f) + (".upgrade" if j.get("upgrade") else "") + os.path.splitext(f["name"])[1].lower())
+
+
+def _name(j: dict, f: dict) -> str:
+    """The file keeps its release name, so you can see which copy you got."""
+    return release_name((j.get("chosen") or {}).get("title") or "", f.get("short_name") or f["name"], f["name"].split("/")[0])
 
 
 def _to_write(j: dict, s) -> float:
@@ -676,9 +701,23 @@ def _swap_in(j: dict, new: Path, size: int | None) -> None:
             if attempt == 29:
                 raise RuntimeError("the old copy is in use, so it wasn't replaced; press retry after watching")
             time.sleep(60)
-    for old in final.parent.iterdir():      # an old copy with another extension would show up as a second version
-        if old != final and old.stem == final.stem and old.suffix.lower() in release.VIDEO_EXT:
+    for old in final.parent.iterdir():      # the copy it replaces, which has another name
+        if old != final and (old.stem == final.stem or old.name in j.get("replaces", [])) and old.suffix.lower() in release.VIDEO_EXT:
             old.unlink()
+
+
+def _right_film(j: dict, plex, sec: str, video: Path, s, looks: int = 24) -> None:
+    """Plex recognises a film by its name and year. Make sure it's the one you asked for, and correct it if it isn't."""
+    want = f"tmdb://{j['tmdb']}"
+    path = plex_path(str(video.parent), s.movies_dir, s.plex_path_as_seen_by_plex) + ("/" + video.name)
+    for _ in range(looks):
+        m = plex.by_file(sec, path)
+        if m and m["ids"]:
+            if want not in m["ids"]:
+                name = plex.fix_match(m["key"], j["tmdb"])
+                _upd(j, msg=f"Plex took it for {m['title']} ({m['year']}): " + (f"corrected to {name}" if name else "couldn't correct it"))
+            return
+        time.sleep(5)
 
 
 def _wait_for_film(j: dict) -> None:
@@ -698,8 +737,10 @@ def _copy(j: dict, s, tb) -> None:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
         if not files:
             raise RuntimeError("the torrent has no video file")
-        name = folder_name(j["title"], j.get("year"), j["tmdb"])
-        folder = Path(s.movies_dir) / name
+        name = _name(j, files[0])
+        folder = _dest(j, s, files[0]).parent
+        if j.get("upgrade") and "replaces" not in j and folder.is_dir():
+            j["replaces"] = [x.name for x in folder.iterdir() if x.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in x.name]
         total = sum(f.get("size") or 0 for f in files) or 1
         done_before = 0
         main_ext = os.path.splitext(files[0]["name"])[1].lower()
@@ -707,7 +748,7 @@ def _copy(j: dict, s, tb) -> None:
             ext = os.path.splitext(f["name"])[1].lower()
             if i == 0:
                 dest = _dest(j, s, f)
-            else:   # keep subtitle language hints: 'Movie (2014) {tmdb-1}.en.srt'
+            else:   # keep subtitle language hints: 'Movie.2014.1080p-GROUP.en.srt'
                 stem = os.path.splitext(os.path.basename(f.get("short_name") or f["name"]))[0]
                 lang = stem.rsplit(".", 1)[-1] if "." in stem and len(stem.rsplit(".", 1)[-1]) <= 12 else safe_name(stem)[:30]
                 dest = folder / f"{name}.{lang}{ext}"
@@ -738,7 +779,7 @@ def _copy(j: dict, s, tb) -> None:
             _SPACE.pop(j["id"], None)
         if j.get("upgrade"):
             _swap_in(j, _dest(j, s, files[0]), files[0].get("size"))
-        _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, msg=f"saved to {folder}")
+        _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, video=name + main_ext, msg=f"saved to {folder}")
 
 
 def _finish(j: dict, s, tb, plex) -> None:
@@ -755,12 +796,18 @@ def _finish(j: dict, s, tb, plex) -> None:
         if sec:
             plex.scan(sec, plex_path(j["folder"], s.movies_dir, s.plex_path_as_seen_by_plex))
             _upd(j, msg="Plex is scanning the folder")
+            try:
+                if j.get("video"):
+                    _right_film(j, plex, sec, Path(j["folder"]) / j["video"], s)
+            except Exception as e:
+                _upd(j, msg=f"couldn't check Plex's match: {e}")
         else:
             _upd(j, msg="couldn't tell which Plex library holds that folder; set PLEX_SECTION_ID")
         if s.english_subs:
             from . import subtitles
             try:
-                video = subtitles.main_video(Path(j["folder"]))
+                video = Path(j["folder"]) / (j.get("video") or "")
+                video = video if video.is_file() else subtitles.main_video(Path(j["folder"]))
                 if video:
                     film = {"tmdb": j["tmdb"], "imdb": j.get("imdb"), "title": j["title"], "year": j.get("year")}
                     note = subtitles.ensure_english(s, plex, sec, film, video, (j.get("chosen") or {}).get("title", ""),

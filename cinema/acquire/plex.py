@@ -54,6 +54,25 @@ class Plex:
                 return {"title": m.get("title"), "year": m.get("year"), "key": m.get("ratingKey")}
         return None
 
+    def by_file(self, section: str, path: str) -> dict | None:
+        """The library item that holds this exact file, with its external ids."""
+        d = self._get(f"/library/sections/{section}/all", type=1, includeGuids=1) or {}
+        want = self._norm(path)
+        for m in (d.get("MediaContainer") or {}).get("Metadata", []):
+            if any(self._norm(p.get("file")) == want for x in m.get("Media", []) for p in x.get("Part", [])):
+                return {"key": m.get("ratingKey"), "title": m.get("title"), "year": m.get("year"),
+                        "ids": {g.get("id") for g in m.get("Guid", [])}}
+        return None
+
+    def fix_match(self, key: str, tmdb_id: int) -> str | None:
+        """Match an item to one exact film. Plex's matcher takes 'tmdb-123' as a title."""
+        d = self._get(f"/library/metadata/{key}/matches", manual=1, title=f"tmdb-{tmdb_id}", agent="tv.plex.agents.movie") or {}
+        hit = next(iter((d.get("MediaContainer") or {}).get("SearchResult", [])), None)
+        if not hit:
+            return None
+        request("PUT", f"{self.url}/library/metadata/{key}/match", params={"guid": hit["guid"], "name": hit.get("name") or ""}, headers=self.h)
+        return hit.get("name")
+
     def scan(self, section: str, folder: str) -> None:
         request("GET", f"{self.url}/library/sections/{section}/refresh", params={"path": folder}, headers=self.h)
 
@@ -64,10 +83,27 @@ def safe_name(s: str) -> str:
     return re.sub(r"\s+", " ", s)[:150] or "Untitled"
 
 
-def folder_name(title: str, year: int | None, tmdb_id: int | None) -> str:
-    """Plex's recommended layout, with a TMDB hint so the match is exact: 'Interstellar (2014) {tmdb-157336}'."""
-    base = safe_name(title) + (f" ({year})" if year else "")
-    return base + (f" {{tmdb-{tmdb_id}}}" if tmdb_id else "")
+def folder_name(title: str, year: int | None) -> str:
+    """'Interstellar (2014)': what Plex reads to recognise the film."""
+    return safe_name(title) + (f" ({year})" if year else "")
+
+
+_EXT = re.compile(r"\.(mkv|mp4|avi|m4v|ts|m2ts|mov|wmv)$", re.I)
+_QUALITY = re.compile(r"(?i)2160p|1080[pi]|720p|576p|480p|uhd|blu-?ray|web-?(dl|rip)|remux|dvd|bdrip")
+
+
+def release_name(title: str, file: str, torrent: str = "") -> str:
+    """The release's own name, so the file shows which copy you got. Trackers list the fullest name ('... HDR10+ ...-cinepth'),
+    but some sites shorten it or add other languages; then the name inside the torrent is used."""
+    clean = lambda x: safe_name(_EXT.sub("", re.split(r"[\\/]", x or "")[-1]))
+    file, torrent = clean(file), clean(torrent)
+    own = file if _QUALITY.search(file) else torrent if _QUALITY.search(torrent) else file or torrent
+    title = _EXT.sub("", (title or "").strip())
+    group = re.search(r"-([A-Za-z0-9]+)$", title)
+    readable = " / " not in title and all(ord(ch) < 0x250 for ch in title) and _QUALITY.search(title)
+    if readable and (not _QUALITY.search(own) or group and group.group(1).lower() in (file + " " + torrent).lower()):
+        return safe_name(title)
+    return own if own != "Untitled" else safe_name(title)
 
 
 def plex_path(local_folder: str, movies_dir: str, plex_movies_dir: str) -> str:
@@ -79,4 +115,4 @@ def plex_path(local_folder: str, movies_dir: str, plex_movies_dir: str) -> str:
     return plex_movies_dir.rstrip("\\/") + sep + rel.replace("\\", sep).replace("/", sep)
 
 
-__all__ = ["Plex", "folder_name", "safe_name", "plex_path", "ntpath"]
+__all__ = ["Plex", "folder_name", "release_name", "safe_name", "plex_path", "ntpath"]

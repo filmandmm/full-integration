@@ -11,9 +11,10 @@ panel at the top of every film sheet. When you press it, the app does the rest o
    - Otherwise TorBox downloads it first.
    - If TorBox refuses a release, the next-best one is tried.
 5. **Downloads the film to your Plex folder** as soon as TorBox is done. For example:
-   `D:\Movies\Interstellar (2014) {tmdb-157336}\Interstellar (2014) {tmdb-157336}.mkv`
+   `D:\Movies\Interstellar (2014)\Interstellar 2014 UHD BluRay 2160p DTS-HD MA 5 1 HEVC REMUX-FraMeSToR.mkv`
    - English and other subtitle files come along.
-   - The `{tmdb-…}` tag is Plex's own naming hint, so Plex always matches the right film.
+   - The file keeps its release name, so you can see which copy you got.
+   - After the scan the app checks that Plex recognised the right film, and corrects it if not.
    - The file is written as `.part` and renamed only when complete.
    - An interrupted download resumes.
 6. **Tells Plex to scan that one folder.** The film shows up within seconds.

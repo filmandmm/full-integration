@@ -116,6 +116,30 @@ def test_upgrade_replaces_the_old_file_only_when_complete(tmp_path):
     assert old.read_bytes() == b"better" and not new.exists()
 
 
+def test_upgrade_with_another_name_removes_only_the_copy_it_replaces(tmp_path):
+    for n in ("F.1080p-OLD.mkv", "F.2160p-MINE.mkv"):
+        (tmp_path / n).write_bytes(b"x")
+    new = tmp_path / "F.2160p-NEW.upgrade.mkv"; new.write_bytes(b"better")
+    jobs._swap_in({"replaces": ["F.1080p-OLD.mkv"]}, new, 6)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["F.2160p-MINE.mkv", "F.2160p-NEW.mkv"]
+
+
+def test_queue_survives_a_damaged_file(q):
+    q("a"); jobs._save(); jobs._save()
+    jobs.FILE.write_bytes(bytes(500))              # what the PC crash left behind
+    jobs._JOBS.clear(); jobs._load()
+    assert list(jobs._JOBS) == ["a"]
+
+
+def test_release_names():
+    from cinema.acquire.plex import release_name as r
+    f = "The.Devils.Directors.Cut.1971.2160p.AMZN.WEB-DL.DDP2.0.HDR.H.265-cinepth.mkv"
+    assert r("The Devils 1971 Directors Cut  2160p AMZN WEB-DL DDP2 0 HDR10+ H 265-cinepth", f) == \
+        "The Devils 1971 Directors Cut 2160p AMZN WEB-DL DDP2 0 HDR10+ H 265-cinepth"
+    assert r("Отчаянный / Desperado (1995) UHD BDRemux 2160p", "Desperado.1995.2160p.REMUX-X.mkv") == "Desperado.1995.2160p.REMUX-X"
+    assert r("The Message 1976 1080p BluRay", "a/movie.mkv", "The.Message.1976.1080p-[YTS.MX]") == "The.Message.1976.1080p-[YTS.MX]"
+
+
 def test_lean_prefers_a_good_smaller_copy():
     from cinema.acquire.release import lean
     big = {"title": "big", "size": 60 * GB, "res": 2160, "source": "remux", "score": 9}

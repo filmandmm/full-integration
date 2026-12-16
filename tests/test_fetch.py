@@ -85,3 +85,13 @@ def test_stop_keeps_the_partial_file(srv, tmp_path):
     with pytest.raises(InterruptedError):
         http.fetch(lambda: srv["url"] + "/x", tmp_path / "f.mkv", should_stop=stop, connections=2, piece=P)
     assert (tmp_path / "f.mkv.part").exists() and not (tmp_path / "f.mkv").exists()
+
+
+def test_damaged_list_keeps_the_written_pieces(srv, tmp_path):
+    dest = tmp_path / "f.mkv"
+    part = bytearray(DATA); part[2 * P:3 * P] = bytes(P)          # piece 2 never reached the disk
+    (tmp_path / "f.mkv.part").write_bytes(part)
+    (tmp_path / "f.mkv.part.json").write_bytes(bytes(300))
+    http.fetch(lambda: srv["url"] + "/f", dest, piece=P)
+    assert dest.read_bytes() == DATA
+    assert sorted(x for x in srv["asked"] if x) == [2 * P]

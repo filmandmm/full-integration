@@ -142,9 +142,11 @@ def test_pipeline_end_to_end(fake, monkeypatch):
     assert j["chosen"]["group"] == "FraMeSToRe" and j["chosen"]["cached"]
     assert HASH in STATE["added"][0]
     from pathlib import Path
-    folder = Path(fake.movies) / "Interstellar (2014) {tmdb-157336}"
-    assert (folder / "Interstellar (2014) {tmdb-157336}.mkv").read_bytes() == VIDEO
-    assert (folder / "Interstellar (2014) {tmdb-157336}.en.srt").exists()
+    folder = Path(fake.movies) / "Interstellar (2014)"
+    vid = next(folder.glob("*.mkv"))
+    assert vid.read_bytes() == VIDEO
+    assert "FraMeSToRe" in vid.name and "tmdb" not in vid.name
+    assert (folder / (vid.stem + ".en.srt")).exists()
     assert STATE["scanned"] == [str(folder)]
     assert not list(folder.glob("*.part"))
 

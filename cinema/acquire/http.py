@@ -124,6 +124,17 @@ CONNECTIONS = 16          # one connection to TorBox swings between 2 and 16 MB/
 PIECE = 32 << 20          # each connection fetches the film in pieces of this size
 
 
+def _written(part: Path, piece: int) -> list[int]:
+    """Pieces with no blank 4 KB page. Compressed video never has one, so a blank means it wasn't written."""
+    out, blank, i = [], bytes(4096), 0
+    with open(part, "rb") as f:
+        while b := f.read(piece):
+            if not (b.count(blank) and any(b[k:k + 4096] == blank[:len(b) - k] for k in range(0, len(b), 4096))):
+                out.append(i)
+            i += 1
+    return out
+
+
 def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = CONNECTIONS, piece: int = PIECE) -> Path:
     """Download over many connections at once into ``dest.part``, then rename. ``link()`` returns the address and is
     asked again if it expires. Finished pieces are listed in ``dest.part.json``, so a restart only repeats the pieces
@@ -147,7 +158,10 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
     have: set[int] = set()
     if part.exists():
         try:
-            b = json.loads(book.read_text()) if book.exists() else None
+            try:
+                b = json.loads(book.read_text()) if book.exists() else None
+            except ValueError:                   # the list was damaged by a crash: look at the film itself
+                b = {"total": total, "piece": piece, "have": _written(part, piece)}
             if b is None:
                 have = {i for i in range(n) if i * piece + size(i) <= part.stat().st_size}
             elif b["total"] == total and b["piece"] == piece:
@@ -188,6 +202,7 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
                             if progress:
                                 progress(done[0], total)
                 f.flush()
+                os.fsync(f.fileno())             # only list a piece once it's really on the disk
                 with lock:
                     have.add(i)
                     keep()

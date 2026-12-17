@@ -153,7 +153,7 @@ def rank(cands: list[dict], **kw) -> list[dict]:
 
 
 ASK_GB = 50       # Cedric: ask before getting anything bigger than this, unless it's the copy he always wants (best_dv)
-COMPACT_GB = 32   # the most a film loading by itself should take, unless it's marked big
+COMPACT_GB = 45   # the most a film loading by itself should take, unless it's marked big
 _POOR = re.compile(r"(?i)\bupscal|\bai\b|\b4klight\b|\b\d+ ?fps\b|\bdubbed\b|\b(YTS|PSA|Tigole|QxR|RARBG|YIFY)\b")
 LEAN_GB = 42      # above this a film counts as a big one
 
@@ -241,10 +241,10 @@ def named(release: str, title: str, year: int | None) -> bool:
 
 
 def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None) -> list[dict]:
-    """Cedric's rule (2026-12-17): "not every single film you pick needs to be a large remux". The order for films that
-    load by themselves: the best copy of a sensible size first. HDR/DV still beats a copy without it, trusted groups
-    still beat unknown ones, and 10 to 20 GB is the aim: past 15 GB every GB has to earn its place, and above
-    COMPACT_GB a copy is only used when nothing smaller is any good. Copies not named exactly after the film go last, as
+    """Cedric's rules (2026-12-17): "not every single film you pick needs to be a large remux", but the smaller films are
+    "still looking for 1080 remuxes", and "always take bluray over webdl if available". So for films not marked big:
+    a 1080p remux first, then a Blu-ray encode (HDR/DV ahead), then web copies; trusted groups ahead of unknown ones,
+    and above COMPACT_GB a copy is only used when nothing smaller is any good. Copies not named exactly after the film go last, as
     they can be another film. Films marked ``big`` skip this."""
     foreign = re.compile(r"(?i)\b(" + "|".join(v for k, v in _LANGS.items() if k != lang) + r")\b")
     tiers = {g.lower(): t for t in ("avoid", "good", "top", "first", "best") for g in release_prefs()["groups"].get(t, [])}
@@ -260,10 +260,10 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
         if gb > COMPACT_GB or gb < (10 if res == 2160 else 4):
             return None
         w = {"best": 24, "first": 24, "top": 20, "good": 14}.get(tier, 0)
-        w += 40 if is_hdr(c) else 0
-        w += {"remux": 8, "bluray": 12, "web-dl": 8}.get(src, 2) + (6 if "fixed" in p["extras"] else 0)
+        w += 10 if is_hdr(c) else 0
+        w += {"remux": 60, "bluray": 30, "web-dl": 0}.get(src, -5) + (6 if "fixed" in p["extras"] else 0)
         w += 1.5 * math.log2(1 + (c.get("seeders") or 0)) + (4 if c.get("cached") else 0)
-        w -= max(0.0, gb - 15) * 1.2 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
+        w -= max(0.0, gb - (35 if src == "remux" else 20)) * 1.5 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
         w -= 10 if c.get("seeders") is not None and c["seeders"] < 2 and not c.get("cached") else 0      # may never finish
         w -= 30 if foreign.search(name) and not re.search(r"(?i)\b(multi|eng|english|dual|original)\b", name) else 0
         w -= 15 if re.search(r"(?i)\bav1\b", name) else 0       # few players handle it without converting
@@ -277,6 +277,19 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
     gone = {id(c) for c in big}
     out = top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"])
     return sorted(out, key=lambda c: not any(named(c.get("title") or "", t, year) for t in titles)) if titles else out
+
+
+def disc_first(ranked: list[dict]) -> list[dict]:
+    """Cedric (2026-12-17): "always take bluray over webdl if available". A Blu-ray copy (remux or encode, 1080p or more,
+    shared by someone, not from an avoided group) goes ahead of every web copy; the order is otherwise unchanged."""
+    avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
+
+    def disc(c):
+        return (c.get("score") != -math.inf and c.get("source") in ("remux", "bluray") and (c.get("res") or 0) >= 1080
+                and (c.get("group") or "").lower() not in avoid and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
+    if not any(disc(c) for c in ranked):
+        return ranked
+    return sorted(ranked, key=lambda c: c.get("source") in ("web-dl", "webrip"))
 
 
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:

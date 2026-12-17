@@ -202,9 +202,9 @@ def test_compact_prefers_sensible_sizes():
     tiny = c("Excalibur 1981 1080p BluRay x265-YTS", 2.5)
     fake = c("Excalibur 1981 Upscaled 2160p BluRay HDR x265-DON", 15)
     top = lambda *x: release.compact(release.rank(list(x)))[0]["title"]
-    assert top(remux, dv, hd, small_remux, tiny, fake) == dv["title"]
-    assert top(remux, hd, small_remux, tiny, fake) == hd["title"]
-    assert top(remux, small_remux) == small_remux["title"]
+    assert top(remux, dv, hd, small_remux, tiny, fake) == small_remux["title"]      # "still looking for 1080 remuxes"
+    assert top(remux, dv, hd, tiny, fake) == dv["title"]
+    assert top(remux, hd, tiny, fake) == hd["title"]
     assert top(remux) == remux["title"]
     assert top(hd, {**dv, "seeders": 0}) == hd["title"]          # nobody is sharing the HDR one
 
@@ -217,3 +217,10 @@ def test_compact_does_not_take_another_film():
     assert release.compact(release.rank([wild, right]), ["The Call"], 2020, "ko")[0]["title"] == right["title"]
     assert release.named("Rubber s Lover 1996 1080p BluRay", "Rubber's Lover", 1996)
     assert not release.named("On.the.Rocks.2020.2160p.WEB-DL", "Rocks", 2020)
+
+
+def test_bluray_goes_ahead_of_web():
+    web = {"title": "Heat 1995 2160p WEB-DL DV HDR H265-FLUX", "size": 20e9, "seeders": 30}
+    disc = {"title": "Heat 1995 1080p BluRay x264-DON", "size": 14e9, "seeders": 5}
+    assert release.disc_first(release.hdr_first(release.rank([web, disc])))[0]["title"] == disc["title"]
+    assert release.disc_first(release.rank([web]))[0]["title"] == web["title"]

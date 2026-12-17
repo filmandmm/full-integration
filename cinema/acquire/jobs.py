@@ -303,8 +303,8 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
     if compact:
-        return release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang")), report
-    return release.hdr_first(ranked), report
+        return release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))), report
+    return release.disc_first(release.hdr_first(ranked)), report
 
 
 # ------------------------------------------------------------------ room on the drive

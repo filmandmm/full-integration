@@ -768,7 +768,7 @@ def _side_by_side() -> int:
     def gb(i):
         j = _JOBS.get(i) or {}
         return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
-    return min(pc.lanes(), 2 if any(gb(i) >= BIG_GB for i in _LANES[:2]) else 3)
+    return min(pc.lanes(), 2 if any(gb(i) >= BIG_GB for i in _LANES[:3]) else 3)
 
 
 def _step_aside(j: dict) -> None:

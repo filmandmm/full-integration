@@ -21,6 +21,10 @@ def test_list_goes_first_skips_old_drive_and_stops_at_target(monkeypatch, tmp_pa
     A.update_settings({"enabled": True, "target_tb": 7})
     A.step()
     assert got == [(3, None)]                  # 1 is on the old drive, 2 is watched
+    used[0] = 6.9                              # under the limit, but the films on their way would pass it
+    monkeypatch.setattr(A.jobs, "list_jobs", lambda: [{"id": "9", "status": "downloading", "total_bytes": 90e9, "bytes": 1e9}])
+    assert "done" in A.step() and len(got) == 1
+    monkeypatch.setattr(A.jobs, "list_jobs", lambda: [])
     used[0] = 7.0
     assert "done" in A.step() and len(got) == 1
 

@@ -386,6 +386,19 @@ def _free_gb() -> float | None:
         return None
 
 
+TYPICAL_TB = 0.025        # a typical remux, for films whose size isn't known yet
+
+
+def _coming_tb() -> float:
+    """What the films already on their way still have to add to the drive."""
+    left = 0.0
+    for j in jobs.list_jobs():
+        if j.get("status") in jobs.ACTIVE:
+            t = (j.get("total_bytes") or 0) / 1e12
+            left += max(0.0, t - (j.get("bytes") or 0) / 1e12) if t else TYPICAL_TB
+    return left
+
+
 def _used_tb() -> float | None:
     s = load()
     try:
@@ -457,8 +470,8 @@ def step(force: bool = False) -> str:
         if free is not None and free - S["max_gb"] < S["min_free_gb"]:
             return _msg(f"paused: only {free:.0f} GB free on the movies drive (keeping {S['min_free_gb']:.0f} GB free)")
         used = _used_tb()
-        if S["target_tb"] and used is not None and used >= S["target_tb"]:
-            return _msg(f"done: the movies drive holds {used:.1f} TB, the {S['target_tb']:g} TB you asked for")
+        if S["target_tb"] and used is not None and used + _coming_tb() + TYPICAL_TB > S["target_tb"]:
+            return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
         f = _next_listed(st)
         listed = f is not None
         if not f:

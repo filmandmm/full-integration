@@ -196,7 +196,7 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
              "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": [],
              "max_gb": max_gb, "origin": origin, "why": why}
         if upgrade:
-            j.update(upgrade=list(upgrade), rush=True)
+            j.update(upgrade=list(upgrade))
         _JOBS[j["id"]] = j
         _save()
     threading.Thread(target=_run, args=(j["id"],), daemon=True).start()

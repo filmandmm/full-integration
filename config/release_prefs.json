@@ -26,13 +26,17 @@
     "imax": 2
   },
   "groups": {
+    "first": [
+      "CiNEPHiLES",
+      "FraMeSToR",
+      "FraMeSToRe",
+      "EPSiLON"
+    ],
     "top": [
       "3L",
       "BiZKiT",
       "BLURANiUM",
       "BMF",
-      "FraMeSToR",
-      "FraMeSToRe",
       "PmP",
       "SiCFoI",
       "SURFINBIRD",
@@ -40,7 +44,6 @@
       "ZQ",
       "ATELiER",
       "decibeL",
-      "EPSiLON",
       "HiFi",
       "iFT",
       "KRaLiMaRKo",
@@ -48,7 +51,7 @@
       "NTb",
       "SumVision",
       "TOA",
-      "CiNEPHiLES",
+      "PiRAMiDHEAD",
       "FGT",
       "NAHOM",
       "PiRAMiDE",
@@ -157,6 +160,7 @@
     ]
   },
   "group_points": {
+    "first": 90,
     "top": 40,
     "good": 28,
     "avoid": -40

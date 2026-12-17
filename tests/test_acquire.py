@@ -179,7 +179,9 @@ def test_large_4k_dolby_vision_from_a_good_source_always_wins():
     assert R.hdr_first(R.rank([small, hdr, big]))[0]["title"] == big["title"]
     assert R.hdr_first(R.rank([small, hdr]))[0]["title"] == small["title"]        # only Dolby Vision gets the free pass
     assert not R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62))
-    assert R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62, tracker="TorrentLeech"))
+    assert not R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62, tracker="TorrentLeech"))
+    other = c("The Driver 1978 2160p UHD BluRay REMUX DV HDR HEVC TrueHD Atmos-ZQ", 70, seeders=500, tracker="TorrentLeech")
+    assert R.hdr_first(R.rank([other, big]))[0]["title"] == big["title"]           # the groups he named come first
     assert not R.best_dv(c("The Driver 1978 2160p UHD Blu-ray DV HDR HEVC DTS-HD MA 2 0-EPSiLON", 66))      # a whole disc
     dead = {**big, "seeders": 0}
     assert R.hdr_first(R.rank([small, dead]))[0]["title"] == small["title"]

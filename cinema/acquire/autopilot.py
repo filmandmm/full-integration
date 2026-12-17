@@ -386,7 +386,7 @@ def _free_gb() -> float | None:
         return None
 
 
-TYPICAL_TB = 0.06         # a typical 4K Dolby Vision remux, for films whose size isn't known yet
+TYPICAL_TB = 0.095        # room to keep for the next film, whose size is not known yet: the biggest remuxes are about this
 
 
 def _coming_tb() -> float:

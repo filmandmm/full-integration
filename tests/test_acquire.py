@@ -207,3 +207,13 @@ def test_compact_prefers_sensible_sizes():
     assert top(remux, small_remux) == small_remux["title"]
     assert top(remux) == remux["title"]
     assert top(hd, {**dv, "seeders": 0}) == hd["title"]          # nobody is sharing the HDR one
+
+
+def test_compact_does_not_take_another_film():
+    def c(t, gb):
+        return {"title": t, "size": gb * 1e9, "seeders": 20}
+    wild = c("The.Call.of.the.Wild.2020.REPACK.1080p.UHD.BluRay.DD+7.1.DoVi.x265-SA89.mkv", 11)
+    right = c("The Call 2020 1080p NF WEB-DL DDP5 1 x264-NTG", 6)
+    assert release.compact(release.rank([wild, right]), ["The Call"], 2020, "ko")[0]["title"] == right["title"]
+    assert release.named("Rubber s Lover 1996 1080p BluRay", "Rubber's Lover", 1996)
+    assert not release.named("On.the.Rocks.2020.2160p.WEB-DL", "Rocks", 2020)

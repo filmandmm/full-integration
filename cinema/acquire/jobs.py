@@ -263,7 +263,7 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
     try:   # the recommender's committed catalog already holds ~18k films with IMDb ids: no API call needed
         c = _catalog().get(f"m{tmdb_id}")
         if c and c.get("imdb_id"):
-            film.update(title=c.get("title") or title, year=c.get("year") or year, imdb=c["imdb_id"],
+            film.update(title=c.get("title") or title, year=c.get("year") or year, imdb=c["imdb_id"], lang=c.get("lang"),
                         alt=[c["original_title"]] if c.get("original_title") and c["original_title"] != c.get("title") else [])
             return film
     except Exception:
@@ -273,6 +273,7 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
         api = TMDB()
         d = api.get(f"/movie/{tmdb_id}", append_to_response="external_ids,alternative_titles") or {}
         film["title"] = d.get("title") or title
+        film["lang"] = d.get("original_language")
         film["year"] = int((d.get("release_date") or "0")[:4]) or year
         film["imdb"] = d.get("imdb_id") or (d.get("external_ids") or {}).get("imdb_id")
         alt = [d.get("original_title")] + [a.get("title") for a in (d.get("alternative_titles") or {}).get("titles", [])
@@ -301,7 +302,9 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     ranked = release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb)
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
-    return (release.compact if compact else release.hdr_first)(ranked), report
+    if compact:
+        return release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang")), report
+    return release.hdr_first(ranked), report
 
 
 # ------------------------------------------------------------------ room on the drive

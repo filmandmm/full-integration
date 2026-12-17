@@ -154,7 +154,7 @@ def rank(cands: list[dict], **kw) -> list[dict]:
 
 ASK_GB = 50       # Cedric: ask before getting anything bigger than this, unless it's the copy he always wants (best_dv)
 COMPACT_GB = 32   # the most a film loading by itself should take, unless it's marked big
-_POOR = re.compile(r"(?i)\bupscal|\bai\b|\b\d+ ?fps\b|\bdubbed\b|\b(YTS|PSA|Tigole|QxR|RARBG|YIFY)\b")
+_POOR = re.compile(r"(?i)\bupscal|\bai\b|\b4klight\b|\b\d+ ?fps\b|\bdubbed\b|\b(YTS|PSA|Tigole|QxR|RARBG|YIFY)\b")
 LEAN_GB = 42      # above this a film counts as a big one
 
 
@@ -228,11 +228,25 @@ def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
     return small + [c for c in ranked if id(c) not in ids]
 
 
-def compact(ranked: list[dict]) -> list[dict]:
+_LANGS = {"fr": r"french|truefrench|vff|vof", "de": r"german|ger", "it": r"italian|ita", "es": r"spanish|castellano|esp",
+          "pl": r"polish|lektor|pl", "ru": r"rus|russian|dub|mvo|avo"}
+
+
+def named(release: str, title: str, year: int | None) -> bool:
+    """The release is called exactly this: the title, then the year (give or take one). "The Call of the Wild 2020" is not
+    The Call (2020), and "On the Rocks 2020" is not Rocks."""
+    squash = lambda t: re.sub(r"^(the|an?) ", "", norm(t)).replace(" ", "")
+    r, t = squash(release), squash(title)
+    return bool(t) and r.startswith(t) and (not year or r[len(t):len(t) + 4] in {str(int(year) + d) for d in (-1, 0, 1)})
+
+
+def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None) -> list[dict]:
     """Cedric's rule (2026-12-17): "not every single film you pick needs to be a large remux". The order for films that
     load by themselves: the best copy of a sensible size first. HDR/DV still beats a copy without it, trusted groups
     still beat unknown ones, and 10 to 20 GB is the aim: past 15 GB every GB has to earn its place, and above
-    COMPACT_GB a copy is only used when nothing smaller is any good. Films marked ``big`` skip this."""
+    COMPACT_GB a copy is only used when nothing smaller is any good. Copies not named exactly after the film go last, as
+    they can be another film. Films marked ``big`` skip this."""
+    foreign = re.compile(r"(?i)\b(" + "|".join(v for k, v in _LANGS.items() if k != lang) + r")\b")
     tiers = {g.lower(): t for t in ("avoid", "good", "top", "first", "best") for g in release_prefs()["groups"].get(t, [])}
 
     def worth(c):
@@ -251,6 +265,8 @@ def compact(ranked: list[dict]) -> list[dict]:
         w += 1.5 * math.log2(1 + (c.get("seeders") or 0)) + (4 if c.get("cached") else 0)
         w -= max(0.0, gb - 15) * 1.2 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
         w -= 10 if c.get("seeders") is not None and c["seeders"] < 2 and not c.get("cached") else 0      # may never finish
+        w -= 30 if foreign.search(name) and not re.search(r"(?i)\b(multi|eng|english|dual|original)\b", name) else 0
+        w -= 15 if re.search(r"(?i)\bav1\b", name) else 0       # few players handle it without converting
         return w - (20 if re.search(r"[\u0400-\u04ff\u4e00-\u9fff]", name) else 0)      # mostly dubbed copies
 
     got = [(worth(c), c) for c in ranked]
@@ -259,7 +275,8 @@ def compact(ranked: list[dict]) -> list[dict]:
     rest = [c for c in ranked if id(c) not in ids]      # nothing sensible? the other small ones, then the smallest big one
     big = [c for c in rest if (c.get("size") or 0) > COMPACT_GB * 1e9]
     gone = {id(c) for c in big}
-    return top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"])
+    out = top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"])
+    return sorted(out, key=lambda c: not any(named(c.get("title") or "", t, year) for t in titles)) if titles else out
 
 
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:

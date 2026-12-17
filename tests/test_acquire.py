@@ -189,3 +189,21 @@ def test_large_4k_dolby_vision_from_a_good_source_always_wins():
     assert not R.best_dv(c("The Driver 1978 2160p UHD Blu-ray DV HDR HEVC DTS-HD MA 2 0-EPSiLON", 66))      # a whole disc
     dead = {**big, "seeders": 0}
     assert R.hdr_first(R.rank([small, dead]))[0]["title"] == small["title"]
+
+
+def test_compact_prefers_sensible_sizes():
+    """Films that load by themselves: the best copy of a sensible size, HDR/DV first, a full remux only as a last resort."""
+    def c(t, gb, seeds=20):
+        return {"title": t, "size": gb * 1e9, "seeders": seeds}
+    remux = c("Excalibur 1981 2160p UHD Blu-ray Remux DV HDR HEVC DTS-HD MA 5 1-CiNEPHiLES", 93)
+    dv = c("Excalibur 1981 UHD BluRay 2160p DD 5 1 DV HDR x265-BHDStudio", 17.6)
+    hd = c("Excalibur 1981 1080p BluRay DD5 1 x264-DON", 13)
+    small_remux = c("Excalibur 1981 BluRay 1080p DTS-HD MA 5 1 AVC REMUX-FraMeSToR", 28)
+    tiny = c("Excalibur 1981 1080p BluRay x265-YTS", 2.5)
+    fake = c("Excalibur 1981 Upscaled 2160p BluRay HDR x265-DON", 15)
+    top = lambda *x: release.compact(release.rank(list(x)))[0]["title"]
+    assert top(remux, dv, hd, small_remux, tiny, fake) == dv["title"]
+    assert top(remux, hd, small_remux, tiny, fake) == hd["title"]
+    assert top(remux, small_remux) == small_remux["title"]
+    assert top(remux) == remux["title"]
+    assert top(hd, {**dv, "seeders": 0}) == hd["title"]          # nobody is sharing the HDR one

@@ -153,6 +153,8 @@ def rank(cands: list[dict], **kw) -> list[dict]:
 
 
 ASK_GB = 50       # Cedric: ask before getting anything bigger than this, unless it's the copy he always wants (best_dv)
+COMPACT_GB = 32   # the most a film loading by itself should take, unless it's marked big
+_POOR = re.compile(r"(?i)\bupscal|\bai\b|\b\d+ ?fps\b|\bdubbed\b|\b(YTS|PSA|Tigole|QxR|RARBG|YIFY)\b")
 LEAN_GB = 42      # above this a film counts as a big one
 
 
@@ -224,6 +226,40 @@ def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
     small.sort(key=lambda c: c["source"] != "remux")
     ids = {id(c) for c in small}
     return small + [c for c in ranked if id(c) not in ids]
+
+
+def compact(ranked: list[dict]) -> list[dict]:
+    """Cedric's rule (2026-12-17): "not every single film you pick needs to be a large remux". The order for films that
+    load by themselves: the best copy of a sensible size first. HDR/DV still beats a copy without it, trusted groups
+    still beat unknown ones, and 10 to 20 GB is the aim: past 15 GB every GB has to earn its place, and above
+    COMPACT_GB a copy is only used when nothing smaller is any good. Films marked ``big`` skip this."""
+    tiers = {g.lower(): t for t in ("avoid", "good", "top", "first", "best") for g in release_prefs()["groups"].get(t, [])}
+
+    def worth(c):
+        name, gb, p = c.get("title") or "", (c.get("size") or 0) / 1e9, parse(c.get("title", ""))
+        tier = next((tiers[g] for g in (re.sub(r"\.(mkv|mp4)$", "", (x or "").lower()) for x in (c.get("group"), p["group"])) if g in tiers), None)
+        res, src = c.get("res") or 0, c.get("source")
+        if c.get("score") == -math.inf or not 2 <= gb or tier == "avoid" or _POOR.search(name):
+            return None
+        if not (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")) or res < 1080 or src not in ("remux", "bluray", "web-dl", "webrip"):
+            return None
+        if gb > COMPACT_GB or gb < (10 if res == 2160 else 4):
+            return None
+        w = {"best": 24, "first": 24, "top": 20, "good": 14}.get(tier, 0)
+        w += 40 if is_hdr(c) else 0
+        w += {"remux": 8, "bluray": 12, "web-dl": 8}.get(src, 2) + (6 if "fixed" in p["extras"] else 0)
+        w += 1.5 * math.log2(1 + (c.get("seeders") or 0)) + (4 if c.get("cached") else 0)
+        w -= max(0.0, gb - 15) * 1.2 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
+        w -= 10 if c.get("seeders") is not None and c["seeders"] < 2 and not c.get("cached") else 0      # may never finish
+        return w - (20 if re.search(r"[\u0400-\u04ff\u4e00-\u9fff]", name) else 0)      # mostly dubbed copies
+
+    got = [(worth(c), c) for c in ranked]
+    top = [c for w, c in sorted((x for x in got if x[0] is not None), key=lambda x: -x[0])]
+    ids = {id(c) for c in top}
+    rest = [c for c in ranked if id(c) not in ids]      # nothing sensible? the other small ones, then the smallest big one
+    big = [c for c in rest if (c.get("size") or 0) > COMPACT_GB * 1e9]
+    gone = {id(c) for c in big}
+    return top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"])
 
 
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:

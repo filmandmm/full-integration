@@ -386,7 +386,8 @@ def _free_gb() -> float | None:
         return None
 
 
-TYPICAL_TB = 0.095        # room to keep for the next film, whose size is not known yet: the biggest remuxes are about this
+TYPICAL_TB = 0.032        # room to keep for a film whose size is not known yet (release.COMPACT_GB)
+BIG_TB = 0.095            # the same for a film marked "big": the largest remuxes are about this
 
 
 def _coming_tb() -> float:
@@ -471,16 +472,22 @@ def step(force: bool = False) -> str:
         if free is not None and free - S["max_gb"] < S["min_free_gb"]:
             return _msg(f"paused: only {free:.0f} GB free on the movies drive (keeping {S['min_free_gb']:.0f} GB free)")
         used = _used_tb()
-        if S["target_tb"] and used is not None and used + _coming_tb() + TYPICAL_TB > S["target_tb"]:
-            return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
+        room = S["target_tb"] - used - _coming_tb() if S["target_tb"] and used is not None else math.inf
+        full = f"done: the movies drive holds {used or 0:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit"
+        if room < TYPICAL_TB:
+            return _msg(full)
         f = _next_listed(st)
         listed = f is not None
+        big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
+        if big and room < BIG_TB:
+            big = False
         if not f:
             f = next(iter(plan(1, S)), None)
         if not f:
             return _msg("nothing left to add above your quality floor")
-        # films on your list have no size cap here: over 50 GB the app asks you first
-        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
+        # films on your list have no size cap here
+        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"],
+                        compact=not big)
         st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),
                               "l": f.get("l"), "y": f.get("y"), "p": f.get("p"), "mu": f.get("mu")})

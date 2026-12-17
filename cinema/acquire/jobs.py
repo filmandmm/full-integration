@@ -180,8 +180,9 @@ def resume(job_id: str) -> bool:
 
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
-           max_gb: float | None = None, origin: str = "button", why: str = "", upgrade: list[str] | None = None) -> dict:
-    """``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
+           max_gb: float | None = None, origin: str = "button", why: str = "", upgrade: list[str] | None = None,
+           compact: bool = False) -> dict:
+    """``compact``: aim for a sensible size instead of the biggest copy (release.compact). ``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
     replaced once the new one is complete on the drive."""
     with _LOCK:
         _load()
@@ -197,6 +198,8 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
              "max_gb": max_gb, "origin": origin, "why": why}
         if upgrade:
             j.update(upgrade=list(upgrade))
+        if compact:
+            j.update(compact=True)
         _JOBS[j["id"]] = j
         _save()
     threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
@@ -280,7 +283,8 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
     return film
 
 
-def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None) -> tuple[list[dict], dict]:
+def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None,
+                    compact: bool = False) -> tuple[list[dict], dict]:
     cands, report = sources.search_all(s, film, log=log)
     cands = [c for c in cands if c.get("hash") or c.get("magnet") or c.get("torrent_url")]
     if s.torbox_key:
@@ -297,7 +301,7 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     ranked = release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb)
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
-    return release.hdr_first(ranked), report
+    return (release.compact if compact else release.hdr_first)(ranked), report
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -473,7 +477,7 @@ def _run(job_id: str) -> None:
 def _repick(j: dict, s) -> None:
     """A film that was waiting when the HDR rule arrived: if it's set to a copy without HDR/DV and one with it was on
     offer, search again (once) so it gets the HDR copy. Skipped once part of it is on the drive."""
-    if j.get("hdr_checked") or j.get("upgrade") or j.get("pick") or j["status"] not in ("adding", "torbox", "downloading"):
+    if j.get("hdr_checked") or j.get("compact") or j.get("upgrade") or j.get("pick") or j["status"] not in ("adding", "torbox", "downloading"):
         return
     j["hdr_checked"] = True
     cands = j.get("candidates") or []
@@ -519,7 +523,8 @@ def _pipeline(j: dict) -> None:
         with _WORKERS:
             if _stopped(j):
                 raise InterruptedError
-            cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m), max_gb=j.get("max_gb"))
+            cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m), max_gb=j.get("max_gb"),
+                                            compact=bool(j.get("compact")))
         good = [c for c in cands if c["score"] != float("-inf")]
         _upd(j, sources=report, n_found=len(cands))
         if j.get("pick"):

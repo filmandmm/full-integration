@@ -35,7 +35,10 @@ from .settings import load
 STATE = PATHS.state / "autopilot.json"
 POOL = PATHS.out / "autopilot_pool.json"
 DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 2,
-            "variety": 0.6, "min_stars": 3.6, "include_watchlist": True}
+            "variety": 0.6, "min_stars": 3.6, "include_watchlist": True,
+            "target_tb": 0.0}                # stop once the movies drive holds this much (0 = only min_free_gb decides)
+FILL = PATHS.state / "fill_list.json"        # films to load first, in this order (you've seen this list)
+OLD = PATHS.state / "old_drive.json"         # films kept on a drive that's put away: never fetched again
 CHECK_EVERY = 5 * 60
 _LOCK = threading.RLock()
 _T = {"thread": None, "last_run": None, "last_msg": "", "lib": None, "lib_t": 0.0}
@@ -140,6 +143,25 @@ def _excluded_ids() -> set[int]:
             except Exception:
                 pass
     return out
+
+
+def _old_drive() -> set[int]:
+    try:
+        return {int(i) for i in json.loads(OLD.read_text(encoding="utf-8"))["tmdb"]}
+    except (OSError, ValueError, KeyError):
+        return set()
+
+
+def _next_listed(st: dict) -> dict | None:
+    """The next film on your list that isn't in Plex, watched, on the old drive or already tried."""
+    try:
+        films = json.loads(FILL.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    from .. import nextup
+    skip = ({h["tmdb"] for h in st["history"]} | {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("cancelled", "failed")}
+            | library()["tmdb"] | nextup._seen() | _excluded_ids() | _old_drive())
+    return next((f for f in films if f["id"] not in skip), None)
 
 
 def _on_disk(m: dict, roots: dict) -> bool:
@@ -261,7 +283,7 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     # removed drive can come back
     active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or
               (j["status"] in ("done", "in_plex") and (j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600))}
-    skip = tried | active | _excluded_ids() | lib["tmdb"]
+    skip = tried | active | _excluded_ids() | lib["tmdb"] | _old_drive()
     try:
         from .. import nextup
         skip |= nextup._seen()               # never fetch something you've already watched, even after you delete it
@@ -319,6 +341,14 @@ def _free_gb() -> float | None:
         return None
 
 
+def _used_tb() -> float | None:
+    s = load()
+    try:
+        return shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).used / 1e12
+    except Exception:
+        return None
+
+
 def shelf(st: dict | None = None, lib: dict | None = None) -> dict:
     """The autopilot's films that are waiting for you: in Plex (or on their way) and not watched yet.
     Watched or deleted ones leave the shelf, which is what makes room for the next pick."""
@@ -353,7 +383,7 @@ def status() -> dict:
         j = by.get(h.get("job")) or {}
         hist.append({**h, "status": j.get("status"), "progress": j.get("progress"), "chosen": (j.get("chosen") or {}).get("title"),
                      "error": j.get("error")})
-    return {"settings": S, "shelf": counts, "active": counts.get("coming", 0), "free_gb": _free_gb(),
+    return {"settings": S, "used_tb": _used_tb(), "shelf": counts, "active": counts.get("coming", 0), "free_gb": _free_gb(),
             "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
             "library_size": (_T["lib"] or {}).get("n")}
 
@@ -381,11 +411,17 @@ def step(force: bool = False) -> str:
         free = _free_gb()
         if free is not None and free - S["max_gb"] < S["min_free_gb"]:
             return _msg(f"paused: only {free:.0f} GB free on the movies drive (keeping {S['min_free_gb']:.0f} GB free)")
-        nxt = plan(1, S)
-        if not nxt:
+        used = _used_tb()
+        if S["target_tb"] and used is not None and used >= S["target_tb"]:
+            return _msg(f"done: the movies drive holds {used:.1f} TB, the {S['target_tb']:g} TB you asked for")
+        f = _next_listed(st)
+        listed = f is not None
+        if not f:
+            f = next(iter(plan(1, S)), None)
+        if not f:
             return _msg("nothing left to add above your quality floor")
-        f = nxt[0]
-        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=S["max_gb"], origin="autopilot", why=f["why"])
+        # films on your list have no size cap here: over 50 GB the app asks you first
+        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
         st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),
                               "l": f.get("l"), "y": f.get("y"), "p": f.get("p"), "mu": f.get("mu")})

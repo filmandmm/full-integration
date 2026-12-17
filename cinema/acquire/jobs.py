@@ -785,6 +785,21 @@ def _copy(j: dict, s, tb) -> None:
         _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, video=name + main_ext, msg=f"saved to {folder}")
 
 
+def _plex_up(j: dict, plex, tries: int = 240) -> None:
+    """Wait for Plex to answer (it may be restarting): a film that's already copied shouldn't fail over that."""
+    for n in range(tries):
+        try:
+            plex.sections()
+            return
+        except Exception:
+            if n == 0:
+                _upd(j, msg="copied to your PC; waiting for Plex to start")
+            if _stopped(j):
+                raise InterruptedError
+            time.sleep(15)
+    raise RuntimeError("the film is on your PC, but Plex isn't running; start Plex and press retry")
+
+
 def _finish(j: dict, s, tb, plex) -> None:
     # the film is safely on the PC: stop seeding public torrents so a finished film stops holding one of TorBox's
     # 3 active slots (they sat "uploading (no peers)" and blocked every new download). Private ones keep seeding.
@@ -794,6 +809,7 @@ def _finish(j: dict, s, tb, plex) -> None:
         except Exception:
             pass
     # 5. tell Plex -------------------------------------------------------------------------
+    _plex_up(j, plex)
     if j["status"] == "scanning":
         sec = j.get("section") or (plex.section_for(s.movies_dir, s.plex_section) or {}).get("id")
         if sec:

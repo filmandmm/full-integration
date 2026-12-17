@@ -150,7 +150,7 @@ def rank(cands: list[dict], **kw) -> list[dict]:
     return out
 
 
-ASK_GB = 50       # Cedric: ask before getting anything bigger than this
+ASK_GB = 50       # Cedric: ask before getting anything bigger than this, unless it's the copy he always wants (best_dv)
 LEAN_GB = 42      # above this a film counts as a big one
 
 
@@ -161,6 +161,21 @@ def is_hdr(c: dict) -> bool:
     if re.search(r"\bsdr\b", (c.get("title") or "").lower()):
         return False
     return bool({"hdr", "dv"} & set(p["extras"])) or (p["res"] == 2160 and p["source"] in ("remux", "bluray"))
+
+
+def best_dv(c: dict) -> bool:
+    """Cedric's rule (2026-12-17): a large 4K Dolby Vision file from a reputable source is always the one to get, whatever
+    its size. Large = a remux, or an encode of 20 GB and up (not a whole untouched disc, which Plex handles badly). Reputable = a known good group, or a TorrentLeech release."""
+    p, gb = parse(c.get("title", "")), (c.get("size") or 0) / 1e9
+    encode = p["source"] == "bluray" and gb >= 20 and re.search(r"\b[xh][ .]?265\b", (c.get("title") or "").lower())
+    if p["res"] != 2160 or "dv" not in p["extras"] or not (p["source"] == "remux" or encode):
+        return False
+    G = release_prefs()["groups"]
+    has = {w.lower() for w in (c.get("group"), p["group"]) if w}
+    if has & {g.lower() for g in G.get("avoid", [])}:
+        return False
+    on = " ".join(str(x) for x in (c.get("tracker"), c.get("source"), *(c.get("also") or []))).lower()
+    return bool(has & {g.lower() for t in ("top", "good") for g in G.get(t, [])}) or "torrentleech" in on
 
 
 def hdr_first(ranked: list[dict]) -> list[dict]:
@@ -174,7 +189,9 @@ def hdr_first(ranked: list[dict]) -> list[dict]:
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}
-    return lean(yes) + lean([c for c in ranked if id(c) not in ids])
+    top = sorted((c for c in yes if best_dv(c)), key=lambda c: c.get("source") != "remux")
+    yes = [c for c in yes if not best_dv(c)]
+    return top + lean(yes) + lean([c for c in ranked if id(c) not in ids])
 
 
 def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:

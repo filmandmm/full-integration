@@ -213,7 +213,7 @@ def test_waiting_films_look_again_when_an_hdr_copy_exists(q, tmp_path):
 
 
 def test_over_50_gb_asks_first(q, monkeypatch):
-    big = {"title": "F.1990.2160p.UHD.BluRay.REMUX.DV.HDR-FraMeSToR", "size": 80 * GB, "res": 2160}
+    big = {"title": "F.1990.2160p.UHD.BluRay.REMUX.HDR-FraMeSToR", "size": 80 * GB, "res": 2160}
     small = {"title": "F.1990.1080p.BluRay.REMUX-FraMeSToR", "size": 30 * GB, "res": 1080}
     j = q("a", status="looking")
     assert jobs._ask_first(j, [big, small]) and j["status"] == "asking"

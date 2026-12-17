@@ -222,7 +222,7 @@ def answer_size(job_id: str, big: bool) -> bool:
 def _ask_first(j: dict, good: list[dict]) -> bool:
     """Over 50 GB: park the film and ask, instead of filling the drive or quietly settling for a lesser copy."""
     big = good[0]
-    if j.get("big_ok") or j.get("pick") or j.get("upgrade") or (big.get("size") or 0) <= release.ASK_GB * 1e9:
+    if j.get("big_ok") or j.get("pick") or j.get("upgrade") or release.best_dv(big) or (big.get("size") or 0) <= release.ASK_GB * 1e9:
         return False
     small = [c for c in good if 0 < (c.get("size") or 0) <= release.ASK_GB * 1e9]
     show = lambda c: {"title": c["title"], "gb": round(c["size"] / 1e9), "hdr": release.is_hdr(c), "res": c.get("res")}
@@ -294,7 +294,10 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
             log(f"  TorBox cache check failed: {e}")
     if s.min_seeders:
         cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
-    return release.hdr_first(release.rank(cands, max_res=s.max_resolution, max_gb=min(s.max_size_gb, max_gb or s.max_size_gb))), report
+    ranked = release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb)
+    if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
+        ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
+    return release.hdr_first(ranked), report
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -529,7 +532,7 @@ def _pipeline(j: dict) -> None:
         if _ask_first(j, good):
             return
         if not (j.get("big_ok") or j.get("pick") or j.get("upgrade")):      # no big copy slips in as a fallback either
-            good = [c for c in good if (c.get("size") or 0) <= release.ASK_GB * 1e9]
+            good = [c for c in good if release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9]
         j["candidates"] = good[:8]
         _upd(j, status="adding")
     if j["status"] in ("adding", "torbox"):

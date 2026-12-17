@@ -166,3 +166,20 @@ def test_cedrics_model_releases_rank_top():
     assert {x["group"] for x in r[:3]} == {"FGT", "NAHOM", "FraMeSToR"}
     r = release.rank([{"title": great[3], "size": 35e9, "seeders": 25}] + others, max_res=1080)
     assert r[0]["group"] == "KRaLiMaRKo"
+
+
+def test_large_4k_dolby_vision_from_a_good_source_always_wins():
+    from cinema.acquire import release as R
+
+    def c(t, gb, **k):
+        return {"title": t, "size": gb * 1e9, "seeders": 20, **k}
+    big = c("The Driver 1978 2160p UHD BluRay REMUX DV HDR HEVC FLAC 2 0-EPSiLON", 62)
+    small = c("The Driver 1978 UHD BluRay 2160p DD2 0 DV HDR x265-BHDStudio", 11, tracker="TorrentLeech")
+    hdr = c("The Driver 1978 2160p UHD BluRay REMUX HDR HEVC FLAC 2 0-EPSiLON", 60)
+    assert R.hdr_first(R.rank([small, hdr, big]))[0]["title"] == big["title"]
+    assert R.hdr_first(R.rank([small, hdr]))[0]["title"] == small["title"]        # only Dolby Vision gets the free pass
+    assert not R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62))
+    assert R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62, tracker="TorrentLeech"))
+    assert not R.best_dv(c("The Driver 1978 2160p UHD Blu-ray DV HDR HEVC DTS-HD MA 2 0-EPSiLON", 66))      # a whole disc
+    dead = {**big, "seeders": 0}
+    assert R.hdr_first(R.rank([small, dead]))[0]["title"] == small["title"]

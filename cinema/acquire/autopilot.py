@@ -386,7 +386,7 @@ def _free_gb() -> float | None:
         return None
 
 
-TYPICAL_TB = 0.025        # a typical remux, for films whose size isn't known yet
+TYPICAL_TB = 0.06         # a typical 4K Dolby Vision remux, for films whose size isn't known yet
 
 
 def _coming_tb() -> float:
@@ -394,7 +394,8 @@ def _coming_tb() -> float:
     left = 0.0
     for j in jobs.list_jobs():
         if j.get("status") in jobs.ACTIVE:
-            t = (j.get("total_bytes") or 0) / 1e12
+            c = j.get("chosen") if j.get("torbox_id") else (j.get("candidates") or [None])[0]
+            t = (j.get("total_bytes") or (c or {}).get("size") or 0) / 1e12
             left += max(0.0, t - (j.get("bytes") or 0) / 1e12) if t else TYPICAL_TB
     return left
 

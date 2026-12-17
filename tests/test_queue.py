@@ -10,7 +10,7 @@ from cinema.acquire import jobs
 def q(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "FILE", tmp_path / "jobs.json")
     for n, v in (("_JOBS", {}), ("_HOLD", set()), ("_WAIT", {}), ("_STOP", set()), ("_PAUSE", set()),
-                 ("_SPACE", {}), ("_COPYING", set()), ("_room", lambda s: 1e15)):
+                 ("_SPACE", {}), ("_COPYING", set()), ("TB_MAX", 2), ("_room", lambda s: 1e15)):
         monkeypatch.setattr(jobs, n, v)
 
     def mk(i, **kw):

@@ -16,11 +16,11 @@ def fresh(monkeypatch, tmp_path):
     monkeypatch.setattr(watching, "_S", {"t": 0.0, "title": "", "read": False, "thread": None})
 
 
-def test_big_film_holds_until_15_minutes_after_it_stops(monkeypatch, tmp_path):
+def test_anything_playing_holds_until_15_minutes_after_it_stops(monkeypatch, tmp_path):
     fresh(monkeypatch, tmp_path)
-    watching.check([film(size=3 * GB, kbps=5000)], now=1000)
-    assert not watching.holding(1000)                       # a small web copy doesn't hold anything
-    watching.check([film()], now=1000)
+    watching.check([film("paused")], now=1000)
+    assert not watching.holding(1000)
+    watching.check([film(size=3 * GB, kbps=5000)], now=1000)     # any size counts
     assert watching.holding(1000) == "Desperado"
     watching.check([film("paused")], now=1300)              # paused counts as stopped
     assert watching.holding(1899) and not watching.holding(1901)
@@ -35,7 +35,7 @@ def test_copy_stops_for_a_film_then_carries_on(q, monkeypatch, tmp_path):  # noq
     on, calls = [False], []
     monkeypatch.setattr(watching, "holding", lambda now=None: "Desperado" if on[0] else "")
 
-    def fetch(link, dest, progress=None, should_stop=None):
+    def fetch(link, dest, progress=None, should_stop=None, connections=0):
         calls.append(1)
         if len(calls) == 1:
             on[0] = True

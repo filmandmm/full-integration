@@ -17,6 +17,7 @@ import shutil
 from pathlib import Path
 
 from ..config import PATHS
+from . import load as pc
 from . import release, sources, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
@@ -29,8 +30,8 @@ _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
 _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
-_COPY = threading.BoundedSemaphore(1)           # one copy fills the whole line, so films land sooner one after another
-TB_MAX = 2                                      # at most 2 films downloading at TorBox at once
+_LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
+TB_MAX = 3                                      # films downloading at TorBox at once (the plan allows 3)
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
 _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> sort key (lowest goes first)
@@ -522,7 +523,7 @@ def _pipeline(j: dict) -> None:
         j["candidates"] = good[:8]
         _upd(j, status="adding")
     if j["status"] in ("adding", "torbox"):
-        _take_turn(j)   # at most 2 films downloading at TorBox at once (your choice); the rest wait in the app
+        _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
         try:
             _torbox(j, s, tb)
         finally:
@@ -531,10 +532,7 @@ def _pipeline(j: dict) -> None:
         if not j.get("files"):
             j["files"] = tb.info(j["torbox_id"]).get("files") or []
         _claim_room(j, s, _to_write(j, s))
-        if _COPY._value == 0:
-            _upd(j, msg="waiting its turn: films copy to your PC one at a time, at full speed")
-        with _COPY:
-            _copy(j, s, tb)
+        _copy(j, s, tb)
     _finish(j, s, tb, plex)
 
 
@@ -744,7 +742,31 @@ def _wait_for_film(j: dict) -> None:
         time.sleep(2)
 
 
+def _my_lane(j: dict) -> bool:
+    return bool(j.get("rush")) or j["id"] in _LANES[:pc.lanes()]
+
+
+def _wait_lane(j: dict) -> None:
+    told = False
+    while not _my_lane(j):
+        if _stopped(j):
+            raise InterruptedError
+        if not told:
+            told = True
+            _upd(j, msg="waiting its turn to copy to your PC" + (f" (going easier while {pc._S['why']})" if pc._S["why"] else ""))
+        time.sleep(1)
+
+
 def _copy(j: dict, s, tb) -> None:
+    pc.start()
+    _LANES.append(j["id"])
+    try:
+        _copy_files(j, s, tb)
+    finally:
+        _LANES.remove(j["id"])
+
+
+def _copy_files(j: dict, s, tb) -> None:
     if True:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
         if not files:
@@ -778,14 +800,16 @@ def _copy(j: dict, s, tb) -> None:
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
             while True:
                 _wait_for_film(j)
+                _wait_lane(j)
                 _upd(j, msg="copying to your PC")
                 try:
                     fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                          should_stop=lambda: _stopped(j) or bool(watching.holding()))
+                          should_stop=lambda: _stopped(j) or bool(watching.holding()) or not _my_lane(j),
+                          connections=8)
                     break
                 except InterruptedError:
                     if _stopped(j):
-                        raise                      # you paused or stopped it; otherwise a film started: wait, then carry on
+                        raise                      # you paused or stopped it; otherwise a film started or the PC is busy: wait, then carry on
             done_before += f.get("size") or 0
         with _TURN:
             _SPACE.pop(j["id"], None)

@@ -31,12 +31,15 @@ _STOP: set[str] = set()
 _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
 _LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
+BIG_GB = 30                                     # with a film this size copying, two run side by side instead of three
+SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
 TB_MAX = 3                                      # films downloading at TorBox at once (the plan allows 3)
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
 _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> sort key (lowest goes first)
 _SPACE: dict[str, float] = {}                   # bytes each running film still has to write to your drive
 _COPYING: set[str] = set()                      # films being written right now: their space is spoken for
+RETRY_S = 30
 YIELD_AFTER = 20 * 60                           # a film stuck in TorBox's own queue this long lets another one go
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 
@@ -401,10 +404,11 @@ def free_slots(tb) -> list[str]:
     with _LOCK:
         js = [dict(j) for j in _JOBS.values()]
     live_ids, live_h, old_ids, old_h = set(), set(), set(), set()
+    short = sum(j["status"] == "downloading" for j in js) <= 3      # nothing spare to copy next: TorBox's slots matter more
     for j in js:
         h = {str(x).lower() for x in (j.get("torbox_hash"), (j.get("chosen") or {}).get("hash")) if x}
         ids = {j["torbox_id"]} if j.get("torbox_id") else set()
-        on = j["status"] in ACTIVE
+        on = j["status"] in ACTIVE and not (short and j["status"] == "downloading")     # (those are finished at TorBox)
         (live_ids if on else old_ids).update(ids)
         (live_h if on else old_h).update(h)
         old_ids.update(j.get("stalled_ids") or [])
@@ -434,7 +438,7 @@ def _run(job_id: str) -> None:
     j = get(job_id)
     if not j:
         return
-    again = False
+    again, wait = False, 0
     try:
         _pipeline(j)
     except InterruptedError:
@@ -446,6 +450,9 @@ def _run(job_id: str) -> None:
             for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates"):
                 j.pop(k, None)
             _upd(j, status="queued", progress=0.0, regrabs=j.get("regrabs", 0) + 1, msg="TorBox had dropped it; fetching it again")
+        elif isinstance(e, HTTPError) and (e.code in (0, 429) or (e.code or 0) >= 500) and j["status"] in ACTIVE and j.get("retries", 0) < 24:
+            again, wait = True, 300         # the internet, TorBox or Plex was away: what's done is kept
+            _upd(j, retries=j.get("retries", 0) + 1, msg="lost the connection; trying again in 5 minutes")
         else:
             _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
     finally:
@@ -454,6 +461,9 @@ def _run(job_id: str) -> None:
             _COPYING.discard(j["id"])
         _end_turn(j)
     if again:
+        end = time.time() + wait
+        while time.time() < end and not _stopped(j):
+            time.sleep(1)
         _run(job_id)
 
 
@@ -651,9 +661,16 @@ def _torbox(j: dict, s, tb) -> None:
                 # stall guard: if it gains under 2% in 3 hours (30 minutes when it has no seeds and nothing downloaded),
                 # stop it on TorBox, which frees the slot without deleting anything, and move to the next-best release
                 dead = p < 0.02 and not t.get("seeds") and not t.get("download_speed")
-                limit = min(s.stall_hours, 0.5) if dead else s.stall_hours
+                limit = min(s.stall_hours, 0.5 if dead else 1) if p < 0.9 else s.stall_hours      # nearly done: give it longer
                 if p >= j.get("_best_p", -1) + 0.02:
-                    j["_best_p"], j["_best_t"] = p, time.time()
+                    j["_best_p"], j["_best_t"], j["_nudged"] = p, time.time(), False
+                elif not j.get("_nudged") and time.time() - j.setdefault("_best_t", time.time()) > 15 * 60:
+                    j["_nudged"] = True                    # stuck: look for seeds again and start it back up first
+                    for op in ("reannounce", "resume"):
+                        try:
+                            tb.control(j["torbox_id"], op)
+                        except Exception:
+                            pass
                 elif time.time() - j.setdefault("_best_t", time.time()) > limit * 3600:
                     h_ = (t.get("hash") or j.get("torbox_hash") or "").lower()
                     try:
@@ -663,7 +680,7 @@ def _torbox(j: dict, s, tb) -> None:
                     j.setdefault("stalled_ids", []).append(j["torbox_id"])
                     j.setdefault("stalled", []).append(h_)
                     j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
-                    j.pop("_best_p", None); j.pop("_best_t", None)
+                    j.pop("_best_p", None); j.pop("_best_t", None); j.pop("_nudged", None)
                     left = [c for c in j.get("candidates", []) if (c.get("hash") or "").lower() not in j["stalled"]
                             and c.get("title") not in j["stalled_titles"]]
                     if not left:
@@ -743,7 +760,22 @@ def _wait_for_film(j: dict) -> None:
 
 
 def _my_lane(j: dict) -> bool:
-    return bool(j.get("rush")) or j["id"] in _LANES[:pc.lanes()]
+    return bool(j.get("rush")) or j["id"] in _LANES[:_side_by_side()]
+
+
+def _side_by_side() -> int:
+    """Three copies at once, or two when one of them is big. Fewer still while the PC is struggling."""
+    def gb(i):
+        j = _JOBS.get(i) or {}
+        return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
+    return min(pc.lanes(), 2 if any(gb(i) >= BIG_GB for i in _LANES[:2]) else 3)
+
+
+def _step_aside(j: dict) -> None:
+    """A stuck copy goes to the back, so the next film gets its place. It keeps what it has and comes round again."""
+    if j["id"] in _LANES and len(_LANES) > 1:
+        _LANES.remove(j["id"])
+        _LANES.append(j["id"])
 
 
 def _wait_lane(j: dict) -> None:
@@ -791,8 +823,21 @@ def _copy_files(j: dict, s, tb) -> None:
                 continue
             base = done_before
             last_save = [0.0]
+            mark = [time.time(), 0, 0]                # since when, bytes then, bytes now
+            tries = 0
 
-            def prog(done, tot, base=base):
+            def stuck(mark=mark):
+                if time.time() - mark[0] < SLOW_FOR:
+                    return False
+                if mark[2] - mark[1] < SLOW * 1e6 * SLOW_FOR:
+                    return True
+                mark[0], mark[1] = time.time(), mark[2]
+                return False
+
+            def prog(done, tot, base=base, mark=mark):
+                if not mark[1]:
+                    mark[1] = done
+                mark[2] = done
                 if time.time() - last_save[0] > 2:
                     last_save[0] = time.time()
                     if j["id"] in _SPACE:          # what's written is already off the drive's free space
@@ -801,15 +846,28 @@ def _copy_files(j: dict, s, tb) -> None:
             while True:
                 _wait_for_film(j)
                 _wait_lane(j)
-                _upd(j, msg="copying to your PC")
+                _upd(j, msg="copying to your PC", total_bytes=total)
+                mark[:] = [time.time(), 0, 0]
                 try:
                     fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                          should_stop=lambda: _stopped(j) or bool(watching.holding()) or not _my_lane(j),
+                          should_stop=lambda: _stopped(j) or bool(watching.holding()) or not _my_lane(j) or stuck(),
                           connections=8)
                     break
                 except InterruptedError:
                     if _stopped(j):
                         raise                      # you paused or stopped it; otherwise a film started or the PC is busy: wait, then carry on
+                    if not watching.holding() and stuck():
+                        _step_aside(j)
+                except HTTPError as e:             # the connection broke: let the next film go, then pick up where this one was
+                    tries = 1 if mark[2] - mark[1] > 5e7 else tries + 1
+                    if "ITEM_NOT_FOUND" in str(e) or tries > 5:
+                        raise
+                    _step_aside(j)
+                    _upd(j, msg="the download broke off; picking it up again shortly")
+                    for _ in range(RETRY_S):
+                        if _stopped(j):
+                            raise InterruptedError
+                        time.sleep(1)
             done_before += f.get("size") or 0
         with _TURN:
             _SPACE.pop(j["id"], None)

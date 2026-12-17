@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 
-MAX = 4
+MAX = 3
 CPU, FREE_GB, DISK_MS = 85, 1.2, 250       # processor %, memory left, average wait for one read or write
 EVERY, CALM = 15, 5 * 60
 _S = {"lanes": MAX, "why": "", "ok_since": 0.0, "thread": None, "disk": None}

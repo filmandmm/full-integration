@@ -433,18 +433,27 @@ def _run(job_id: str) -> None:
     j = get(job_id)
     if not j:
         return
+    again = False
     try:
         _pipeline(j)
     except InterruptedError:
         if j["id"] not in _PAUSE:
             _upd(j, status="cancelled")
     except Exception as e:
-        _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
+        if "ITEM_NOT_FOUND" in str(e) and j.get("torbox_id") and j.get("regrabs", 0) < 2:
+            again = True                    # TorBox drops idle torrents after a while: fetch the film again from scratch
+            for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates"):
+                j.pop(k, None)
+            _upd(j, status="queued", progress=0.0, regrabs=j.get("regrabs", 0) + 1, msg="TorBox had dropped it; fetching it again")
+        else:
+            _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
     finally:
         with _TURN:
             _SPACE.pop(j["id"], None)
             _COPYING.discard(j["id"])
         _end_turn(j)
+    if again:
+        _run(job_id)
 
 
 def _repick(j: dict, s) -> None:

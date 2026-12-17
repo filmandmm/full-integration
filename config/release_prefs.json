@@ -23,11 +23,15 @@
     "truehd": 3,
     "dts-hd": 3,
     "criterion": 6,
-    "imax": 2
+    "imax": 2,
+    "fixed": 8
   },
   "groups": {
-    "first": [
+    "best": [
       "CiNEPHiLES",
+      "TELEPHiLES"
+    ],
+    "first": [
       "FraMeSToR",
       "FraMeSToRe",
       "EPSiLON"
@@ -161,6 +165,7 @@
     ]
   },
   "group_points": {
+    "best": 100,
     "first": 90,
     "top": 40,
     "good": 28,

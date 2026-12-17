@@ -59,6 +59,8 @@ def parse(name: str) -> dict:
         ex.append("dts-hd")
     if "imax" in low:
         ex.append("imax")
+    if re.search(r"\b(repack\d?|proper)\b", tok):      # a corrected release of the same thing
+        ex.append("fixed")
     if "criterion" in low:
         ex.append("criterion")
     out["extras"] = ex
@@ -116,13 +118,13 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         if v:
             why.append(f"{e} {v:+.0f}")
     g = (p["group"] or "").lower()
-    known = {x.lower(): x for t in ("first", "top", "good", "avoid") for x in P["groups"].get(t, [])}
+    known = {x.lower(): x for t in ("best", "first", "top", "good", "avoid") for x in P["groups"].get(t, [])}
     if g not in known:   # group not after a dash ("x264 DTS FGT", "[FraMeSToR]"): look for a known group name anywhere
         hit = next((w for w in re.findall(r"[A-Za-z0-9]+", c.get("title", "")) if w.lower() in known and len(w) >= 3), None)
         if hit:
             g = hit.lower(); p = {**p, "group": known[g]}
     if g:
-        for tier in ("first", "top", "good", "avoid"):
+        for tier in ("best", "first", "top", "good", "avoid"):
             if g in {x.lower() for x in P["groups"].get(tier, [])}:
                 v = P["group_points"][tier]; s += v; why.append(f"group {p['group']} ({tier}) {v:+.0f}")
                 break
@@ -166,7 +168,7 @@ def is_hdr(c: dict) -> bool:
 def best_dv(c: dict) -> bool:
     """Cedric's rule (2026-12-17): a large 4K Dolby Vision file from a reputable source is always the one to get, whatever
     its size. Large = a remux, or an encode of 20 GB and up (not a whole untouched disc, which Plex handles badly). Reputable = a known good group; being on
-    TorrentLeech isn't enough. The groups he named (tier "first") go ahead of the rest."""
+    TorrentLeech isn't enough. The groups he named go ahead of the rest, CiNEPHiLES (tier "best") ahead of them all."""
     p, gb = parse(c.get("title", "")), (c.get("size") or 0) / 1e9
     encode = p["source"] == "bluray" and gb >= 20 and re.search(r"\b[xh][ .]?265\b", (c.get("title") or "").lower())
     if p["res"] != 2160 or "dv" not in p["extras"] or not (p["source"] == "remux" or encode):
@@ -175,13 +177,14 @@ def best_dv(c: dict) -> bool:
     has = {w.lower() for w in (c.get("group"), p["group"]) if w}
     if has & {g.lower() for g in G.get("avoid", [])}:
         return False
-    return bool(has & {g.lower() for t in ("first", "top", "good") for g in G.get(t, [])})
+    return bool(has & {g.lower() for t in ("best", "first", "top", "good") for g in G.get(t, [])})
 
 
-def his_group(c: dict) -> bool:
-    """From one of the groups Cedric named: always ahead of groups he doesn't know."""
-    first = {g.lower() for g in release_prefs()["groups"].get("first", [])}
-    return bool(first & {w.lower() for w in (c.get("group"), parse(c.get("title", ""))["group"]) if w})
+def his_group(c: dict) -> int:
+    """Groups Cedric named, always ahead of ones he doesn't know: 2 for CiNEPHiLES (they combine the best video and sound
+    from every disc, which matters most for older films), 1 for FraMeSToR and EPSiLON, else 0."""
+    G, has = release_prefs()["groups"], {w.lower() for w in (c.get("group"), parse(c.get("title", ""))["group"]) if w}
+    return next((n for n, t in ((2, "best"), (1, "first")) if has & {g.lower() for g in G.get(t, [])}), 0)
 
 
 def hdr_first(ranked: list[dict]) -> list[dict]:
@@ -195,7 +198,7 @@ def hdr_first(ranked: list[dict]) -> list[dict]:
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}
-    top = sorted((c for c in yes if best_dv(c)), key=lambda c: (c.get("source") != "remux", not his_group(c)))
+    top = sorted((c for c in yes if best_dv(c)), key=lambda c: (c.get("source") != "remux", -his_group(c)))
     yes = [c for c in yes if not best_dv(c)]
     return top + lean(yes) + lean([c for c in ranked if id(c) not in ids])
 

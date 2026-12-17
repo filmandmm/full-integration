@@ -240,9 +240,9 @@ def _lib_share(lib: dict, kind: str, key) -> float:
 
 
 # what share of the autopilot's picks each kind of film should get: plenty to just enjoy, a little slow cinema
-MIX = {"Action": .14, "Thriller": .10, "Mystery": .05, "Neo-noir": .05, "Crime": .09, "Horror": .09, "Science Fiction": .11,
-       "Adventure": .07, "War": .05, "History": .01, "Fantasy": .02, "In-your-face comedy": .06, "Dark comedy": .04,
-       "Big, gripping drama": .05, "Quiet, intimate drama": .02, "Slow cinema": .02, "Romance": .04, "Documentary": .02}
+MIX = {"Action": .12, "Thriller": .10, "Mystery": .05, "Neo-noir": .05, "Crime": .09, "Horror": .08, "Science Fiction": .10,
+       "Adventure": .07, "War": .04, "History": .02, "Fantasy": .02, "In-your-face comedy": .05, "Dark comedy": .04,
+       "Big, gripping drama": .05, "Quiet, intimate drama": .02, "Slow cinema": .02, "Romance": .04, "Documentary": .02, "Music-driven": .06}
 _KIND: dict[int, str] = {}
 
 

@@ -27,10 +27,10 @@ _C: dict = {"sig": None, "out": None}
 
 # TMDB genres plus two your diary makes worth their own shelf
 GENRES = ["Quiet, intimate drama", "Big, gripping drama", "Thriller", "Crime", "Horror", "Action", "Science Fiction", "Mystery", "In-your-face comedy", "Dark comedy", "Romance", "Documentary",
-          "Adventure", "Fantasy", "War", "History", "Neo-noir", "Slow cinema"]
+          "Adventure", "Fantasy", "War", "History", "Neo-noir", "Slow cinema", "Music-driven"]
 DARK = {"dark comedy", "black comedy", "black humor", "gallows humor", "morbid humor", "dark humor"}
 NOIR = {"neo-noir", "film noir", "noir", "femme fatale", "hardboiled", "private detective", "tech noir", "erotic thriller"}
-SHORT = {"Science Fiction": "Sci-fi"}
+SHORT = {"Science Fiction": "Sci-fi", "Dark comedy": "Dark & offbeat comedy"}
 NREC = 150      # picks per genre page
 POPMIX = {"Action", "Thriller", "Crime", "Horror", "Science Fiction", "In-your-face comedy", "Dark comedy", "Adventure", "Mystery", "Romance"}
 
@@ -50,6 +50,9 @@ def _pool():
 # how strongly each TMDB genre claims a film it's tagged with: specific genres beat catch-alls (Drama, Thriller, Adventure)
 CLAIM = {"Documentary": 3.5, "Horror": 1.6, "War": 1.6, "Science Fiction": 2.0, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
          "Fantasy": 0.4, "Mystery": 0.3, "History": 0.2, "Thriller": 0.0, "Adventure": -0.3, "Drama": -0.8}
+MUSIC_KW = {"musical", "rock opera", "rock musical", "hip-hop", "rave culture", "rock band", "punk rock", "reggae", "techno"}
+OFFBEAT = {"surrealism", "surreal", "absurdism", "deadpan", "absurdist", "whimsical"}
+WAR_KW = {"world war ii", "world war i", "french resistance", "vietnam war", "nazi occupation"}
 THRILL = {"hostage", "hostage-taking", "negotiator", "conspiracy", "assassination", "espionage", "political thriller",
           "cover-up", "wrongly accused", "whistleblower"}     # tagged Action, but the pull is the situation
 
@@ -64,7 +67,11 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     kw = {k.lower() for k in nextup._lit(c.get("keywords"), [])}
     r = reg.get(tid)
     rr = r if r is not None else 0.5
+    if "Documentary" not in gl and ("Music" in nextup._lit(c.get("genres"), []) or kw & MUSIC_KW) and "Horror" not in gl:
+        return {"Music-driven"}
     score = {g: (3 - min(k, 3)) + CLAIM[g] for k, g in enumerate(gl)}
+    if {"Action", "Comedy"} <= set(gl[:3]) and "Comedy" in gl[:2] and not {"Science Fiction", "Horror"} & set(gl):
+        score["Comedy"] = max(score.values()) + 0.1      # Beverly Hills Cop, Grosse Pointe Blank
     if "Action" in score and ({"History", "War"} & set(gl) or rr < 0.4):   # epics and slow films aren't action
         score["Action"] -= 3
     if "Western" in nextup._lit(c.get("genres"), []) and "Comedy" not in score:       # TMDB files most westerns under Drama
@@ -88,9 +95,17 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     if g in ("Crime", "Thriller", "Mystery") and kw & NOIR:
         return {"Neo-noir"}
     if g == "Comedy":
-        return {"Dark comedy" if kw & DARK or "Crime" in gl or "Horror" in gl else "In-your-face comedy"}
+        dark = kw & OFFBEAT or (kw & DARK and "Action" not in gl and not kw & {"buddy comedy", "stoner", "hood", "slapstick comedy"}) \
+            or "Horror" in gl or ("Crime" in gl and "Action" not in gl) or rr < 0.1
+        return {"Dark comedy" if dark else "In-your-face comedy"}
     if g == "Drama":
-        if rr <= -0.35:
+        if kw & WAR_KW:
+            return {"War"}
+        if kw & {"prison", "prison riot", "prison life"}:
+            return {"Crime"}
+        if "History" in gl:
+            return {"History"}
+        if kw & {"slow cinema", "contemplative cinema"} or (rr <= -0.35 and c.get("lang") != "en" and not kw & GRIT):
             return {"Slow cinema"}
         return {"Quiet, intimate drama" if rr < 0.4 else "Big, gripping drama"}
     return {g}
@@ -141,7 +156,7 @@ def _gritty(c: dict) -> bool:
 # Crowd scores favour prestige and punish pulp you love (Gamer sits under 6), so the floor only keeps out junk. The vote
 # count stays: it says whether a copy can be found.
 FLOOR = {"Crime": (4.8, 150), "Science Fiction": (4.8, 150), "Thriller": (4.8, 200), "Mystery": (4.8, 200), "Documentary": (6.6, 40), "Horror": (4.8, 150)}
-PER_DIR = 3     # films one director may have on a page
+PER_DIR = 6     # films one director may have on a page
 
 
 def _floor_ok(G: str, c: dict) -> bool:

@@ -35,7 +35,7 @@ from .settings import load
 STATE = PATHS.state / "autopilot.json"
 POOL = PATHS.out / "autopilot_pool.json"
 DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 2,
-            "variety": 0.6, "min_stars": 3.6, "include_watchlist": True,
+            "variety": 0.6, "min_stars": 3.0, "include_watchlist": True,
             "target_tb": 0.0}                # stop once the movies drive holds this much (0 = only min_free_gb decides)
 FILL = PATHS.state / "fill_list.json"        # films to load first, in this order (you've seen this list)
 OLD = PATHS.state / "old_drive.json"         # films kept on a drive that's put away: never fetched again
@@ -239,6 +239,49 @@ def _lib_share(lib: dict, kind: str, key) -> float:
     return v / tot
 
 
+# what share of the autopilot's picks each kind of film should get: plenty to just enjoy, a little slow cinema
+MIX = {"Action": .14, "Thriller": .10, "Mystery": .05, "Neo-noir": .05, "Crime": .09, "Horror": .09, "Science Fiction": .11,
+       "Adventure": .07, "War": .05, "History": .01, "Fantasy": .02, "In-your-face comedy": .06, "Dark comedy": .04,
+       "Big, gripping drama": .05, "Quiet, intimate drama": .02, "Slow cinema": .02, "Romance": .04, "Documentary": .02}
+_KIND: dict[int, str] = {}
+
+
+def _pages() -> list[dict]:
+    """Every pick on the genre pages, best first on each page. They're ranked against your taste inside each genre and
+    already leave out anything too obscure to find, so popcorn films stand next to prestige ones instead of below them."""
+    try:
+        from .. import genres, nextup
+        out, had = [], set()
+        for g in genres.build()["genres"]:
+            for n, r in enumerate(g["recs"]):
+                if r["id"] in had:
+                    continue
+                had.add(r["id"])
+                _KIND[r["id"]] = g["g"]
+                c = nextup._cat().get(f"m{r['id']}") or {}
+                out.append({**r, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
+                            "page": 1 - n / max(1, len(g["recs"])), "ready": True})
+        return out
+    except Exception:
+        return []
+
+
+def _kind(tid: int) -> str:
+    if tid not in _KIND:
+        try:
+            from .. import genres, nextup
+            _KIND[tid] = next(iter(genres._genres_of(tid, {tid: nextup.register(tid)})), "")
+        except Exception:
+            _KIND[tid] = ""
+    return _KIND[tid]
+
+
+def _owed(kind: str, so_far: list[str]) -> float:
+    """-1 to 1: how far below (or above) its share this kind of film is among the recent picks."""
+    share = MIX.get(kind, 0.02)
+    return max(-1.0, min(1.0, 1 - so_far.count(kind) / (share * (len(so_far) + 8))))
+
+
 def _sim(a: dict, b: dict) -> float:
     s = 0.0
     if set(a.get("dir") or []) & set(b.get("dir") or []):
@@ -289,20 +332,21 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
         skip |= nextup._seen()               # never fetch something you've already watched, even after you delete it
     except Exception:
         pass
-    cands = [f for f in _pool() if f["id"] not in skip and (f.get("t") or "").lower() and
+    src = _pages() or _pool()
+    cands = [f for f in src if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
              f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor
              and (f.get("y") or 0) >= 1968]          # nothing before 1968 gets downloaded on its own
     try:
         from .. import taste
-        T = taste.pool_adjustments([f["id"] for f in _pool()])
+        T = taste.pool_adjustments([f["id"] for f in src])
         blocked = set(T["blocked"])
-        cands = [{**f, "mu": f["mu"] + T["adj"].get(f["id"], [0.0])[0], "rules": T["adj"].get(f["id"], [0, []])[1]}
+        cands = [{**f, "mu": f["mu"] + (0 if f.get("ready") else T["adj"].get(f["id"], [0.0])[0]), "rules": T["adj"].get(f["id"], [0, []])[1]}
                  for f in cands if f["id"] not in blocked]
     except Exception:
         pass
-    cands = [f for f in cands if f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
-    cands.sort(key=lambda f: -f["mu"])
+    cands = [f for f in cands if f.get("ready") or f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
+    cands.sort(key=lambda f: -f.get("page", f["mu"]))
     if not cands:
         return []
     recent = [h for h in st["history"] if h.get("t", 0) > time.time() - 30 * 86400]
@@ -311,18 +355,19 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     span = max(0.25, hi_ - lo_)
     lam = S["variety"]
     picked: list[dict] = []
-    pool = cands[:400]
+    pool = cands[:800]
     for _ in range(min(n, len(pool))):
         best, best_s = None, -math.inf
+        kinds = [_kind(x["tmdb"] if "tmdb" in x else x["id"]) for x in recent + picked]
         for f in pool:
             if f in picked:
                 continue
-            rel = (f["mu"] - lo_) / span
+            rel = f["page"] if "page" in f else (f["mu"] - lo_) / span
             red = max([_sim(f, p) for p in picked + recent] or [0.0])
             c = (f.get("c") or [None])[0]
             nov = (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
             dnov = (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
-            s = (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") else 0)
+            s = 0.6 * lam * _owed(_kind(f["id"]), kinds) + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") else 0)
             if s > best_s:
                 best, best_s = f, s
         if best is None:

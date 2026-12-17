@@ -50,6 +50,8 @@ def _pool():
 # how strongly each TMDB genre claims a film it's tagged with: specific genres beat catch-alls (Drama, Thriller, Adventure)
 CLAIM = {"Documentary": 3.5, "Horror": 1.6, "War": 1.6, "Science Fiction": 2.0, "Comedy": 0.8, "Action": 0.7, "Romance": 0.5, "Crime": 0.5,
          "Fantasy": 0.4, "Mystery": 0.3, "History": 0.2, "Thriller": 0.0, "Adventure": -0.3, "Drama": -0.8}
+THRILL = {"hostage", "hostage-taking", "negotiator", "conspiracy", "assassination", "espionage", "political thriller",
+          "cover-up", "wrongly accused", "whistleblower"}     # tagged Action, but the pull is the situation
 
 
 def _genres_of(tid: int, reg: dict) -> set[str]:
@@ -65,6 +67,10 @@ def _genres_of(tid: int, reg: dict) -> set[str]:
     score = {g: (3 - min(k, 3)) + CLAIM[g] for k, g in enumerate(gl)}
     if "Action" in score and ({"History", "War"} & set(gl) or rr < 0.4):   # epics and slow films aren't action
         score["Action"] -= 3
+    if "Western" in nextup._lit(c.get("genres"), []) and "Comedy" not in score:       # TMDB files most westerns under Drama
+        score["Adventure"] = max(score.values()) + 0.1
+    if "Action" in score and "Thriller" in score and "Drama" in score and kw & THRILL:
+        score["Thriller"] = max(score.values()) + 0.1
     # Sci-fi means serious, idea-driven science fiction (Aniara, Interstellar, Stalker, Solaris): not animation,
     # superheroes, YA dystopias, family films or comic-book adventure; those lean to Adventure/Action/Fantasy instead
     if "Science Fiction" in score:
@@ -132,8 +138,10 @@ def _gritty(c: dict) -> bool:
     return len(kw & GRIT) >= 2 and len(kw & SOFT) <= 1 and "Family" not in nextup._lit(c.get("genres"), [])
 
 
-# quality floors for genres full of filler (crowd rating, number of votes)
-FLOOR = {"Crime": (6.0, 150), "Science Fiction": (6.2, 150), "Thriller": (6.4, 300), "Mystery": (6.4, 200), "Documentary": (6.6, 40), "Horror": (5.6, 150)}
+# Crowd scores favour prestige and punish pulp you love (Gamer sits under 6), so the floor only keeps out junk. The vote
+# count stays: it says whether a copy can be found.
+FLOOR = {"Crime": (4.8, 150), "Science Fiction": (4.8, 150), "Thriller": (4.8, 200), "Mystery": (4.8, 200), "Documentary": (6.6, 40), "Horror": (4.8, 150)}
+PER_DIR = 3     # films one director may have on a page
 
 
 def _floor_ok(G: str, c: dict) -> bool:
@@ -346,7 +354,7 @@ def build(force: bool = False) -> dict:
                     c = cat.get(f"m{t}") or {}
                     crew = nextup._lit(c.get("crew"), {}) or {}
                     d = [p[-1] if isinstance(p, (list, tuple)) else p for p in (crew.get("director") or [])][:1]
-                    if d and dirs[d[0]] >= 1:
+                    if d and dirs[d[0]] >= PER_DIR:
                         continue
                     c0 = (nextup._lit(c.get("countries"), []) or ["?"])[0]
                     if ccount[c0] >= (60 if c0 == "US" else 15):   # no one country floods a genre

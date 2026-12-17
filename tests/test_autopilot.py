@@ -9,6 +9,7 @@ def _setup(monkeypatch, tmp_path, pool):
     monkeypatch.setattr(autopilot, "STATE", tmp_path / "ap.json")
     monkeypatch.setattr(autopilot, "library", lambda force=False: lib)
     monkeypatch.setattr(autopilot, "_pool", lambda: pool)
+    monkeypatch.setattr(autopilot, "_pages", lambda: [])
     monkeypatch.setattr(autopilot, "_excluded_ids", lambda: set())
     from cinema import guide
     monkeypatch.setattr(guide, "load", lambda: {"recs": {}, "avoid": {}})
@@ -46,7 +47,7 @@ def test_same_director_is_spread_out_and_library_films_skipped(monkeypatch, tmp_
 
 
 def test_quality_floor(monkeypatch, tmp_path):
-    _setup(monkeypatch, tmp_path, [f(5, 3.0, "US", 2000, "x")])
+    _setup(monkeypatch, tmp_path, [f(5, 2.4, "US", 2000, "x")])
     assert autopilot.plan(3) == []
 
 

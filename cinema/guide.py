@@ -11,6 +11,7 @@ from .config import PATHS
 
 SRC = PATHS.state / "discovery_guide.md"
 OUT = PATHS.state / "discovery_guide.json"
+YOURS = PATHS.state / "your_list.json"      # films you sent in chat with a reason each, and ones to mark down
 ENTRY = re.compile(r"^\s*(\d+)\.\s+\*\*(.+?)\s+\((\d{4})\)(?:\s+—\s+(High|Moderate|Context)[^*]*)?\*\*(?:\s+\*\*\[WL\]\*\*)?\s+—\s+(.+)$")
 _C: dict = {}
 
@@ -60,6 +61,17 @@ def load() -> dict:
             d = {}
         _C["g"] = {"recs": {int(k): v for k, v in (d.get("recs") or {}).items()},
                    "avoid": {int(k): v for k, v in (d.get("avoid") or {}).items()}}
+        try:
+            y = json.loads(YOURS.read_text(encoding="utf-8"))
+            for k, v in y.get("recs", {}).items():
+                if v["rank"] <= _C["g"]["recs"].get(int(k), {"rank": 999})["rank"]:
+                    _C["g"]["recs"][int(k)] = v
+                _C["g"]["avoid"].pop(int(k), None)
+            for k, v in y.get("avoid", {}).items():
+                _C["g"]["avoid"][int(k)] = v
+                _C["g"]["recs"].pop(int(k), None)
+        except (OSError, ValueError):
+            pass
     return _C["g"]
 
 

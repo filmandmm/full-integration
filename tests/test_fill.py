@@ -23,3 +23,9 @@ def test_list_goes_first_skips_old_drive_and_stops_at_target(monkeypatch, tmp_pa
     assert got == [(3, None)]                  # 1 is on the old drive, 2 is watched
     used[0] = 7.0
     assert "done" in A.step() and len(got) == 1
+
+
+def test_mix_holds_back_a_kind_that_already_had_its_share():
+    assert A._owed("Action", []) == 1
+    assert A._owed("Slow cinema", ["Slow cinema"]) < 0 < A._owed("Action", ["Action"])
+    assert abs(sum(A.MIX.values()) - 1) < 0.05

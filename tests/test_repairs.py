@@ -332,9 +332,12 @@ def ap(monkeypatch, tmp_path):
 
 
 def test_damaged_autopilot_state_recovers_from_its_backup(ap):
+    # Phase 2: state lives in SQLite; this covers the one-time import of a crash-damaged autopilot.json, written
+    # by the pre-database app with its .backup beside it
+    from cinema.io_utils import write_json_atomic
     A = ap
-    A._write({"settings": {"enabled": True, "shelf": 12}, "history": [{"tmdb": 1}]})
-    A._write({"settings": {"enabled": True, "shelf": 12}, "history": [{"tmdb": 1}, {"tmdb": 2}]})
+    write_json_atomic(A.STATE, {"settings": {"enabled": True, "shelf": 12}, "history": [{"tmdb": 1}]}, backup=True)
+    write_json_atomic(A.STATE, {"settings": {"enabled": True, "shelf": 12}, "history": [{"tmdb": 1}, {"tmdb": 2}]}, backup=True)
     A.STATE.write_text('{"settings": {"ena', encoding="utf-8")          # a crash mid-write
     st = A.state()
     assert st["settings"]["shelf"] == 12 and [h["tmdb"] for h in st["history"]] == [1]
@@ -555,9 +558,9 @@ def test_an_outage_is_one_incident_not_one_per_tick(monkeypatch, tmp_path):
     t0 = 1_000_000.0
     for k in range(0, 8 * 3600, 15):                   # all night
         plexhealth._incident({"t": t0 + k}, down)
-    assert len((tmp_path / "inc.jsonl").read_text().splitlines()) == 1
+    assert len(plexhealth.incidents()) == 1           # (Phase 2: incidents live in the state database)
     plexhealth._incident({"t": t0 + 8 * 3600 + 3600}, down)     # back after an hour up: a new incident
-    assert len((tmp_path / "inc.jsonl").read_text().splitlines()) == 2
+    assert len(plexhealth.incidents()) == 2
 
 
 def test_downloads_count_only_copies_writing_to_this_pc(monkeypatch):

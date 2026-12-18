@@ -62,6 +62,13 @@ class AcquireSettings:
     stall_hours: float = field(default_factory=lambda: _f("ACQUIRE_STALL_HOURS", 3))   # no progress this long = try another release
     wait_hours: float = field(default_factory=lambda: _f("ACQUIRE_WAIT_HOURS", 24))   # give up on a stalled TorBox download
     download_subtitles: bool = field(default_factory=lambda: _b("ACQUIRE_SUBTITLES", True))
+    # --- Private trackers: seeding obligations (no hit-and-runs). A private torrent keeps seeding on TorBox until
+    # this many hours after it finished, or until its ratio reaches PRIVATE_MIN_RATIO; public ones stop at once.
+    private_seed_hours: float = field(default_factory=lambda: _f("PRIVATE_SEED_HOURS", 240))
+    private_min_ratio: float = field(default_factory=lambda: _f("PRIVATE_MIN_RATIO", 1.0))
+    # --- Phone alerts via ntfy (free; off unless NTFY_TOPIC is set). Pick a long, unguessable topic name.
+    ntfy_topic: str = field(default_factory=lambda: _s("NTFY_TOPIC"))
+    ntfy_url: str = field(default_factory=lambda: _s("NTFY_URL", "https://ntfy.sh").rstrip("/"))
     # --- English subtitles for foreign-language films (OpenSubtitles.com, free API key) ---
     english_subs: bool = field(default_factory=lambda: _b("ENGLISH_SUBTITLES", True))
     opensubtitles_key: str = field(default_factory=lambda: _s("OPENSUBTITLES_API_KEY"))
@@ -99,7 +106,8 @@ class AcquireSettings:
     def public(self) -> dict:
         """What the app may see: which pieces are configured, never the secrets themselves."""
         return {"ready": not self.missing(), "missing": self.missing(), "sources": self.sources(),
-                "movies_dir": self.movies_dir, "max_resolution": self.max_resolution, "plex": bool(self.plex_token)}
+                "movies_dir": self.movies_dir, "max_resolution": self.max_resolution, "plex": bool(self.plex_token),
+                "push": bool(self.ntfy_topic), "private_seed_hours": self.private_seed_hours}
 
 
 def load() -> AcquireSettings:

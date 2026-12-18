@@ -1,0 +1,106 @@
+"""Look inside a downloaded film with ffprobe (part of FFmpeg, free) before it is renamed into place or swapped in.
+
+What it answers:
+  * embedded English subtitles: the subtitle step can skip its wait for Plex's scan when the file already has them;
+  * Dolby Vision profile: Profile 5 has no HDR10 base layer, so any player or TV without Dolby Vision shows it with
+    purple and green colours. Profiles 7 and 8 carry an HDR10 (or SDR) base and play everywhere;
+  * the real running time, so an upgrade only replaces your copy when the new file really is the film.
+
+ffprobe is found on PATH (or FFPROBE_PATH). Without it every check is skipped and the pipeline carries on as before.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+EN = {"en", "eng", "english"}
+TOLERANCE = 0.20                           # an upgrade's length must be within 20% of the film's runtime
+DV5_WARNING = ("Dolby Vision Profile 5 (no HDR10 fallback): it plays correctly only on a Dolby Vision TV through a "
+               "player that supports Profile 5; anything else shows purple and green colours")
+
+
+def ffprobe_path() -> str | None:
+    p = (os.environ.get("FFPROBE_PATH") or "").strip()
+    if p and Path(p).is_file():
+        return p
+    return shutil.which("ffprobe")
+
+
+def probe(path: str | Path, timeout: float = 90) -> dict | None:
+    """ffprobe's JSON for the file (streams and format), or None when ffprobe is missing or can't read it."""
+    exe = ffprobe_path()
+    p = Path(path)
+    if not exe or not p.is_file():
+        return None
+    try:
+        r = subprocess.run([exe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(p)],
+                           capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode != 0 or not r.stdout:
+            return None
+        return json.loads(r.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _lang(st: dict) -> str:
+    t = st.get("tags") or {}
+    return str(t.get("language") or t.get("LANGUAGE") or "").strip().lower()
+
+
+def _dv_profile(st: dict) -> int | None:
+    for sd in st.get("side_data_list") or []:
+        if "dovi" in str(sd.get("side_data_type", "")).lower() or "dv_profile" in sd:
+            try:
+                return int(sd.get("dv_profile"))
+            except (TypeError, ValueError):
+                return None
+    tag = str(st.get("codec_tag_string") or "").lower()
+    if tag in ("dvhe", "dvh1"):            # MP4 Dolby Vision without a configuration record: a single-layer profile 5
+        return 5
+    return None
+
+
+def parse(data: dict | None) -> dict | None:
+    """The facts the pipeline needs from ffprobe's JSON."""
+    if not data:
+        return None
+    streams = data.get("streams") or []
+    video = [s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
+    subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+    full_subs = [s for s in subs if not (s.get("disposition") or {}).get("forced")]       # forced-only = signs, not dialogue
+    english = any(_lang(s) in EN or "english" in str((s.get("tags") or {}).get("title") or "").lower() for s in full_subs)
+    v = video[0] if video else {}
+    dv = next((p for p in (_dv_profile(s) for s in video) if p is not None), None)
+    compat = None
+    for sd in v.get("side_data_list") or []:
+        if "dv_bl_signal_compatibility_id" in sd:
+            compat = sd.get("dv_bl_signal_compatibility_id")
+    try:
+        dur = float((data.get("format") or {}).get("duration") or v.get("duration") or 0) or None
+    except (TypeError, ValueError):
+        dur = None
+    transfer = str(v.get("color_transfer") or "").lower()
+    hdr = "dv" if dv else "hdr10" if transfer in ("smpte2084", "arib-std-b67") else None
+    warn = DV5_WARNING if dv == 5 or (dv is not None and compat == 0) else None
+    return {"duration_s": dur, "duration_min": round(dur / 60, 1) if dur else None, "english_subs": english,
+            "sub_langs": sorted({_lang(s) for s in subs if _lang(s)}), "dv_profile": dv, "dv_compat": compat,
+            "hdr": hdr, "video_codec": v.get("codec_name"), "height": v.get("height"), "dv_warning": warn}
+
+
+def inspect(path: str | Path) -> dict | None:
+    """parse(probe(path)): None when ffprobe isn't installed or the file can't be read."""
+    return parse(probe(path))
+
+
+def runtime_ok(info: dict | None, runtime_min: float | None, tolerance: float = TOLERANCE) -> tuple[bool, str]:
+    """Is the file's length within ``tolerance`` of the film's runtime? Unknown on either side passes."""
+    if not info or not info.get("duration_s") or not runtime_min:
+        return True, "length not checked"
+    got = info["duration_s"] / 60
+    if abs(got - runtime_min) <= tolerance * runtime_min:
+        return True, f"runs {got:.0f} min (film: {runtime_min:.0f} min)"
+    return False, f"the new file runs {got:.0f} min but the film runs {runtime_min:.0f} min"

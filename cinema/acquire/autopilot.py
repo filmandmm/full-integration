@@ -14,7 +14,8 @@ Which film is "next" (``plan``):
   ``variety`` (0–1) sets how hard that trade is pushed; 0.6 means a 4.3★ film from a country you have plenty
   of will usually lose to a 4.1★ one from a country you have none of.
 
-Guardrails (all editable in the app, saved to data/state/autopilot.json): shelf size, size cap per film,
+Guardrails (all editable in the app, saved in the state database data/state/cinema.db; the old
+data/state/autopilot.json is imported once and kept as an archive): shelf size, size cap per film,
 minimum free space left on the movies drive, at most N autopilot downloads at once.
 """
 from __future__ import annotations
@@ -30,8 +31,8 @@ from collections import Counter
 from pathlib import Path
 
 from ..config import PATHS
-from ..io_utils import backup_path, write_json_atomic
-from . import jobs
+from ..io_utils import backup_path
+from . import jobs, store
 from .settings import load
 
 STATE = PATHS.state / "autopilot.json"
@@ -56,8 +57,45 @@ def _load_json(p: Path):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _db() -> Path:
+    return store.db_for(STATE)
+
+
+def _import(con, src: Path) -> bool:
+    """One-time import of autopilot.json (its backup if a crash damaged it). The damaged original is copied aside to
+    ``.corrupt`` once, and never changed."""
+    d = _read_json()
+    if not isinstance(d, dict) or d.get("_corrupt"):
+        return False
+    try:
+        _load_json(STATE)
+    except ValueError:
+        aside = STATE.with_name(STATE.name + ".corrupt")
+        if not aside.exists():
+            try:
+                aside.write_bytes(STATE.read_bytes())
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return store.import_autopilot_json(con, src, read=lambda: d)
+
+
 def _read() -> dict:
-    """The saved state. A damaged file (a crash mid-write) falls back to ``autopilot.json.backup``; when neither
+    """The saved state: from the database, after importing autopilot.json if it is new or has changed. With nothing
+    in the database, the old file's rules apply (a damaged file with no usable backup is reported as damaged)."""
+    try:
+        store.ensure_imported(_db(), "autopilot", STATE, _import)
+        d = store.load_autopilot(_db())
+        if d is not None:
+            return d
+    except Exception as e:     # database unreadable: fall back to the file
+        LOG.warning("autopilot state database unreadable (%s); reading %s", e, STATE.name)
+    return _read_json()
+
+
+def _read_json() -> dict:
+    """autopilot.json itself. A damaged file (a crash mid-write) falls back to ``autopilot.json.backup``; when neither
     parses, the history is reported as damaged instead of silently starting from nothing."""
     if not STATE.exists():
         return {}
@@ -90,7 +128,12 @@ def state() -> dict:
 
 
 def _unrecoverable() -> bool:
-    """The state file exists, doesn't parse, and neither does its backup."""
+    """Nothing saved in the database, and the old state file exists but neither it nor its backup parses."""
+    try:
+        if store.load_autopilot(_db()) is not None:
+            return False
+    except Exception:
+        pass
     if not STATE.exists():
         return False
     for p in (STATE, backup_path(STATE)):
@@ -106,18 +149,8 @@ def _write(st: dict) -> None:
     if st.get("_corrupt") or _unrecoverable():
         raise StateCorrupt(f"{STATE} is damaged and has no usable backup; not overwriting it with defaults "
                            "(fix or remove the file to start fresh)")
-    try:                       # damaged but recovered from the backup: keep the broken original aside, once
-        _load_json(STATE)
-    except ValueError:
-        aside = STATE.with_name(STATE.name + ".corrupt")
-        if not aside.exists():
-            try:
-                aside.write_bytes(STATE.read_bytes())
-            except OSError:
-                pass
-    except OSError:
-        pass
-    write_json_atomic(STATE, {k: v for k, v in st.items() if k != "_corrupt"}, indent=1, backup=True)
+    store.ensure_imported(_db(), "autopilot", STATE, _import)     # never let a later import undo this write
+    store.save_autopilot(_db(), {k: v for k, v in st.items() if k != "_corrupt"})
 
 
 def update_settings(new: dict) -> dict:
@@ -226,6 +259,26 @@ def _on_disk(m: dict, roots: dict) -> bool:
     return False
 
 
+def plex_link(lib: dict, tmdb_id: int) -> str | None:
+    """Plex Web deep link to an owned film (opens the Plex app on a phone that has it)."""
+    from urllib.parse import quote
+    rk = (lib.get("rating_keys") or {}).get(int(tmdb_id))
+    if not rk or not lib.get("machine"):
+        return None
+    return f"https://app.plex.tv/desktop/#!/server/{lib['machine']}/details?key={quote('/library/metadata/' + str(rk), safe='')}"
+
+
+def owned_unwatched(lib: dict | None = None) -> set[int]:
+    """Films in your Plex that you haven't watched (neither in Plex nor on Letterboxd)."""
+    lib = lib if lib is not None else library()
+    try:
+        from .. import nextup
+        seen = nextup._seen()
+    except Exception:
+        seen = set()
+    return set(lib.get("tmdb") or ()) - set(lib.get("watched") or ()) - seen
+
+
 def invalidate_library() -> None:
     """Forget the cached Plex library, so the next look sees a film that just finished."""
     _T["lib_t"] = 0.0
@@ -238,7 +291,7 @@ def library(force: bool = False) -> dict:
     s = load()
     from .plex import Plex
     plex = Plex(s.plex_url, s.plex_token)
-    tm, keys, watched = set(), set(), set()
+    tm, keys, watched, rkeys = set(), set(), set(), {}
     countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
     n = 0
     roots: dict[str, bool] = {}
@@ -252,6 +305,8 @@ def library(force: bool = False) -> dict:
                 gid = g.get("id", "")
                 if gid.startswith("tmdb://") and gid[7:].isdigit():
                     tm.add(int(gid[7:]))
+                    if m.get("ratingKey"):
+                        rkeys.setdefault(int(gid[7:]), str(m["ratingKey"]))
                     if m.get("viewCount"):
                         watched.add(int(gid[7:]))
             keys.add(((m.get("title") or "").lower(), m.get("year")))
@@ -261,8 +316,12 @@ def library(force: bool = False) -> dict:
                 genres[g.get("tag")] += 1
             if m.get("year"):
                 decades[m["year"] // 10 * 10] += 1
+    try:                       # the server's id, for "Play in Plex" links
+        machine = ((plex._get("/identity") or {}).get("MediaContainer") or {}).get("machineIdentifier")
+    except Exception:
+        machine = None
     lib = {"n": n, "tmdb": tm, "keys": keys, "countries": countries, "decades": decades, "genres": genres,
-           "watched": watched}
+           "watched": watched, "rating_keys": rkeys, "machine": machine}
     _T.update(lib=lib, lib_t=time.time())
     return lib
 

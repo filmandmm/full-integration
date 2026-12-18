@@ -730,7 +730,8 @@ def _lang(tmdb_id: int) -> str:
     return str((_cat().get(f"m{tmdb_id}") or {}).get("lang") or "en")
 
 
-def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
+def picks(last: dict, n: int = 10, lang: str | None = None, owned_only: bool = False) -> dict:
+    """``owned_only``: only unwatched films already in your Plex, with no penalty for owning them."""
     emb = _embeddings()
     v, how = _vector(last["id"])
     if v is None:
@@ -748,7 +749,15 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     ok &= np.array([not _JUNK.search(str(t)) for t in P["t"]])
     _c = _cat()
     ok &= np.array([float((_c.get(f"m{int(i)}") or {}).get("vote_avg") or 10) >= 4.8 or int((_c.get(f"m{int(i)}") or {}).get("vote_count") or 0) < 50 for i in P["ids"]])
-    ok &= np.array([findable(_c.get(f"m{int(i)}") or {}) for i in P["ids"]])   # nothing too obscure to find
+    if owned_only:             # it's on your drive, so "too obscure to find" doesn't apply
+        from .acquire import autopilot
+        mine = autopilot.owned_unwatched()
+        ok &= np.array([int(i) in mine for i in P["ids"]])
+    else:
+        ok &= np.array([findable(_c.get(f"m{int(i)}") or {}) for i in P["ids"]])   # nothing too obscure to find
+    if not ok.any():
+        return {"items": [], "note": "None of your unwatched films in Plex fit here yet." if owned_only else
+                "Nothing left to suggest here."}
     base = float(emb["b_now"] or np.median(mu))
     # score each film against your norm for its own kind of film (see appetite.py), not raw predicted stars
     from . import appetite
@@ -756,7 +765,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     z = (rel - np.median(rel)) / max(rel.std(), 1e-6)
     zc = np.clip(z, -2, 3) / 3
     # variety: films already shown after other recent watches sink, owned ones sink a little, plus a daily shuffle
-    shown = _shown_get(); lib = _plex_ids()
+    shown = _shown_get(); lib = set() if owned_only else _plex_ids()
     day = time.strftime("%Y%m%d")
     zc = zc - np.array([0.14 * min(len([k for k in shown.get(str(i), []) if k != str(last["id"])]), 5)
                         + (0.12 if int(i) in lib else 0.0)
@@ -858,7 +867,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     for i in np.where(ok & (sims <= q(0.3)))[0]:
         if not usable(i):
             continue
-        if int((_cat().get(f"m{pids[i]}") or {}).get("vote_count") or 0) < 1500:   # a 180 is a well-known change of pace
+        if not owned_only and int((_cat().get(f"m{pids[i]}") or {}).get("vote_count") or 0) < 1500:   # a 180 is a well-known change of pace
             continue
         f = taste.features(pids[i])
         axes = []
@@ -926,26 +935,29 @@ def picks(last: dict, n: int = 10, lang: str | None = None) -> dict:
     if rut_state()["rut"] and mode not in ("loved", "liked"):   # rough patch: lead with the clear change of pace, keep close matches last
         order = ["flip", "inspired", "similar"]
     items = [x for tier in order for x in out[tier]]
-    _shown_add(last["id"], [x["id"] for x in items])
+    if not owned_only:
+        _shown_add(last["id"], [x["id"] for x in items])
     return {"items": items, "tiers": [[t, TIERS[t]] for t in order], "placed": how, "film": X, "mode": mode,
             "mode_text": MODE_TEXT[mode], "rating": rating, "mean": round(mean, 2), "register": xk, "tell": tell}
 
 
-def report(force: bool = False) -> dict:
+def report(force: bool = False, owned_only: bool = False) -> dict:
     with _LOCK:
         if force:
             _C["rss_t"] = 0.0
         last = last_watch()
         if not last:
             return {"last": None, "items": []}
-        r = picks(last, lang="en")
-        f = picks(last, lang="xx")
+        r = picks(last, lang="en", owned_only=owned_only)
+        f = picks(last, lang="xx", owned_only=owned_only)
         for it in r.get("items", []):
             it["sec"] = "en"
         for it in f.get("items", []):
             it["sec"] = "xx"
         extra = []
         try:
+            if owned_only:
+                raise LookupError("your Plex only: no extra lanes")
             from . import explore
             ex = explore.after(last["id"])
             for lane in ("reliable", "rewatch"):
@@ -961,5 +973,5 @@ def report(force: bool = False) -> dict:
         rated = _embeddings()["rated"].get(last["id"])
         if rated and last.get("rating") is None:
             last["rating"] = rated.get("r")
-        return {"last": last, "items": r["items"], "placed": r.get("placed"), "note": r.get("note"), "mode": r.get("mode"),
+        return {"owned_only": owned_only, "last": last, "items": r["items"], "placed": r.get("placed"), "note": r.get("note"), "mode": r.get("mode"),
                 "mode_text": r.get("mode_text"), "mean": r.get("mean"), "rut": rut_state(), "tiers": r.get("tiers"), "tell": r.get("tell") or {}, "aspects": ASPECTS}

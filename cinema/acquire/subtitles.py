@@ -127,25 +127,106 @@ def _same_film(r: dict, imdb: str | None, tmdb: int | None) -> bool:
 PIVOT = ["it", "es", "fr", "pt-BR", "pt-PT", "de", "nl", "sv", "da", "no", "ro", "pl", "cs", "ru"]
 
 
+MYMEMORY = "https://api.mymemory.translated.net/get"
+BATCH_BYTES = 450                   # MyMemory refuses a query over 500 bytes (UTF-8)
+_SEP = "\n"
+
+
+def _cues(text: str) -> list[list[str]]:
+    return [b.splitlines() for b in re.split(r"\r?\n\r?\n", text.strip())]
+
+
+def _argos(lang: str):
+    """A local, offline translator (argostranslate, optional) from ``lang`` to English, or None."""
+    try:
+        import argostranslate.translate as at        # noqa: PLC0415  (optional dependency)
+    except Exception:
+        return None
+    try:
+        langs = {x.code: x for x in at.get_installed_languages()}
+        if lang in langs and "en" in langs:
+            tr = langs[lang].get_translation(langs["en"])
+            if tr:
+                return tr.translate
+    except Exception:
+        return None
+    return None
+
+
+def _mymemory(q: str, lang: str, log) -> str | None:
+    r = request("GET", MYMEMORY, params={"q": q, "langpair": f"{lang}|en"}, timeout=30) or {}
+    tr = (r.get("responseData") or {}).get("translatedText")
+    if r.get("responseStatus") not in (200, "200") or not tr or "MYMEMORY WARNING" in tr.upper():
+        log(f"translation stopped: {(tr or r.get('responseDetails') or 'no answer')[:120]}")
+        return None
+    return tr
+
+
+def _batches(bodies: list[str], limit: int = BATCH_BYTES) -> list[list[str]]:
+    """Group cue texts into queries under ``limit`` bytes, one cue per line."""
+    out, cur, size = [], [], 0
+    for b in bodies:
+        n = len(b.encode("utf-8")) + 1
+        if cur and size + n > limit:
+            out.append(cur)
+            cur, size = [], 0
+        cur.append(b)
+        size += n
+    if cur:
+        out.append(cur)
+    return out
+
+
 def translate_srt(text: str, src: str, log=print) -> str | None:
-    """Machine-translate an .srt cue by cue (MyMemory, free, no key; a few thousand characters a day)."""
+    """Machine-translate an .srt to English. Uses argostranslate when it is installed with this language (offline,
+    unlimited); otherwise MyMemory (free, no key, a few thousand characters a day), sending many cues per request in
+    batches under its size limit instead of one request per cue. A batch that comes back with the wrong number of
+    lines is retried cue by cue, so timing never drifts."""
     lang = src.split("-")[0]
-    blocks = re.split(r"\r?\n\r?\n", text.strip())
-    out, cache = [], {}
-    for b in blocks:
-        lines = b.splitlines()
+    blocks = _cues(text)
+    bodies = []
+    for lines in blocks:
         if len(lines) >= 3 and "-->" in lines[1]:
             body = " / ".join(l.strip() for l in lines[2:] if l.strip())
-            if body and body not in cache:
-                r = request("GET", "https://api.mymemory.translated.net/get",
-                            params={"q": body[:480], "langpair": f"{lang}|en"}, timeout=30) or {}
-                tr = (r.get("responseData") or {}).get("translatedText")
-                if r.get("responseStatus") not in (200, "200") or not tr or "MYMEMORY WARNING" in tr.upper():
-                    log(f"translation stopped: {(tr or r.get('responseDetails') or 'no answer')[:120]}")
-                    return None
-                cache[body] = tr
-                time.sleep(0.3)
-            lines = lines[:2] + [x.strip() for x in cache.get(body, "").split(" / ")]
+            if body and body not in bodies:
+                bodies.append(body)
+    tr: dict[str, str] = {}
+    local = _argos(lang)
+    if local:
+        log(f"translating {len(bodies)} lines offline with argostranslate ({lang} to en)")
+        for b in bodies:
+            try:
+                tr[b] = local(b)
+            except Exception as e:
+                log(f"offline translation failed ({e}); using MyMemory")
+                tr.clear()
+                break
+    if len(tr) < len(bodies):
+        todo = [b for b in bodies if b not in tr]
+        for batch in _batches([b[:BATCH_BYTES // 2] if len(b.encode("utf-8")) > BATCH_BYTES else b for b in todo]):
+            got = _mymemory(_SEP.join(batch), lang, log)
+            if got is None:
+                return None
+            parts = got.split(_SEP)
+            if len(parts) != len(batch):              # the translator merged or split lines: do this batch one by one
+                parts = []
+                for b in batch:
+                    one = _mymemory(b, lang, log)
+                    if one is None:
+                        return None
+                    parts.append(one)
+                    time.sleep(0.3)
+            for b, t in zip(batch, parts):
+                tr[b] = t.strip()
+            time.sleep(0.3)
+        for b in todo:                                # long cues were trimmed to fit: map them back by prefix
+            if b not in tr:
+                tr[b] = tr.get(b[:BATCH_BYTES // 2], b)
+    out = []
+    for lines in blocks:
+        if len(lines) >= 3 and "-->" in lines[1]:
+            body = " / ".join(l.strip() for l in lines[2:] if l.strip())
+            lines = lines[:2] + [x.strip() for x in tr.get(body, body).split(" / ")]
         out.append("\n".join(lines))
     return "\n\n".join(out) + "\n"
 
@@ -232,6 +313,13 @@ def ensure_english(s: AcquireSettings, plex, section: str, film: dict, video: Pa
         return "English-language film: no subtitles needed" if lang == "en" else "language unknown: skipped subtitles"
     if has_english_file(video):
         return "English subtitles came with the release"
+    emb = film.get("embedded_english")
+    if emb is None:            # look inside the file first: no need to wait for Plex's scan to say so
+        from . import probe
+        info = probe.inspect(video)
+        emb = bool(info and info.get("english_subs"))
+    if emb:
+        return "English subtitles are embedded in the file"
     # ask Plex (it reads embedded tracks while scanning); give the scan a moment to finish
     t0, verdict = time.time(), None
     from .plex import plex_path

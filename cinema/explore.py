@@ -114,7 +114,17 @@ def _base() -> dict:
     return _C
 
 
-def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
+def _owned_unwatched() -> set[int]:
+    try:
+        from .acquire import autopilot
+        return autopilot.owned_unwatched()
+    except Exception:
+        return set()
+
+
+def _scores(seed_extra: str = "", owned_only: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """``owned_only``: "Watch tonight from my Plex". No penalty for owning a film; only unwatched films already in
+    your Plex pass, and the closeness floor is dropped (you chose to own them)."""
     B = _base()
     from . import taste
     T = taste.pool_adjustments(B["ids"])
@@ -124,7 +134,7 @@ def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
     day = time.strftime("%Y%m%d")
     lib = nextup._plex_ids()
     dup = np.array([0.15 * min(len([d for d in shown.get(str(i), []) if d != day]), 5) for i in B["ids"]])
-    owned = np.array([0.3 if i in lib else 0.0 for i in B["ids"]])
+    owned = np.zeros(len(B["ids"])) if owned_only else np.array([0.3 if i in lib else 0.0 for i in B["ids"]])
     bias = duel_bias()
     nudge = np.zeros(len(B["ids"]))
     if bias:
@@ -133,14 +143,18 @@ def _scores(seed_extra: str = "") -> tuple[np.ndarray, np.ndarray]:
     if "app" not in B:
         B["app"], B["rel"] = appetite.relative(B["ids"], nextup._embeddings()["pool"]["E"], B["mu"])
     score = B["rel"] + adj - 0.75 * B["generic"] - dup - owned + np.clip(nudge, -0.4, 0.4)
+    if owned_only:
+        mine = _owned_unwatched()
+        ok = np.array([i in mine and i not in blocked for i in B["ids"]])
+        return score, ok
     ok = np.array([i not in blocked and not nextup._JUNK.search(str(t)) and nextup.findable(nextup._cat().get(f"m{i}") or {}, 60)
                    for i, t in zip(B["ids"], nextup._embeddings()["pool"]["t"])]) & (B["near"] >= B["q_near"]) & ((B["mu"] + adj >= 2.9) | (np.array([m["vc"] >= 800 and m["va"] >= 5.5 for m in B["meta"]]) & (B["mu"] + adj >= 2.6))) & np.array([m["va"] >= 4.8 or m["vc"] < 50 for m in B["meta"]]) & np.array([("Family" not in m["g"] and "Animation" not in m["g"]) or mu_ >= 3.6 for m, mu_ in zip(B["meta"], B["mu"] + adj)])
     return score, ok
 
 
 class _Picker:
-    def __init__(self, seed: str):
-        self.score, self.ok = _scores()
+    def __init__(self, seed: str, owned_only: bool = False):
+        self.score, self.ok = _scores(owned_only=owned_only)
         self.used: set[int] = set()
         self.rng = random.Random(seed)
         self.B = _base()
@@ -205,7 +219,7 @@ def _like(i: int) -> str:
     return out
 
 
-def lanes(seed: str = "") -> dict:
+def lanes(seed: str = "", owned_only: bool = False) -> dict:
     """Discover, rebuilt as five sections, each row with one clear job and a matching method that fits its title:
     tonight (best bets), because you loved (anchored on one named film, matched on closeness AND tone), sides of
     your taste (territories), moods (plain-language kinds of night), go further (decades, countries, gems), and
@@ -214,14 +228,14 @@ def lanes(seed: str = "") -> dict:
         B = _base()
         day = time.strftime("%Y%m%d")
         rng = random.Random(day + seed)
-        pk = _Picker(day + seed)
+        pk = _Picker(day + seed, owned_only=owned_only)
         n = len(B["ids"])
         emb = nextup._embeddings(); P = emb["pool"]; R = emb["rated"]
         meta = B["meta"]
         out = []
 
         def add(sec, key, title, blurb, idx, why=None):
-            if len(idx) >= 4:
+            if len(idx) >= (2 if owned_only else 4):
                 out.append({"sec": sec, "k": key, "title": title, "blurb": blurb,
                             "items": [_card(i, why(i) if why else _like(i)) for i in idx]})
 
@@ -312,6 +326,11 @@ def lanes(seed: str = "") -> dict:
             pk.take((B["cdist"] <= np.quantile(B["cdist"], 0.2)) & known))
 
         # ---- Your lists
+        if owned_only:              # your Plex already: no rewatches, and the shown-history is left alone
+            secs = [["tonight", "Tonight"], ["because", "Because you loved"], ["sides", "Sides of your taste"],
+                    ["moods", "Moods"], ["further", "Go further"]]
+            return {"lanes": out, "pool": int(pk.ok.sum()), "owned_only": True,
+                    "secs": [x for x in secs if any(L["sec"] == x[0] for L in out)]}
         wl = _watchlist()
         if wl:
             add("lists", "wl", "From your watchlist", "Films you saved, ranked by how much you'll actually enjoy them.",
@@ -418,7 +437,7 @@ def _note(ids):
 MOODS = {"dark": lambda t: t <= -0.3, "light": lambda t: t >= 0.3, "any": lambda t: True}
 
 
-def find(mood="any", length="any", era="any", colour="any", genre="any", n=24, seed="") -> dict:
+def find(mood="any", length="any", era="any", colour="any", genre="any", n=24, seed="", owned_only: bool = False) -> dict:
     """The filter panel: mood, length, era, colour family, genre."""
     with _L:
         B = _base(); cols = nextup._colours()
@@ -433,7 +452,7 @@ def find(mood="any", length="any", era="any", colour="any", genre="any", n=24, s
             from . import taste
             tone = np.array([nextup._tone(set(taste.features(i))) if mask[k] else 0 for k, i in enumerate(B["ids"])])
             mask &= np.array([MOODS[mood](t) for t in tone])
-        pk = _Picker(seed or str(time.time()))
+        pk = _Picker(seed or str(time.time()), owned_only=owned_only)
         idx = pk.take(mask, n=n, temp=0.3, top=400)
         return {"items": [_card(i, _like(i)) for i in idx], "matched": int((mask & pk.ok).sum())}
 

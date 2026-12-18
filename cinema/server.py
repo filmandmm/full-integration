@@ -79,6 +79,51 @@ class Handler(SimpleHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return not origin or urlsplit(origin).netloc == (self.headers.get("Host") or "")
 
+    def _events_ok(self, query: dict) -> bool:
+        """The live feed is a plain GET (EventSource can't send headers): with CINEMA_TOKEN set, the token may come
+        as ?token=; without one, refuse requests other websites make from your browser."""
+        from urllib.parse import urlsplit
+        tok = os.environ.get("CINEMA_TOKEN")
+        if tok:
+            return self.headers.get("X-Cinema-Token") == tok or (query.get("token") or [""])[0] == tok
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+            return False
+        return (self.headers.get("Sec-Fetch-Site") or "same-origin") in ("same-origin", "none")
+
+    def _sse(self, query: dict) -> None:
+        """Server-Sent Events: one ``job`` event per visible change, a comment every 15 s to keep proxies open.
+        Closes after 10 minutes; the browser reconnects with Last-Event-ID and misses nothing still buffered."""
+        import time as _t
+        from .acquire import notify
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            seq = int(self.headers.get("Last-Event-ID") or (query.get("since") or ["-1"])[0])
+        except ValueError:
+            seq = -1
+        if seq < 0 or seq > notify.current_seq():
+            seq = notify.current_seq()
+        end = _t.time() + 600
+        try:
+            self.wfile.write(f"retry: 3000\nevent: hello\ndata: {json.dumps({'seq': seq})}\n\n".encode())
+            self.wfile.flush()
+            while _t.time() < end:
+                evs = notify.since(seq, timeout=15)
+                if not evs:
+                    self.wfile.write(b": ping\n\n")
+                for n, e in evs:
+                    self.wfile.write(f"id: {n}\nevent: {e.get('type', 'job')}\ndata: {json.dumps(e, default=str)}\n\n".encode())
+                    seq = n
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        self.close_connection = True
+
     def _json(self, code: int, obj) -> None:
         b = json.dumps(obj).encode()
         self.send_response(code)
@@ -103,12 +148,17 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         from urllib.parse import parse_qs, urlparse
         u = urlparse(self.path)
+        owned = (parse_qs(u.query).get("owned") or ["0"])[0] in ("1", "true", "yes")
+        if u.path == "/api/plex/events":
+            if not self._events_ok(parse_qs(u.query)):
+                return self._json(401, {"error": "token required"})
+            return self._sse(parse_qs(u.query))
         if u.path == "/api/next":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
             try:
                 from . import nextup
-                return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh"))))
+                return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh")), owned_only=owned))
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path in ("/api/genres", "/api/genre"):
@@ -118,7 +168,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 if u.path == "/api/genres":
                     return self._json(200, genres.summary())
-                return self._json(200, genres.one((parse_qs(u.query).get("g") or [""])[0]))
+                return self._json(200, genres.one((parse_qs(u.query).get("g") or [""])[0], owned_only=owned))
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path.startswith("/api/discover"):
@@ -128,11 +178,12 @@ class Handler(SimpleHTTPRequestHandler):
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             try:
                 if u.path == "/api/discover":
-                    return self._json(200, explore.lanes(q.get("seed", "")))
+                    return self._json(200, explore.lanes(q.get("seed", ""), owned_only=owned))
                 if u.path == "/api/discover/rewatch":
                     return self._json(200, explore.rewatch_page(q.get("seed", "")))
                 if u.path == "/api/discover/find":
-                    return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q}))
+                    return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q},
+                                                        owned_only=owned))
                 if u.path == "/api/discover/surprise":
                     return self._json(200, explore.surprise(q.get("seed", "")))
                 if u.path == "/api/discover/duel":
@@ -202,10 +253,14 @@ class Handler(SimpleHTTPRequestHandler):
             from .acquire.settings import load
             try:
                 from .acquire import autopilot
-                lib = sorted(autopilot.library().get("tmdb") or ())
+                L = autopilot.library()
+                lib = sorted(L.get("tmdb") or ())
+                links = {"machine": L.get("machine"), "keys": {str(k): v for k, v in (L.get("rating_keys") or {}).items()}}
+                unwatched = sorted(autopilot.owned_unwatched(L))
             except Exception:
-                lib = []
-            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib})
+                lib, links, unwatched = [], {}, []
+            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
+                                    "plex_links": links, "unwatched": unwatched})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -348,6 +403,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServe
         n = jobs.resume_unfinished()
         if n:
             print(f"Resuming {n} unfinished Add to Plex job(s)")
+        jobs.start_seed_guard()  # private torrents seed until their tracker's window clears, then stop by themselves
     except Exception as e:  # never stop the app from starting
         print("Add to Plex resume skipped:", e)
     try:

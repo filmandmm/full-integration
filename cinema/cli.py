@@ -15,6 +15,8 @@
   plex-check            test the Add to Plex settings: TorBox, Plex, folder, and every release source
   plex-add <tmdb id|title> [--dry-run]  find the best release and add it to Plex (dry run: only show the ranking)
   plex-subs [title] [--dry-run]  fetch English subtitles for foreign-language films in Plex that have none
+  plex-audit [--json]   read-only report: duplicate copies, leftover partial files, missing English subtitles,
+                        and the biggest files per hour of film
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("plex-check")
     p = sub.add_parser("plex-add"); p.add_argument("film", nargs="+"); p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("plex-subs"); p.add_argument("title", nargs="*"); p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("plex-audit"); p.add_argument("--json", action="store_true"); p.add_argument("--top", type=int, default=20)
     a = ap.parse_args(argv)
 
     if a.cmd == "import":
@@ -97,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         r = sweep(load(), " ".join(a.title), dry_run=a.dry_run)
         print(f"checked {r['checked']}, needed English subtitles {r['needed']}, added {r['added']}"
               + (f"; none found for: {', '.join(r['missing'])}" if r["missing"] else ""))
+        return 0
+    elif a.cmd == "plex-audit":
+        from .acquire import audit
+        r = audit.run(top=a.top)
+        print(json.dumps(r, indent=1, default=str) if a.json else audit.format_report(r))
         return 0
     elif a.cmd == "doctor":
         from .doctor import run

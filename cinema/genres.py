@@ -383,6 +383,17 @@ def _build(force: bool = False) -> dict:
                     tone = abs((_REG.get(ids[i]) or 0.5) - greg)   # same pace and weight as the films you love here
                     rec_scores.append(base[i] + 0.35 * fit + (2.0 if G in ("Science Fiction", "Thriller", "Crime", "Mystery") else 0.9) * near[j] - 0.25 * tone - (0.25 if ids[i] in lib else 0) + (0.6 if ids[i] in GR else 0))
                 order = np.argsort(-np.array(rec_scores))
+                # "In my Plex (unwatched)": every film of this genre already in your Plex, ranked the same way but
+                # without the small penalty for owning it, and with no per-director or per-country caps
+                own_js = sorted((j for j in range(len(cand)) if ids[cand[j]] in lib), key=lambda j: -(rec_scores[j] + 0.25))
+                owned_recs = [{"id": ids[cand[j]], "t": (cat.get(f"m{ids[cand[j]]}") or {}).get("title"),
+                               "y": str((cat.get(f"m{ids[cand[j]]}") or {}).get("year") or "")[:4],
+                               "p": (cat.get(f"m{ids[cand[j]]}") or {}).get("poster"),
+                               "b": (cat.get(f"m{ids[cand[j]]}") or {}).get("backdrop"),
+                               "mu": round(float(mu[cand[j]] + adj[cand[j]]), 2), "lo": float(lo[cand[j]]),
+                               "hi": float(hi[cand[j]]), "dir": [], "c": nextup._lit((cat.get(f"m{ids[cand[j]]}") or {}).get("countries"), [])[:1],
+                               "short": f"in your Plex · like {rated[topids[nn[j]]].get('t')} ({rated[topids[nn[j]]].get('r'):g}★)",
+                               "risk": ""} for j in own_js[:NREC]]
                 dirs = Counter(); ccount = Counter()
                 for j in order:
                     i = cand[j]; t = ids[i]
@@ -433,7 +444,10 @@ def _build(force: bool = False) -> dict:
                     else:
                         spread.append(rest.pop(0))
                 recs = [{k: v for k, v in x.items() if k not in ("_b", "_v")} for x in spread]
+            if not (cand and TV is not None):
+                owned_recs = []
             out.append({
+                "owned": owned_recs,
                 "g": G, "label": SHORT.get(G, G), "n": len(mine), "avg": round(gm, 2), "vs": round(gm - gmean, 2),
                 "hit": round(sum(r >= 4 for _, r in mine) / len(mine), 2),
                 "works": [{"k": k, "label": _label(k), "eff": round(v, 2), "n": n} for k, v, n in pos[:8]],
@@ -453,9 +467,18 @@ def summary() -> dict:
                                                                                               "works": g["works"][:3]} for g in r["genres"]]}
 
 
-def one(name: str) -> dict:
+def owned_filter(recs: list[dict], owned_ids: set[int]) -> list[dict]:
+    """Only films in ``owned_ids`` (your unwatched Plex films), order kept."""
+    return [x for x in recs if x["id"] in owned_ids]
+
+
+def one(name: str, owned_only: bool = False) -> dict:
     for g in build()["genres"]:
         if g["g"] == name:
             seen = nextup._seen()       # the page is built once, so drop anything you've watched since
+            if owned_only:
+                from .acquire import autopilot
+                mine = autopilot.owned_unwatched() - seen
+                return {**g, "owned_only": True, "recs": owned_filter(g.get("owned") or [], mine)}
             return {**g, "recs": [x for x in g["recs"] if x["id"] not in seen]}
     return {"error": "unknown genre"}

@@ -1,5 +1,5 @@
-"""Add to Plex jobs: one per film, run in a background thread, saved to data/state/plex_jobs.json so they
-survive a restart (a job that was waiting on TorBox or downloading picks up where it left off).
+"""Add to Plex jobs: one per film, run in a background thread, saved to the state database (data/state/cinema.db,
+see store.py; the old plex_jobs.json is imported once and kept as an archive) so they survive a restart (a job that was waiting on TorBox or downloading picks up where it left off).
 
 Steps and statuses shown in the app:
   queued -> looking (film details, Plex check, source search) -> adding (to TorBox) -> torbox (TorBox downloading)
@@ -15,11 +15,12 @@ import time
 import traceback
 import uuid
 import shutil
+import sqlite3
 from pathlib import Path
 
 from ..config import PATHS
 from . import load as pc
-from . import release, sources, watching
+from . import release, sources, store, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
@@ -49,24 +50,31 @@ _RUN_DONE: dict[str, threading.Event] = {}     # run token -> set when that run 
 _TLS = threading.local()                       # the run token of the _run() on this thread
 
 
+def _db() -> Path:
+    """The state database beside FILE (a test that moves FILE to tmp_path moves the database with it)."""
+    return store.db_for(FILE)
+
+
 def _save() -> None:
+    """Every job, in one transaction. A database error is logged and the next update saves it: never fail a film."""
     with _LOCK:
-        tmp = FILE.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(list(_JOBS.values()), indent=1, default=str))
-            f.flush()
-            os.fsync(f.fileno())                   # a PC crash once left this file full of blanks: be sure it's on the disk
-        _backup()
-        for wait in (0.05, 0.1, 0.2, 0.5, 1, 0):   # Windows refuses while anything else is reading the file
-            try:
-                os.replace(tmp, FILE)
-                return
-            except PermissionError:
-                time.sleep(wait)                   # still locked after that: the next update saves it, so never fail a film
+        try:
+            store.save_jobs(_db(), list(_JOBS.values()))
+        except sqlite3.Error as e:
+            LOG.warning("couldn't save the job list: %s", e)
+
+
+def _save_one(j: dict, durable: bool = True) -> None:
+    """Just this job: progress ticks every 2 s no longer rewrite the whole queue (and don't wait for the disk)."""
+    with _LOCK:
+        try:
+            store.save_job(_db(), j, durable)
+        except sqlite3.Error as e:
+            LOG.warning("couldn't save job %s: %s", j.get("id"), e)
 
 
 def _backup(every: float = 300) -> None:
-    """Keep a copy of the last good list, at most 5 minutes old."""
+    """Keep a copy of the last good plex_jobs.json, at most 5 minutes old (only used by the pre-database format)."""
     bak = FILE.with_suffix(".backup")
     try:
         if FILE.exists() and (not bak.exists() or time.time() - bak.stat().st_mtime > every):
@@ -80,8 +88,16 @@ def _backup(every: float = 300) -> None:
 
 
 def _load() -> None:
+    """Fill the in-memory queue from the database, importing plex_jobs.json first if it is new or has changed."""
     if _JOBS:
         return
+    try:
+        store.ensure_imported(_db(), "jobs", FILE, store.import_jobs_json)
+        for j in store.load_jobs(_db()):
+            _JOBS[j["id"]] = j
+        return
+    except sqlite3.Error as e:
+        LOG.warning("state database unreadable (%s); reading %s instead", e, FILE.name)
     for p in (FILE, FILE.with_suffix(".backup")):
         try:
             for j in json.loads(p.read_text(encoding="utf-8")):
@@ -95,11 +111,18 @@ def _upd(j: dict, **kw) -> None:
     with _LOCK:
         if j.get("status") in ("cancelled", "paused") and kw.get("status") not in (None, "cancelled", "paused"):
             kw.pop("status")          # a cancel always wins over a step that was already in flight
+        before = j.get("status")
         j.update(kw, updated=time.time())
         if "msg" in kw:
             j.setdefault("log", []).append(f"{time.strftime('%H:%M:%S')} {kw['msg']}")
             del j["log"][:-40]
-        _save()
+        if j.get("id"):               # a status change or log line is forced to disk; a bare progress tick isn't
+            _save_one(j, durable=j.get("status") != before or "msg" in kw)
+    try:                              # live updates to open browsers, and a phone alert on asking / done / failed
+        from . import notify
+        notify.job_event(j, before)
+    except Exception as e:
+        LOG.debug("job event for %s not sent: %s", j.get("id"), e)
 
 
 def list_jobs() -> list[dict]:
@@ -430,6 +453,7 @@ def free_slots(tb) -> list[str]:
         old_ids.update(j.get("stalled_ids") or [])
         old_h.update(str(x).lower() for x in j.get("stalled") or [] if x)
     out = []
+    owed = _owed_seeding(js)
     for t in tb.mylist():
         h = {str(x).lower() for x in [t.get("hash"), *(t.get("alternative_hashes") or [])] if x}
         if not t.get("active") or t.get("id") in live_ids or h & live_h:
@@ -438,6 +462,8 @@ def free_slots(tb) -> list[str]:
             continue                                  # not ours: leave it alone
         if t.get("download_finished") and (t.get("peers") or t.get("upload_speed")):
             continue                                  # someone is downloading from it
+        if t.get("download_finished") and _still_owed(t, h, owed):
+            continue                                  # private tracker: stopping now would be a hit-and-run
         try:
             tb.control(t["id"], "stop_seeding")
             out.append(str(t.get("name")))
@@ -689,6 +715,7 @@ def _torbox(j: dict, s, tb) -> None:
                     chosen = {k: c.get(k) for k in
                               ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "private", "tracker")}
                     chosen["format"] = release.fmt(c)         # source = where it was found, format = release type
+                    _track_seed(j, c, r, s)
                     _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
                          torbox_queued=r.get("queued_id"), chosen=chosen,
                          msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
@@ -733,6 +760,7 @@ def _torbox(j: dict, s, tb) -> None:
                         continue
                     if t and not q:
                         _upd(j, torbox_id=t["id"], msg="TorBox started it")
+                        _seed_update(j, torbox_id=t["id"])
                     else:
                         if j.get("torbox_state") != "queued":
                             _upd(j, torbox_state="queued", msg="waiting in TorBox's queue for a free download slot")
@@ -768,6 +796,7 @@ def _torbox(j: dict, s, tb) -> None:
                     continue
                 if TorBox.ready(t):
                     j["files"] = t["files"]
+                    _seed_update(j, finished_at=time.time())    # a private tracker's seeding window starts now
                     break
                 p = float(t.get("progress") or 0)
                 _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
@@ -835,10 +864,57 @@ def _to_write(j: dict, s) -> float:
     return max(0, sum(f.get("size") or 0 for f in files) - have)
 
 
+def _runtime_minutes(tmdb_id) -> float | None:
+    """The film's runtime from the catalog, else TMDB. None when unknown."""
+    if not tmdb_id:
+        return None
+    try:
+        rt = (_catalog().get(f"m{tmdb_id}") or {}).get("runtime")
+        if rt and float(rt) > 0:
+            return float(rt)
+    except Exception:
+        pass
+    try:
+        from ..tmdb import TMDB
+        rt = (TMDB().get(f"/movie/{tmdb_id}") or {}).get("runtime")
+        return float(rt) if rt else None
+    except Exception:
+        return None
+
+
+def _inspect(j: dict, video: Path) -> dict | None:
+    """Look inside the copied file with ffprobe (when installed): embedded English subtitles, Dolby Vision profile,
+    real duration. A Profile 5 file is flagged in the job log and on the Plex page."""
+    from . import probe
+    info = probe.inspect(video)
+    if not info:
+        return None
+    media = {k: info.get(k) for k in ("duration_min", "english_subs", "sub_langs", "dv_profile", "hdr", "video_codec",
+                                      "height", "dv_warning")}
+    media["file"] = video.name.replace(".upgrade", "")
+    if info.get("dv_warning"):
+        _upd(j, media=media, media_warn=info["dv_warning"], msg="warning: " + info["dv_warning"])
+    else:
+        _upd(j, media=media)
+    return media
+
+
+def _runtime_guard(j: dict, new: Path) -> None:
+    """An upgrade replaces your copy only if the new file really is the film: its length must be within 20% of the
+    film's runtime (a sample, an extra or a different cut fails). Skipped when either length is unknown."""
+    from . import probe
+    media = j.get("media") if (j.get("media") or {}).get("file") == new.name.replace(".upgrade", "") else None
+    info = media or probe.inspect(new)
+    ok, why = probe.runtime_ok(info, _runtime_minutes(j.get("tmdb")))
+    if not ok:
+        raise RuntimeError(f"{why}; the old copy was kept and the new file left as {new.name}")
+
+
 def _swap_in(j: dict, new: Path, size: int | None) -> None:
     """The better copy is complete: put it in the old one's place."""
     if size and new.stat().st_size != size:
         raise RuntimeError("the better copy arrived incomplete; the old one was kept")
+    _runtime_guard(j, new)
     final = new.with_name(new.name.replace(".upgrade", ""))
     for attempt in range(30):
         try:
@@ -1002,6 +1078,10 @@ def _copy_files(j: dict, s, tb) -> None:
             done_before += f.get("size") or 0
         with _TURN:
             _SPACE.pop(j["id"], None)
+        try:
+            _inspect(j, _dest(j, s, files[0]))
+        except Exception as e:                     # an inspection problem never fails a film
+            LOG.warning("ffprobe of %s failed: %s", j.get("id"), e)
         if j.get("upgrade"):
             _swap_in(j, _dest(j, s, files[0]), files[0].get("size"))
         _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, video=name + main_ext, msg=f"saved to {folder}")
@@ -1050,7 +1130,8 @@ def _finish(j: dict, s, tb, plex) -> None:
                 video = Path(j["folder"]) / (j.get("video") or "")
                 video = video if video.is_file() else subtitles.main_video(Path(j["folder"]))
                 if video:
-                    film = {"tmdb": j["tmdb"], "imdb": j.get("imdb"), "title": j["title"], "year": j.get("year")}
+                    film = {"tmdb": j["tmdb"], "imdb": j.get("imdb"), "title": j["title"], "year": j.get("year"),
+                            "embedded_english": (j.get("media") or {}).get("english_subs")}
                     note = subtitles.ensure_english(s, plex, sec, film, video, (j.get("chosen") or {}).get("title", ""),
                                                     log=lambda m: _upd(j, msg=m))
                     _upd(j, subtitles=note, msg=note)
@@ -1069,3 +1150,171 @@ def _finish(j: dict, s, tb, plex) -> None:
             autopilot.invalidate_library()
         except Exception as e:
             LOG.warning("couldn't refresh autopilot's library view: %s", e)
+
+
+# ------------------------------------------------------------------ private trackers: no hit-and-runs
+# Public torrents stop seeding as soon as the film is on the PC (see _finish). A private tracker (TorrentLeech,
+# seedpool) counts a torrent you stop early as a hit-and-run, so those keep seeding until the window in
+# PRIVATE_SEED_HOURS has passed since TorBox finished it (240 h by default) or the ratio reaches PRIVATE_MIN_RATIO,
+# then release_seeds() stops them by itself. Nothing is ever deleted from TorBox here.
+_SEED_T: dict = {"thread": None, "last": None}
+SEED_EVERY = 30 * 60
+
+
+def _track_seed(j: dict, c: dict, r: dict, s) -> None:
+    private = bool(c.get("private"))
+    try:
+        j["seed_key"] = store.track_torrent(
+            _db(), job_id=j["id"], tmdb=j.get("tmdb"), torbox_id=r.get("torrent_id"), hash_=r.get("hash") or c.get("hash"),
+            name=c.get("title") or "", tracker=str(c.get("tracker") or c.get("source") or ""), private=private,
+            required_seed_hours=float(getattr(s, "private_seed_hours", 240.0)) if private else 0.0)
+    except sqlite3.Error as e:
+        LOG.warning("couldn't record the torrent for %s: %s", j.get("id"), e)
+
+
+def _seed_update(j: dict, **kw) -> None:
+    if not j.get("seed_key"):
+        return
+    try:
+        if "finished_at" in kw:      # first finish only: a re-check after a restart mustn't restart the clock
+            row = next((r for r in store.torrents(_db(), j["id"]) if r["key"] == j["seed_key"]), None)
+            if row and row.get("finished_at"):
+                kw.pop("finished_at")
+        store.update_torrent(_db(), j["seed_key"], **kw)
+    except sqlite3.Error as e:
+        LOG.warning("couldn't update the torrent record for %s: %s", j.get("id"), e)
+
+
+def seed_protected(row: dict, t: dict | None = None, now: float | None = None, min_ratio: float | None = None) -> bool:
+    """Does this torrent still owe its private tracker? Public ones never do; a private one does until the seeding
+    window has passed since TorBox finished it (since it was added, if the finish wasn't seen) or its ratio reaches
+    the minimum."""
+    if not row or not row.get("private") or row.get("freed_at"):
+        return False
+    if min_ratio is None:
+        min_ratio = float(getattr(load(), "private_min_ratio", 1.0))
+    try:
+        if float((t or {}).get("ratio") or 0) >= min_ratio:
+            return False
+    except (TypeError, ValueError):
+        pass
+    start = row.get("finished_at") or row.get("added_at") or 0
+    return (now or time.time()) - float(start) < float(row.get("required_seed_hours") or 0) * 3600
+
+
+def _owed_seeding(js: list[dict] | None = None) -> dict:
+    """torbox id / hash -> the torrent's record, for every private torrent of ours (records filled in from older
+    jobs that predate them, which count as owing until proven otherwise)."""
+    out: dict = {}
+    try:
+        rows = store.torrents(_db())
+    except sqlite3.Error:
+        rows = []
+    known = {r["job_id"] for r in rows}
+    hours = float(getattr(load(), "private_seed_hours", 240.0))
+    for j in js if js is not None else list(_JOBS.values()):
+        ch = j.get("chosen") or {}
+        if ch.get("private") and j.get("id") not in known and j.get("torbox_id"):
+            rows.append({"private": 1, "added_at": j.get("created") or time.time(), "finished_at": None,
+                         "required_seed_hours": hours, "torbox_id": str(j["torbox_id"]),
+                         "hash": (j.get("torbox_hash") or ch.get("hash") or "").lower() or None, "freed_at": None})
+    for r in rows:
+        if not r.get("private"):
+            continue
+        if r.get("torbox_id"):
+            out["id:" + str(r["torbox_id"])] = r
+        if r.get("hash"):
+            out["h:" + str(r["hash"]).lower()] = r
+    return out
+
+
+def _still_owed(t: dict, hashes: set[str], owed: dict) -> bool:
+    row = owed.get("id:" + str(t.get("id"))) or next((owed["h:" + h] for h in hashes if "h:" + h in owed), None)
+    return seed_protected(row, t)
+
+
+def _backfill_seeds(s) -> None:
+    """Private torrents added before records existed get one now, so release_seeds can free them on time."""
+    try:
+        known = {r["job_id"] for r in store.torrents(_db())}
+        with _LOCK:
+            js = [dict(j) for j in _JOBS.values()]
+        for j in js:
+            ch = j.get("chosen") or {}
+            if ch.get("private") and j.get("torbox_id") and j["id"] not in known:
+                key = store.track_torrent(_db(), job_id=j["id"], tmdb=j.get("tmdb"), torbox_id=j["torbox_id"],
+                                          hash_=j.get("torbox_hash") or ch.get("hash"), name=ch.get("title") or "",
+                                          tracker=str(ch.get("tracker") or ch.get("source") or ""), private=True,
+                                          required_seed_hours=float(getattr(s, "private_seed_hours", 240.0)),
+                                          added_at=j.get("created"))
+                if j.get("status") not in ACTIVE:      # already finished: count the window from its last update
+                    store.update_torrent(_db(), key, finished_at=j.get("updated") or j.get("created"))
+    except sqlite3.Error as e:
+        LOG.warning("couldn't fill in torrent records: %s", e)
+
+
+def release_seeds(tb=None, now: float | None = None) -> list[str]:
+    """Stop seeding each private torrent whose obligation is met (window passed or ratio reached) and whose film is
+    already on the PC. Returns the names stopped. Only stop_seeding: nothing is deleted from TorBox."""
+    s = load()
+    _load()
+    _backfill_seeds(s)
+    now = now or time.time()
+    try:
+        rows = [r for r in store.torrents(_db()) if r.get("private") and not r.get("freed_at")]
+    except sqlite3.Error:
+        return []
+    if not rows:
+        return []
+    tb = tb or TorBox(s.torbox_key)
+    mine = tb.mylist()
+    by_id = {str(t.get("id")): t for t in mine}
+    by_h = {str(h).lower(): t for t in mine for h in [t.get("hash"), *(t.get("alternative_hashes") or [])] if h}
+    out = []
+    for r in rows:
+        t = by_id.get(str(r.get("torbox_id"))) or by_h.get(str(r.get("hash") or "").lower())
+        if not t:
+            store.update_torrent(_db(), r["key"], freed_at=now, freed_why="no longer on TorBox")
+            continue
+        if not t.get("download_finished"):
+            continue
+        if not r.get("finished_at"):
+            store.update_torrent(_db(), r["key"], finished_at=now)
+            r["finished_at"] = now
+        job = _JOBS.get(r.get("job_id") or "")
+        if job and job.get("status") in ACTIVE:
+            continue                                   # still copying to the PC
+        if seed_protected(r, t, now, float(getattr(s, "private_min_ratio", 1.0))):
+            continue
+        try:
+            tb.control(t["id"], "stop_seeding")
+        except Exception as e:
+            LOG.warning("couldn't stop seeding %s on TorBox: %s", t.get("id"), e)
+            continue
+        ratio = float(t.get("ratio") or 0)
+        why = (f"ratio {ratio:.2f}" if ratio >= float(getattr(s, "private_min_ratio", 1.0))
+               else f"seeded {(now - float(r['finished_at'])) / 3600:.0f} h")
+        store.update_torrent(_db(), r["key"], freed_at=now, freed_why=why)
+        out.append(str(t.get("name") or r.get("name")))
+    return out
+
+
+def _seed_loop() -> None:
+    while True:
+        try:
+            freed = release_seeds()
+            _SEED_T["last"] = {"t": time.time(), "freed": freed}
+            if freed:
+                LOG.info("private torrents done seeding, stopped on TorBox: %s", ", ".join(freed))
+        except Exception as e:
+            _SEED_T["last"] = {"t": time.time(), "error": str(e)[:200]}
+        time.sleep(SEED_EVERY)
+
+
+def start_seed_guard() -> None:
+    """Checks every 30 minutes which private torrents have done their duty."""
+    with _LOCK:
+        if _SEED_T["thread"]:
+            return
+        _SEED_T["thread"] = threading.Thread(target=_seed_loop, name="seed-guard", daemon=True)
+        _SEED_T["thread"].start()

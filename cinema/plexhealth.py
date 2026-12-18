@@ -10,7 +10,8 @@ A background thread in the app server takes a snapshot every 15 seconds:
 * our own TorBox → Plex downloads, which compete with playback for the disk and the network.
 
 ``diagnose`` turns a snapshot into findings: what is wrong (or about to be), why, and the fix. When a session
-buffers or the transcoder falls below real time, an incident is written to data/state/plex_incidents.jsonl
+buffers or the transcoder falls below real time, an incident is written to the state database (data/state/cinema.db;
+the older data/state/plex_incidents.jsonl is imported once and kept)
 with the snapshot that explains it, so "it buffered last night" can still be answered the next day.
 """
 from __future__ import annotations
@@ -418,11 +419,15 @@ def _incident(snap: dict, findings: list[dict]) -> None:
     bad = new
     if not bad:
         return
-    INCIDENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     rec = {"t": snap["t"], "findings": bad, "sessions": snap.get("sessions"), "pc": snap.get("pc"),
            "downloads": snap.get("downloads")}
-    with INCIDENTS_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec) + "\n")
+    from .acquire import store
+    try:
+        store.add_incident(store.db_for(INCIDENTS_FILE), rec)
+    except Exception:              # the database is away: keep the incident in the old log rather than lose it
+        INCIDENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with INCIDENTS_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
 
 
 def tick() -> dict:
@@ -456,6 +461,13 @@ def start() -> None:
 
 
 def incidents(limit: int = 50) -> list[dict]:
+    from .acquire import store
+    try:
+        db = store.db_for(INCIDENTS_FILE)
+        store.ensure_imported(db, "plex_incidents", INCIDENTS_FILE, store.import_incidents_jsonl)
+        return [{"t": r["t"], "findings": r["findings"]} for r in store.incidents(db, limit) if "t" in r]
+    except Exception:
+        pass
     if not INCIDENTS_FILE.exists():
         return []
     lines = INCIDENTS_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
@@ -476,5 +488,21 @@ def report() -> dict:
     if snap is None:
         snap = tick()
         findings = _STATE["findings"]
-    return {"now": snap, "findings": findings, "history": hist, "incidents": incidents(), "error": _STATE["error"],
-            "interval": INTERVAL}
+    return {"now": snap, "findings": findings + media_findings(), "history": hist, "incidents": incidents(),
+            "error": _STATE["error"], "interval": INTERVAL}
+
+
+def media_findings(days: float = 30) -> list[dict]:
+    """Files the app fetched recently whose ffprobe check found a playback risk (Dolby Vision Profile 5: no HDR10
+    fallback, so a TV or player without Dolby Vision shows it with purple and green colours)."""
+    try:
+        from .acquire import jobs
+        out = []
+        for j in jobs.list_jobs():
+            if j.get("media_warn") and j.get("status") in ("done", "scanning") and time.time() - (j.get("updated") or 0) < days * 86400:
+                out.append(_f("warn", f"Dolby Vision Profile 5: {j.get('title')} ({j.get('year')})", j["media_warn"],
+                              "Play it on the SHIELD (it handles Profile 5). On other devices, fetch an HDR10 or Profile 8 "
+                              "copy with Choose release.", "dv5:" + str(j.get("tmdb"))))
+        return out
+    except Exception:
+        return []

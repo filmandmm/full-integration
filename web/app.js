@@ -17,7 +17,7 @@
   const S = {
     b: null, tab: store.get("cinema.tab2", "next"), disc: "hub", fm: store.get("cinema.fm", "directors"), tadj: new Map(), tblock: new Set(), role: "director", taste: "pantheon",
     events: store.get("cinema.events.v1", []), server: false, adj: new Map(), q: "", open: {}, win: "30",
-    traitKind: "All", pantheonOnly: false, plex: { cfg: null, by: new Map() }, live: [], liveQ: "", fav: store.get("cinema.fav", "chart"), favDir: "top", favMin: 4,
+    traitKind: "All", pantheonOnly: false, plex: { cfg: null, by: new Map(), links: {} }, owned: store.get("cinema.owned", false), sse: false, live: [], liveQ: "", fav: store.get("cinema.fav", "chart"), favDir: "top", favMin: 4,
   };
 
   // ---------------------------------------------------------------- data
@@ -204,10 +204,16 @@
       downloading: `To Plex ${p}%`, scanning: "Plex scanning…", done: "In Plex ✓", in_plex: "In Plex ✓",
       failed: "Failed · retry", cancelled: "＋ Plex", paused: "Paused", asking: "Big file: choose" })[j.status] || "＋ Plex";
   }
+  // Plex Web deep link from the server's machineIdentifier and the film's ratingKey (opens the Plex app on a phone)
+  function plexUrl(id) {
+    const L = S.plex.links || {}; const rk = L.keys?.[String(id)];
+    return L.machine && rk ? `https://app.plex.tv/desktop/#!/server/${encodeURIComponent(L.machine)}/details?key=${encodeURIComponent("/library/metadata/" + rk)}` : "";
+  }
+  const plexPlay = (id) => plexUrl(id) ? `<span class="plexbtn plexplay" role="link" tabindex="0" data-plexopen="${id}" aria-label="Open in Plex">▶ Plex</span>` : "";
   function plexBtn(id, t, y) {
     if (!S.server) return "";
     const j = S.plex.by.get(id); const st = j ? j.status : "none";
-    if (S.plex.lib?.has(id) && !(j && PLEX_ACTIVE.has(j.status))) return `<span class="plexbtn inlib" data-st="in_plex" title="Already in your Plex">In Plex ✓</span>`;
+    if (S.plex.lib?.has(id) && !(j && PLEX_ACTIVE.has(j.status))) return `<span class="plexbtn inlib" data-st="in_plex" title="Already in your Plex">In Plex ✓</span>${plexPlay(id)}`;
     return `<span class="plexbtn" role="button" tabindex="0" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}" data-st="${h(st)}" aria-label="Add ${h(t)} to Plex">${h(plexLabel(j))}</span>`;
   }
   // over 50 GB: never fetched without asking
@@ -224,7 +230,8 @@
     if (j?.status === "asking") return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>${sizeAsk(j)}<div data-plexlist></div></div>`;
     return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>
       <div class="row">${busy ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : `<button class="btn primary" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}">${j && (j.status === "done" || j.status === "in_plex") ? "In Plex ✓" : "Add to Plex"}</button>`}
-      <button class="btn ghost" data-plexrel="${id}">Choose release</button></div>
+      <button class="btn ghost" data-plexrel="${id}">Choose release</button>${plexUrl(id) ? `<a class="btn" href="${h(plexUrl(id))}" target="_blank" rel="noopener">▶ Play in Plex</a>` : ""}</div>
+      ${j?.media_warn ? `<div class="small bad">${h(j.media_warn)}</div>` : ""}
       ${j ? `<div class="small"><b>${h(plexLabel(j))}</b>${j.error ? ` · <span class="bad">${h(j.error)}</span>` : ""}</div>${j.progress != null && busy ? `<div class="plexbar"><i style="width:${Math.round((j.progress || 0) * 100)}%"></i></div>` : ""}` : ""}
       ${ch ? `<div class="small muted mono" style="word-break:break-all">${h(ch.title)}${ch.size ? " · " + (ch.size / 1e9).toFixed(1) + " GB" : ""}${ch.source ? " · " + h(ch.source) : ""}</div>` : ""}
       ${j?.log?.length ? `<details class="small muted"><summary>Log</summary><pre class="mono" style="white-space:pre-wrap;margin:4px 0 0">${h(j.log.slice(-12).join("\n"))}</pre></details>` : ""}
@@ -237,7 +244,7 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; if (d.library) S.plex.lib = new Set(d.library);
+        const d = await r.json(); S.plex.cfg = d.config; if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = d.jobs;
         const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
@@ -245,8 +252,34 @@
       }
     } catch { /* PC unreachable: try again later */ }
     const active = [...S.plex.by.values()].some((j) => PLEX_ACTIVE.has(j.status));
-    plexTimer = setTimeout(refreshPlex, active ? 3000 : 30000);
+    plexTimer = setTimeout(refreshPlex, active && !S.sse ? 3000 : 30000);   // live feed open: polling is only a safety net
+    connectEvents();
   }
+  // ---- live job updates (Server-Sent Events); if the feed drops, the 3-second polling above takes over again
+  let es = null, esFull = null;
+  function connectEvents() {
+    if (es || !window.EventSource || !S.server) return;
+    const tok = store.get("cinema.token", "");
+    es = new EventSource("api/plex/events" + (tok ? "?token=" + encodeURIComponent(tok) : ""));
+    es.addEventListener("hello", () => { S.sse = true; });
+    es.addEventListener("job", (e) => {
+      let d; try { d = JSON.parse(e.data).job; } catch { return; }
+      if (!d || d.tmdb == null) return;
+      const old = S.plex.by.get(d.tmdb); const j = { ...(old && old.id === d.id ? old : {}), ...d };
+      if (d.msg) j.log = [...(j.log || []), d.msg].slice(-40);
+      S.plex.by.set(d.tmdb, j);
+      const all = S.plex.all || []; const k = all.findIndex((x) => x.id === d.id); if (k >= 0) all[k] = j; else S.plex.all = [j, ...all];
+      paintPlex();
+      if (S.tab === "downloads") render();
+      if (!old || old.status !== d.status) { clearTimeout(esFull); esFull = setTimeout(refreshPlex, 800); }   // counts, library, links
+    });
+    es.onerror = () => { S.sse = false; if (es && es.readyState === 2) { es = null; setTimeout(connectEvents, 5000); } clearTimeout(plexTimer); plexTimer = setTimeout(refreshPlex, 3000); };
+  }
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("[data-plexopen]"); if (!t) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const u = plexUrl(Number(t.dataset.plexopen)); if (u) window.open(u, "_blank", "noopener");
+  }, true);
   function paintPlex() {
     document.querySelectorAll("span.plexbtn[data-plex]").forEach((el) => {
       const j = S.plex.by.get(Number(el.dataset.plex)); el.textContent = plexLabel(j); el.dataset.st = j ? j.status : "none"; });
@@ -330,9 +363,18 @@
   // ---------------------------------------------------------------- NEXT (home): streak + lanes + recent films
   const V = {};
   // ---- "after your last watch": server picks from Letterboxd RSS / Plex history / your logs / your own input
+  const ownedQ = (sep = "?") => (S.owned ? sep + "owned=1" : "");
+  const ownedPill = () => S.server ? `<button class="pill owned ${S.owned ? "on" : ""}" data-owned aria-pressed="${S.owned}" title="Only films already in your Plex that you haven't watched">In My Plex (Unwatched)</button>` : "";
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("[data-owned]"); if (!t) return;
+    ev.preventDefault(); ev.stopPropagation();
+    S.owned = !S.owned; store.set("cinema.owned", S.owned);
+    S.nx = null; S.dx = null; S.fx = null;
+    if (S.gone?.g) loadGenre(S.gone.g); else render();
+  }, true);
   async function loadNext(refresh) {
     if (!S.server) return;
-    try { const r = await fetch("api/next" + (refresh ? "?refresh=1" : ""), { cache: "no-store", headers: tokenHeader() }); S.nx = r.ok ? await r.json() : { error: (await r.json()).error }; }
+    try { const r = await fetch("api/next" + (refresh ? "?refresh=1" + ownedQ("&") : ownedQ()), { cache: "no-store", headers: tokenHeader() }); S.nx = r.ok ? await r.json() : { error: (await r.json()).error }; }
     catch { S.nx = { error: "Can't reach your PC" }; }
     if (S.tab === "next") render();
   }
@@ -447,12 +489,12 @@
           <div class="cine-meta">${h([L.dir?.[0], L.y, L.c?.[0]].filter(Boolean).join(" · "))}${tellVal(N, "overall") != null ? ` <span class="cine-stars">${stars(tellVal(N, "overall"))}</span>` : ""}</div>
           ${sw.length ? `<div class="cine-sw">${sw.map((c) => `<i style="background:${c}"></i>`).join("")}</div>` : ""}
           <p class="cine-verdict">${h(verdict)}</p>
-          <div class="cine-actions"><button class="pill ${panel === "tell" ? "on" : ""}" data-heropanel="tell">Tell me more</button><button class="pill ${panel === "last" ? "on" : ""}" data-heropanel="last">Not this film?</button><button class="pill ghost" data-nextrefresh aria-label="Check again">↻</button></div>
+          <div class="cine-actions"><button class="pill ${panel === "tell" ? "on" : ""}" data-heropanel="tell">Tell me more</button><button class="pill ${panel === "last" ? "on" : ""}" data-heropanel="last">Not this film?</button><button class="pill ghost" data-nextrefresh aria-label="Check again">↻</button>${ownedPill()}</div>
         </div></section>
       ${panel === "tell" ? `<div class="panel herop">${tellView(N).replace('<details class="small tellmore" ', '<details class="small tellmore" open ')}</div>` : ""}
       ${panel === "last" ? `<div class="panel herop"><input type="search" id="lastq" placeholder="Type the film you just watched" value="${h(S.lastQ || "")}" autocomplete="off"><div id="lastres" class="plain"></div>${L.source === "you" ? `<button class="btn ghost" data-clearlast>Back to automatic</button>` : ""}</div>` : ""}
       ${N.rut?.rut ? `<div class="panel small rutnote"><b>Rough patch?</b> ${h(N.rut.why)}. The change-of-pace picks come first for now, and Discover opens with reliably good films.</div>` : ""}
-      ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${tiers}`;
+      ${N.note ? `<div class="panel small">${h(N.note)}</div>` : ""}${N.owned_only && !N.items.length ? `<div class="panel small">None of your unwatched Plex films fit after this one. Turn off In My Plex to see everything.</div>` : ""}${tiers}`;
   }
   document.addEventListener("click", (ev) => {
     const t = ev.target.closest("[data-tiertoggle],[data-heropanel]"); if (!t) return;
@@ -722,7 +764,7 @@
   // ---------------------------------------------------------------- DISCOVER
   // ---- Genres: what works for you inside each genre, and 50+ picks per genre on that logic
   async function loadGenres() { try { S.gx = await api("api/genres"); } catch { S.gx = { error: 1 }; } if (S.tab === "genres") render(); }
-  async function loadGenre(g) { S.gone = { busy: g }; render(); try { S.gone = await api("api/genre?g=" + encodeURIComponent(g)); } catch { S.gone = null; } render(); window.scrollTo(0, 0); }
+  async function loadGenre(g) { S.gone = { busy: g }; render(); try { S.gone = await api("api/genre?g=" + encodeURIComponent(g) + ownedQ("&")); } catch { S.gone = null; } render(); window.scrollTo(0, 0); }
   const effChip = (w, bad) => `<span class="gchip ${bad ? "bad" : ""}" title="${w.n} of your films">${h(w.label)} <b>${w.eff > 0 ? "+" : ""}${fmt(w.eff, 1)}★</b></span>`;
   function genreOne(G) {
     const sh = S.gShow || 50;
@@ -731,7 +773,7 @@
       <div class="panel gwhy"><h3>What works for you</h3><div class="gchips">${G.works.map((w) => effChip(w)).join("")}</div>
         <h3 style="margin-top:12px">What doesn't</h3><div class="gchips">${G.fails.map((w) => effChip(w, true)).join("")}</div>
         <p class="small muted" style="margin:10px 0 0">Stars are how much higher or lower you rate ${h(G.label.toLowerCase())} films that have it, compared with your other ${h(G.label.toLowerCase())} films.</p></div>
-      <div class="section"><div class="row"><h2>${G.recs.length} picks for you</h2></div><p class="lede small">Unseen ${h(G.label.toLowerCase())} films, ranked by your predicted rating and how well they fit what works above. Chosen from ${G.pool.toLocaleString()} unseen ${h(G.label.toLowerCase())} films.</p>
+      <div class="section"><div class="row"><h2>${G.recs.length} ${G.owned_only ? "in your Plex, unwatched" : "picks for you"}</h2><span class="spacer"></span>${ownedPill()}</div><p class="lede small">${G.owned_only ? `Unwatched ${h(G.label.toLowerCase())} films already in your Plex, ranked the same way.` : `Unseen ${h(G.label.toLowerCase())} films, ranked by your predicted rating and how well they fit what works above. Chosen from ${G.pool.toLocaleString()} unseen ${h(G.label.toLowerCase())} films.`}</p>
         <div class="ggrid">${G.recs.slice(0, sh).map((x, i) => fcard({ ...x, why: [x.short] }, i, x.short + (x.risk ? " · " + x.risk : ""))).join("")}</div>
         ${G.recs.length > sh ? `<button class="btn" data-gmore>Show all ${G.recs.length}</button>` : ""}</div>
       <details class="section gfold" open><summary><h2 style="display:inline">Your top ${G.top.length}</h2></summary><div class="glist">${G.top.map((x) => mini(x)).join("")}</div></details>
@@ -743,7 +785,7 @@
     if (S.gone?.recs) { S.gone.recs.forEach((x) => NXI.set(x.id, { ...x, why: [x.short, x.risk].filter(Boolean) })); return genreOne(S.gone); }
     const X = S.gx; if (!X) { loadGenres(); return `<section class="cine-hero loading"><div class="cine-inner"><span class="eyebrow">Breaking down your genres…</span></div></section>`; }
     if (X.error) return `<div class="panel">Couldn't load genres.</div>`;
-    return `<section class="hero"><span class="eyebrow">Genres</span><h1>Your genres</h1><p class="lede small">What works for you in each genre, learned from your ${X.rated.toLocaleString()} ratings, and the unseen films that fit it, from ${X.pool.toLocaleString()} candidates.</p></section>
+    return `<section class="hero"><span class="eyebrow">Genres</span><h1>Your genres</h1><div class="row">${ownedPill()}</div><p class="lede small">What works for you in each genre, learned from your ${X.rated.toLocaleString()} ratings, and the unseen films that fit it, from ${X.pool.toLocaleString()} candidates.</p></section>
       <div class="gtiles">${X.genres.map((g, i) => `<button class="gtile" data-genre="${h(g.g)}" style="--i:${i};--h:${hue(g.cover?.id || i)}">
         <span class="gt-bg">${g.cover?.p ? `<img alt="" loading="lazy" src="${IMG}w342${g.cover.p}">` : ""}</span>
         <span class="gt-body"><b>${h(g.label)}</b><span class="small">${fmt(g.avg, 1)}★ avg · ${g.n} seen</span><span class="small gt-w">${g.works.slice(0, 2).map((w) => h(w.label)).join(" · ")}</span></span>
@@ -783,11 +825,11 @@
   };
   // ---- Discover: lanes drawn live from the whole pool on the PC, plus things to play with
   const api = async (u, body) => { const r = await fetch(u, body ? { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify(body) } : { cache: "no-store", headers: tokenHeader() }); return r.json(); };
-  async function loadDisc(seed) { try { S.dx = await api("api/discover" + (seed ? "?seed=" + seed : "")); } catch { S.dx = { error: 1 }; } if (S.tab === "discover") render(); }
+  async function loadDisc(seed) { try { S.dx = await api("api/discover" + (seed ? "?seed=" + seed + ownedQ("&") : ownedQ())); } catch { S.dx = { error: 1 }; } if (S.tab === "discover") render(); }
   const F = { mood: [["any", "Any mood"], ["dark", "Heavy"], ["light", "Light"]], length: [["any", "Any length"], ["short", "Under 100m"], ["mid", "100–140m"], ["long", "Epic"]],
     era: [["any", "Any era"], ["old", "Pre-1960"], ["mid", "60s–80s"], ["new", "90s–00s"], ["now", "2010+"]],
     colour: [["any", "Any look"], ["mono", "Black & white"], ["amber", "Golden"], ["cold", "Cold blue"], ["verdant", "Green"], ["neon", "Neon"], ["crimson", "Red"], ["shadow", "Dark"], ["pastel", "Pastel"]] };
-  async function runFind() { const q = new URLSearchParams({ ...S.flt, seed: String(Date.now()) }); S.fx = { busy: 1 }; render(); try { S.fx = await api("api/discover/find?" + q); } catch { S.fx = null; } render(); }
+  async function runFind() { const q = new URLSearchParams({ ...S.flt, seed: String(Date.now()), ...(S.owned ? { owned: "1" } : {}) }); S.fx = { busy: 1 }; render(); try { S.fx = await api("api/discover/find?" + q); } catch { S.fx = null; } render(); }
   function playView() {
     const sp = S.spin; const du = S.duel;
     return `<div class="play">
@@ -832,10 +874,10 @@
     const secs = [...(D.secs || []), ["play", "Play"]];
     const row = (L) => `<div class="hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, it.short, i)).join(""))}</div>`;
     return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
-        <p class="lede small">Drawn live from ${D.pool ? D.pool.toLocaleString() : "thousands of"} films that fit you. No film appears twice on this page.</p></section>
+        <p class="lede small">${D.owned_only ? `Only the ${D.pool ? D.pool.toLocaleString() + " " : ""}unwatched films already in your Plex: press play tonight.` : `Drawn live from ${D.pool ? D.pool.toLocaleString() : "thousands of"} films that fit you. No film appears twice on this page.`}</p></section>
       <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off">
       ${S.q.length >= 2 ? searchResults() : ""}
-      <div class="dnav">${secs.map(([k, l]) => `<a class="chip" href="#ds-${k}" data-dsec="${k}">${h(l)}</a>`).join("")}<span class="spacer"></span><button class="chip" data-discshuffle>↻ New picks</button></div>
+      <div class="dnav">${secs.map(([k, l]) => `<a class="chip" href="#ds-${k}" data-dsec="${k}">${h(l)}</a>`).join("")}<span class="spacer"></span>${ownedPill()}<button class="chip" data-discshuffle>↻ New picks</button></div>
       ${D.error ? `<p class="small muted">Couldn't reach the PC. Pull to refresh.</p>` : !S.dx ? `<p class="small muted">Picking films…</p>` : ""}
       ${(D.secs || []).map(([k, l]) => `<section class="dsec" id="ds-${k}"><h2 class="dsec-h">${h(l)}</h2>${lanes.filter((L) => L.sec === k).map(row).join("")}</section>`).join("")}
       <section class="dsec" id="ds-play"><h2 class="dsec-h">Play</h2>${playView()}</section>`;

@@ -7,11 +7,11 @@ import threading
 import time
 
 from ..config import PATHS
-from ..io_utils import write_json_atomic
+from . import store
 from .plex import Plex
 from .settings import load
 
-FILE = PATHS.state / "watching.json"
+FILE = PATHS.state / "watching.json"         # pre-database format: imported once into cinema.db, then left as is
 IDLE = 15 * 60                     # pausing the film counts as stopped; pressing play again starts the count over
 EVERY = 5
 _S: dict = {"t": 0.0, "title": "", "read": False, "thread": None}
@@ -23,9 +23,14 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
     if not _S["read"]:
         _S["read"] = True
         try:                                       # survives a restart of the app in the middle of a film
-            _S.update({k: v for k, v in json.loads(FILE.read_text(encoding="utf-8")).items() if k in ("t", "title")})
-        except (OSError, ValueError):
-            pass
+            db = store.db_for(FILE)
+            store.ensure_imported(db, "watching", FILE, store.import_watching_json)
+            _S.update({k: v for k, v in (store.get_kv(db, "watching", "last") or {}).items() if k in ("t", "title")})
+        except Exception:
+            try:
+                _S.update({k: v for k, v in json.loads(FILE.read_text(encoding="utf-8")).items() if k in ("t", "title")})
+            except (OSError, ValueError):
+                pass
     if sessions is None:
         s = load()
         sessions = ((Plex(s.plex_url, s.plex_token)._get("/status/sessions") or {}).get("MediaContainer") or {}).get("Metadata") or []
@@ -33,10 +38,12 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
     for m in sessions:
         if (m.get("Player") or {}).get("state") in ("playing", "buffering"):
             _S.update(t=now, title=m.get("title") or "a film")
-            try:
-                write_json_atomic(FILE, {"t": now, "title": _S["title"]})
-            except OSError:
-                pass
+            if now - _S.get("saved", 0) >= 30 or _S.get("saved_title") != _S["title"]:
+                try:                               # every 30 s is plenty: holding() counts 15 minutes from it
+                    store.set_kv(store.db_for(FILE), "watching", "last", {"t": now, "title": _S["title"]})
+                    _S.update(saved=now, saved_title=_S["title"])
+                except Exception:
+                    pass
             return
 
 

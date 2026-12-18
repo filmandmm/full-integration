@@ -604,3 +604,9 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dsec .hublane h3{margin:0 0 2px;font-size:1.05rem}
 .dsec .hublane .lede{margin:0 0 8px}
 @media (max-width: 420px) { .top .edge { display: none; } .top { gap: 6px; } .labbtn { padding: 6px 9px; letter-spacing: .04em; } .top .labbtn + .labbtn { margin-left: 0; } }
+
+/* Phase 2: "In My Plex (Unwatched)" toggle and Play in Plex links */
+.pill.owned { border-color: var(--good, #6c6); }
+.dnav .pill.owned, .section .pill.owned, .hero .pill.owned { color: inherit; background: transparent; border: 1px solid var(--line, rgba(127,127,127,.4)); padding: 6px 12px; }
+.dnav .pill.owned.on, .section .pill.owned.on, .hero .pill.owned.on { background: var(--good, #6c6); color: #111; border-color: transparent; }
+.plexbtn.plexplay { border-color: var(--good); color: var(--good); }

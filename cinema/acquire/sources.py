@@ -154,7 +154,6 @@ def knaben(s: AcquireSettings, film: dict) -> list[dict]:
         return []
     base = f"{film['title']} {film.get('year') or ''}".strip()
     out, got = [], set()
-    yr = str(film.get("year") or "")
     for q in (base, base + " remux", base + " 2160p"):
         d = request("POST", s.knaben_url, json_body={"search_type": "score", "search_field": "title", "query": q, "size": 100,
                                                  "hide_unsafe": True, "hide_xxx": True, "categories": [3000000]},
@@ -162,8 +161,9 @@ def knaben(s: AcquireSettings, film: dict) -> list[dict]:
         for r in d.get("hits", []) if isinstance(d, dict) else []:
             h = (r.get("hash") or "").lower()
             t = r.get("title") or ""
-            norm = lambda x: re.sub(r"[^a-z0-9]+", " ", x.lower()).strip()
-            if not h or h in got or (yr and yr not in t) or norm(film["title"]) not in norm(t):   # right film, right year
+            # right film, right year: the name must start with the title (a substring test let "Rocks" match
+            # "On the Rocks" and short titles match unrelated films)
+            if not h or h in got or not title_matches(t, film["title"], film.get("year"), film.get("alt")):
                 continue
             got.add(h)
             out.append({"title": t, "size": r.get("bytes"), "seeders": r.get("seeders"), "hash": h,
@@ -231,5 +231,21 @@ def search_all(s: AcquireSettings, film: dict, log=print) -> tuple[list[dict], d
             o["seeders"] = max(o.get("seeders") or 0, c.get("seeders") or 0) or o.get("seeders")
             o["size"] = o.get("size") or c.get("size")
             o["cached"] = o.get("cached") or c.get("cached")
-            o.setdefault("also", []).append(c["source"])
+            if _richer(c, o):
+                # the same torrent from a private tracker: upload its .torrent (seed=2, keeps ratio) instead of
+                # degrading to the public magnet. The source it replaces is remembered in ``also``.
+                o.setdefault("also", []).append(o.get("source"))
+                o.update(torrent_url=c.get("torrent_url") or o.get("torrent_url"),
+                         private=bool(o.get("private") or c.get("private")),
+                         tracker=c.get("tracker") or o.get("tracker"), source=c.get("source"))
+            else:
+                o.setdefault("also", []).append(c.get("source"))
     return list(best.values()) + loose, report
+
+
+def _richer(c: dict, o: dict) -> bool:
+    """Is ``c`` a better record of the same hash than ``o``: private where ``o`` is public, or (same privacy) it
+    carries a .torrent file where ``o`` has none."""
+    if c.get("private") and not o.get("private"):
+        return True
+    return bool(c.get("private")) == bool(o.get("private")) and bool(c.get("torrent_url")) and not o.get("torrent_url")

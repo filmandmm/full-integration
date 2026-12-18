@@ -42,6 +42,14 @@ def movie_hash(path: str | Path) -> str:
 
 
 def original_language(tmdb_id: int) -> str | None:
+    """From the committed film catalog when it has the film (no network), else from TMDB."""
+    try:
+        from .jobs import _catalog
+        lang = (_catalog().get(f"m{tmdb_id}") or {}).get("lang")
+        if lang:
+            return lang
+    except Exception:
+        pass
     try:
         from ..tmdb import TMDB
         return (TMDB().get(f"/movie/{tmdb_id}") or {}).get("original_language")
@@ -226,8 +234,17 @@ def ensure_english(s: AcquireSettings, plex, section: str, film: dict, video: Pa
         return "English subtitles came with the release"
     # ask Plex (it reads embedded tracks while scanning); give the scan a moment to finish
     t0, verdict = time.time(), None
+    from .plex import plex_path
+    fpath = plex_path(str(video.parent), getattr(s, "movies_dir", "") or str(video.parent),
+                      getattr(s, "plex_path_as_seen_by_plex", "")) + "/" + video.name
     while time.time() - t0 < wait:
-        hit = plex.find(section, film["tmdb"], film.get("imdb"), film["title"], film.get("year")) if section else None
+        hit = None
+        if section:            # by the file itself first: a title Plex spells differently mustn't cost the full wait
+            try:
+                hit = plex.by_file(section, fpath)
+            except Exception:
+                hit = None
+            hit = hit or plex.find(section, film["tmdb"], film.get("imdb"), film["title"], film.get("year"))
         if hit:
             verdict = plex_has_english(plex, hit["key"])
             if verdict is not None:

@@ -7,6 +7,7 @@ import threading
 import time
 
 from ..config import PATHS
+from ..io_utils import write_json_atomic
 from .plex import Plex
 from .settings import load
 
@@ -33,7 +34,7 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
         if (m.get("Player") or {}).get("state") in ("playing", "buffering"):
             _S.update(t=now, title=m.get("title") or "a film")
             try:
-                FILE.write_text(json.dumps({"t": now, "title": _S["title"]}), encoding="utf-8")
+                write_json_atomic(FILE, {"t": now, "title": _S["title"]})
             except OSError:
                 pass
             return

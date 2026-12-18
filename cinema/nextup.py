@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from .config import PATHS
+from .io_utils import write_json_atomic
 
 STATE = PATHS.state / "last_watch.json"
 _C = {"bundle_t": None, "emb": None, "rss": None, "rss_t": 0.0, "cat": None}
@@ -194,7 +195,7 @@ def set_last(tmdb_id: int | None, title: str = "", year=None) -> dict | None:
         return None
     rec = {"id": int(tmdb_id), "t": title, "y": year, "at": time.time(), "source": "you",
            "when": time.strftime("%Y-%m-%d")}
-    STATE.write_text(json.dumps(rec), encoding="utf-8")
+    write_json_atomic(STATE, rec)
     return rec
 
 
@@ -258,11 +259,18 @@ def _watched_ids() -> set[int]:
                 for t in {str(v.get("title") or "").lower(), str(v.get("original_title") or "").lower()}:
                     if t:
                         idx.setdefault(t, []).append((int(str(v.get("year") or 0)[:4] or 0), int(k[1:])))
+        mkeys: dict[str, int] = {}
+        if mt is not None and len(mt):
+            mkeys = {str(k): int(t) for k, t in zip(mt["key"], mt["tmdb_id"]) if pd.notna(t)}
+        from .ingest import film_key
         for _, r in W.drop_duplicates(["Name", "Year"]).iterrows():
             try:
                 y = int(float(r["Year"]))
             except (TypeError, ValueError):
                 y = 0
+            hit = mkeys.get(film_key(str(r["Name"]), str(y) if y else ""))
+            if hit:                   # the export's own TMDB match: survives accents and punctuation
+                out.add(hit)
             for yy, i in idx.get(str(r["Name"]).lower(), []):
                 if not y or abs(yy - y) <= 1:
                     out.add(i)
@@ -279,7 +287,7 @@ def _remember(ids: set[int]) -> None:
     """Films from your live Letterboxd feed. The feed only holds the last 50, so every one it ever shows is kept."""
     old = _live_file()
     if ids - old:
-        LIVE.write_text(json.dumps(sorted(old | ids)), encoding="utf-8")
+        write_json_atomic(LIVE, sorted(old | ids))
 
 
 def _live_file() -> set[int]:
@@ -319,15 +327,20 @@ def live_seen() -> set[int]:
 def _seen() -> set[int]:
     emb = _embeddings()
     out = set(emb["rated"]) | _watched_ids() | live_seen()
-    fb = PATHS.state / "feedback.jsonl"
-    if fb.exists():
-        for ln in fb.read_text(encoding="utf-8").splitlines():
-            try:
-                e = json.loads(ln)
-                if e.get("type") in ("rate", "seen", "not_interested") and e.get("tmdb_id"):
-                    out.add(int(e["tmdb_id"]))
-            except Exception:
-                pass
+    out |= feedback_ids(("rate", "seen", "not_interested"))
+    return out
+
+
+def feedback_ids(types: tuple[str, ...]) -> set[int]:
+    """TMDB ids with a live feedback event of one of these types: undone events are taken back out first."""
+    from .dataset import replay_feedback
+    out = set()
+    for e in replay_feedback():
+        try:
+            if e.get("type") in types and e.get("tmdb_id"):
+                out.add(int(e["tmdb_id"]))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -421,7 +434,7 @@ def tell_set(tmdb_id: int, title: str, aspects: dict) -> dict:
         allv = {}
     a = {k: max(0.5, min(5.0, float(v))) for k, v in aspects.items() if k in ASPECTS and v not in (None, "")}
     allv[str(tmdb_id)] = {**a, "t": title, "at": time.time()}
-    TELL.write_text(json.dumps(allv, indent=1), encoding="utf-8")
+    write_json_atomic(TELL, allv, indent=1)
     from . import taste
     c = _cat().get(f"m{tmdb_id}") or {}
     crew, cast = _lit(c.get("crew"), {}), _lit(c.get("cast"), [])
@@ -662,8 +675,7 @@ def _shown_add(last_id: int, ids: list) -> None:
         ks = [k for k in d.get(str(i), []) if k != str(last_id)] + [str(last_id)]
         d[str(i)] = ks[-8:]
     try:
-        SHOWN.parent.mkdir(parents=True, exist_ok=True)
-        SHOWN.write_text(json.dumps(d), encoding="utf-8")
+        write_json_atomic(SHOWN, d)
     except OSError:
         pass
 

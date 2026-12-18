@@ -22,6 +22,7 @@ import numpy as np
 
 from . import nextup
 from .config import PATHS
+from .io_utils import write_json_atomic
 
 SHOWN = PATHS.state / "discover_shown.json"
 DUELS = PATHS.state / "duels.json"
@@ -38,8 +39,7 @@ def _read(p, default):
 
 def _write(p, d):
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(d), encoding="utf-8")
+        write_json_atomic(p, d)
     except OSError:
         pass
 
@@ -48,11 +48,21 @@ def _name(x):
     return x[-1] if isinstance(x, (list, tuple)) and x else x
 
 
+def _fresh(emb) -> bool:
+    """True when the cache was built from this bundle. Otherwise drop what was derived from the old one (appetite
+    scores, relative ranks, watchlist): a retrain changes the pool's size, and stale arrays crash or mislead."""
+    if _C.get("sig") == id(emb):
+        return True
+    for k in ("app", "rel", "wl"):
+        _C.pop(k, None)
+    return False
+
+
 def _base() -> dict:
     """Everything per pool film that doesn't change between visits (cached on the bundle)."""
     emb = nextup._embeddings()
     P = emb["pool"]
-    if _C["sig"] == id(emb):
+    if _fresh(emb):
         return _C
     ids = [int(i) for i in P["ids"]]
     cat = nextup._cat()

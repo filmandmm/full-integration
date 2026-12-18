@@ -20,6 +20,7 @@ minimum free space left on the movies drive, at most N autopilot downloads at on
 from __future__ import annotations
 
 import json
+import logging
 import os
 import math
 import shutil
@@ -29,6 +30,7 @@ from collections import Counter
 from pathlib import Path
 
 from ..config import PATHS
+from ..io_utils import backup_path, write_json_atomic
 from . import jobs
 from .settings import load
 
@@ -42,26 +44,80 @@ OLD = PATHS.state / "old_drive.json"         # films kept on a drive that's put 
 CHECK_EVERY = 5 * 60
 _LOCK = threading.RLock()
 _T = {"thread": None, "last_run": None, "last_msg": "", "lib": None, "lib_t": 0.0}
+LOG = logging.getLogger(__name__)
+
+
+class StateCorrupt(RuntimeError):
+    """autopilot.json is damaged and no good backup exists: refuse to overwrite it with empty defaults."""
 
 
 # ---------------------------------------------------------------------------------------------- state
+def _load_json(p: Path):
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
 def _read() -> dict:
-    try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    except Exception:
+    """The saved state. A damaged file (a crash mid-write) falls back to ``autopilot.json.backup``; when neither
+    parses, the history is reported as damaged instead of silently starting from nothing."""
+    if not STATE.exists():
         return {}
+    try:
+        d = _load_json(STATE)
+        if isinstance(d, dict):
+            return d
+        raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:
+        bak = backup_path(STATE)
+        try:
+            d = _load_json(bak)
+            if not isinstance(d, dict):
+                raise ValueError("not a JSON object")
+            LOG.warning("autopilot state %s is damaged (%s); using the backup %s", STATE.name, e, bak.name)
+            return d
+        except (OSError, ValueError):
+            LOG.warning("autopilot state %s is damaged (%s) and no usable backup exists; "
+                        "acquisition history is kept as it is and nothing will overwrite it", STATE.name, e)
+            return {"_corrupt": True}
 
 
 def state() -> dict:
     s = _read()
-    return {"settings": {**DEFAULTS, **(s.get("settings") or {})}, "history": s.get("history") or []}
+    out = {"settings": {**DEFAULTS, **(s.get("settings") or {})}, "history": s.get("history") or []}
+    if s.get("_corrupt"):
+        out["_corrupt"] = True
+        out["settings"]["enabled"] = False      # nothing runs on made-up defaults
+    return out
+
+
+def _unrecoverable() -> bool:
+    """The state file exists, doesn't parse, and neither does its backup."""
+    if not STATE.exists():
+        return False
+    for p in (STATE, backup_path(STATE)):
+        try:
+            if isinstance(_load_json(p), dict):
+                return False
+        except (OSError, ValueError):
+            continue
+    return True
 
 
 def _write(st: dict) -> None:
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, indent=1), encoding="utf-8")
-    tmp.replace(STATE)
+    if st.get("_corrupt") or _unrecoverable():
+        raise StateCorrupt(f"{STATE} is damaged and has no usable backup; not overwriting it with defaults "
+                           "(fix or remove the file to start fresh)")
+    try:                       # damaged but recovered from the backup: keep the broken original aside, once
+        _load_json(STATE)
+    except ValueError:
+        aside = STATE.with_name(STATE.name + ".corrupt")
+        if not aside.exists():
+            try:
+                aside.write_bytes(STATE.read_bytes())
+            except OSError:
+                pass
+    except OSError:
+        pass
+    write_json_atomic(STATE, {k: v for k, v in st.items() if k != "_corrupt"}, indent=1, backup=True)
 
 
 def update_settings(new: dict) -> dict:
@@ -132,17 +188,9 @@ def _pool_raw() -> list[dict]:
 
 
 def _excluded_ids() -> set[int]:
-    out = set()
-    fb = PATHS.state / "feedback.jsonl"
-    if fb.exists():
-        for ln in fb.read_text(encoding="utf-8").splitlines():
-            try:
-                e = json.loads(ln)
-                if e.get("type") in ("not_interested", "seen", "rate") and e.get("tmdb_id"):
-                    out.add(int(e["tmdb_id"]))
-            except Exception:
-                pass
-    return out
+    """Films you dismissed, marked seen or rated in the app, with undone events taken back out."""
+    from ..nextup import feedback_ids
+    return feedback_ids(("not_interested", "seen", "rate"))
 
 
 def _old_drive() -> set[int]:
@@ -176,6 +224,11 @@ def _on_disk(m: dict, roots: dict) -> bool:
         if roots.setdefault(drive, os.path.exists(drive + os.sep)):
             return True
     return False
+
+
+def invalidate_library() -> None:
+    """Forget the cached Plex library, so the next look sees a film that just finished."""
+    _T["lib_t"] = 0.0
 
 
 def library(force: bool = False) -> dict:
@@ -393,11 +446,11 @@ BIG_TB = 0.095            # the same for a film marked "big": the largest remuxe
 def _coming_tb() -> float:
     """What the films already on their way still have to add to the drive."""
     left = 0.0
+    full = jobs.active_size_remaining()          # list_jobs() drops candidates, so sizes come from the queue itself
     for j in jobs.list_jobs():
         if j.get("status") in jobs.ACTIVE:
-            c = j.get("chosen") if j.get("torbox_id") else (j.get("candidates") or [None])[0]
-            t = (j.get("total_bytes") or (c or {}).get("size") or 0) / 1e12
-            left += max(0.0, t - (j.get("bytes") or 0) / 1e12) if t else TYPICAL_TB
+            b = full[j["id"]] if j.get("id") in full else jobs.remaining_bytes(j)
+            left += b / 1e12 if b is not None else TYPICAL_TB
     return left
 
 
@@ -454,6 +507,8 @@ def step(force: bool = False) -> str:
         st = state()
         S = st["settings"]
         _T["last_run"] = time.time()
+        if st.get("_corrupt"):
+            return _msg(f"stopped: {STATE.name} is damaged and has no usable backup; history kept untouched")
         if not (S["enabled"] or force):
             return _msg("autopilot is off")
         s = load()
@@ -511,6 +566,7 @@ def _loop() -> None:
 
 
 def start() -> None:
-    if not _T["thread"]:
-        _T["thread"] = threading.Thread(target=_loop, name="plex-autopilot", daemon=True)
-        _T["thread"].start()
+    with _LOCK:
+        if not _T["thread"]:
+            _T["thread"] = threading.Thread(target=_loop, name="plex-autopilot", daemon=True)
+            _T["thread"].start()

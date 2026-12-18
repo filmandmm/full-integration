@@ -135,7 +135,7 @@ def analyse(cat: dict, films: list[dict], y: np.ndarray, oof: np.ndarray, fs, ts
                         "avg": round(float(np.mean([r for _, r in mine])), 2) if mine else None,
                         "films": [film_ref(f, r) for f, r in sorted(mine, key=lambda t: -t[1])[:6]]})
     vec_ids = [pid for pid in P if len(by_dir.get(pid, [])) >= 2]
-    PV = np.vstack([dir_vec(pid) for pid in vec_ids])
+    PV = np.vstack([dir_vec(pid) for pid in vec_ids]) if vec_ids else np.zeros((0, C.shape[1]))
 
     # signature traits: concepts/keywords/genres over-represented in pantheon films vs all features
     def trait_counts(fl):
@@ -163,9 +163,11 @@ def analyse(cat: dict, films: list[dict], y: np.ndarray, oof: np.ndarray, fs, ts
     signature = distinctive(pan_films, 10)
 
     # families
-    k = min(k_families, max(2, len(vec_ids) // 12))
-    km = KMeans(n_clusters=k, n_init=10, random_state=seed).fit(PV)
     families = []
+    k = min(k_families, max(2, len(vec_ids) // 12), len(vec_ids))
+    if len(vec_ids) < 2:             # fewer than two directors with 2+ features: nothing to cluster
+        k = 0
+    km = KMeans(n_clusters=k, n_init=10, random_state=seed).fit(PV) if k else None
     for c_ in range(k):
         mem = [vec_ids[i] for i in np.where(km.labels_ == c_)[0]]
         fl = [f for pid in mem for f in by_dir[pid]]
@@ -228,7 +230,7 @@ def analyse(cat: dict, films: list[dict], y: np.ndarray, oof: np.ndarray, fs, ts
     cand_dirs = [pid for pid, fl in by_dir.items() if pid not in P and len(fl) >= 2
                  and any(f["id"] in pool_idx for f in fl)]
     kin = []
-    if cand_dirs:
+    if cand_dirs and len(vec_ids):
         KV = np.vstack([dir_vec(pid) for pid in cand_dirs])
         S = KV @ PV.T
         for r, pid in enumerate(cand_dirs):

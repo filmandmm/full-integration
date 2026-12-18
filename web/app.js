@@ -91,7 +91,7 @@
   }
   async function detectServer() {
     if (window.__BUNDLE__) return;
-    try { const r = await fetch("api/status", { cache: "no-store" }); S.server = r.ok && (await r.json()).server === true; } catch { S.server = false; }
+    try { const r = await fetch("api/status", { cache: "no-store", headers: tokenHeader() }); S.server = r.ok && (await r.json()).server === true; } catch { S.server = false; }
     if (S.server) { pushEvents(); refreshPlex().then(render); loadTaste().then(() => S.b && render()); }
   }
   // private cloud store when running as a claude.ai artifact (owner-only)
@@ -574,9 +574,6 @@
   const plainList = (xs, it) => (xs || []).map((x) => [plain(x, it), x.v]).filter(([t]) => t);
   function hubCard(it, why, i = 0) {
     return fcard(it, i, why ?? whyOf(it));
-    const p = pred(it); why = why ?? whyOf(it);
-    return `<button class="hubcard" data-film="${it.id}">${poster(it, 0, "w154")}<span class="t">${h(it.t)} <span class="muted">${h(it.y || "")}</span></span>
-      <span class="r">${fmt(p.mu, 1)}★${p.rule ? ` <span class="${p.rule > 0 ? "good" : "bad"}">${sgn(p.rule, 1)}</span>` : ""}</span>${why ? `<span class="w">${h(why)}</span>` : ""}${plexBtn(it.id, it.t, it.y)}</button>`;
   }
   const countryName = (c) => (S.b.traits || []).find((t) => t.col === "country:" + c)?.label || c;
   function hubLanes() {
@@ -1332,7 +1329,7 @@
     if (el.dataset.act === "not_interested") { $("#reasons", sh).hidden = false; return; }
     if (el.dataset.reason) { addEvent({ type: "not_interested", tmdb_id: id, media_type: "movie", reason: el.dataset.reason, title }); toast("Removed from your recommendations"); return closeSheet(); }
     if (el.dataset.act) { addEvent({ type: el.dataset.act, tmdb_id: id, media_type: "movie", title }); toast({ want: "Saved as want-to-watch", undo: "Undone" }[el.dataset.act] || "Saved"); return openFilm(id); }
-    if (el.dataset.job) { try { const r = await fetch(`api/${el.dataset.job}`, { method: "POST", headers: tokenHeader() }); toast(r.ok ? "Started; this takes a few minutes" : "A job is already running"); pollJob(); } catch { toast("Couldn't reach your PC"); } return; }
+    if (el.dataset.job) { try { const r = await fetch(`api/${el.dataset.job}`, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: "{}" }); toast(r.ok ? "Started; this takes a few minutes" : "A job is already running"); pollJob(); } catch { toast("Couldn't reach your PC"); } return; }
     if (el.id === "lbexport") {
       const csv = letterboxdCSV(); const ta = $("#fbtext"); ta.value = csv; ta.hidden = false;
       const dl = window.claude?.use ? await window.claude.use("downloads").catch(() => null) : null;
@@ -1352,7 +1349,7 @@
     if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches?.("span.plexbtn")) { ev.preventDefault(); ev.target.click(); } });
   async function pollJob() {
     for (let i = 0; i < 400; i++) { await new Promise((r) => setTimeout(r, 3000));
-      try { const s = await (await fetch("api/status", { cache: "no-store" })).json(); const el = $("#jobstatus"); if (el) el.textContent = s.log.slice(-1)[0] || "Working…";
+      try { const s = await (await fetch("api/status", { cache: "no-store", headers: tokenHeader() })).json(); const el = $("#jobstatus"); if (el) el.textContent = s.log.slice(-1)[0] || "Working…";
         if (!s.running) { if (s.last?.ok) { S.b = await load(); index(); deviceUpdate(); render(); toast("Updated"); } else toast("Retrain failed: " + (s.last?.error || "unknown")); return; } } catch { return; } }
   }
   (async function boot() {

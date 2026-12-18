@@ -199,7 +199,18 @@ def _review_craft() -> dict[int, set[str]]:
 _RC: dict = {}
 
 
-def _keys(tid: int) -> set[str]:
+_BUILD = threading.local()      # the Profile rules build() read once, seen by _keys/_effects on the same thread
+
+
+def _rules(rules: list[dict] | None) -> list[dict]:
+    """The rules to use: given ones, else the ones the current build() read, else taste_overrides.json."""
+    if rules is not None:
+        return rules
+    got = getattr(_BUILD, "rules", None)
+    return got if got is not None else taste.load().get("rules", [])
+
+
+def _keys(tid: int, rules: list[dict] | None = None) -> set[str]:
     """Features that can explain why a film works for you: who made it (director's style, composer, cinematographer,
     editor, lead actors), its form and style, what your review praised, plus length and pace. Not themes."""
     c = nextup._cat().get(f"m{tid}") or {}
@@ -214,9 +225,8 @@ def _keys(tid: int) -> set[str]:
     kw = {str(k).lower() for k in nextup._lit(c.get("keywords"), [])}
     out |= {f"style:{v}" for k, v in CRAFT_KW.items() if k in kw}
     out |= _review_craft().get(tid, set())
-    if "person:Edward Norton" in {r["key"] for r in taste.load().get("rules", [])}:
-        pass
-    for r in taste.load().get("rules", []):   # people you've told me about count as actors
+    rules = _rules(rules)
+    for r in rules:                            # people you've told me about count as actors
         if r["key"].startswith("person:") and r["key"][7:] in {nm(p) for p in nextup._lit(c.get("cast"), [])[:5]}:
             out.add(r["key"])
     try:
@@ -262,13 +272,15 @@ def _label(k: str) -> str:
     return taste.label_for(k).lower() if kind in ("concept",) else taste.label_for(k)
 
 
-def _effects(films: list[tuple[int, float]], mean: float, min_n: int = 3) -> list[tuple[str, float, int]]:
+def _effects(films: list[tuple[int, float]], mean: float, min_n: int = 3,
+             rules: list[dict] | None = None) -> list[tuple[str, float, int]]:
     """Star effect of each feature among these films, shrunk toward 0 when it rests on few films."""
     by = defaultdict(list)
+    rules = _rules(rules)
     for tid, r in films:
         for k in _keys(tid):
             by[k].append(r)
-    stated = {r["key"]: r["w"] for r in taste.load().get("rules", [])}   # what you've said outranks what stars suggest
+    stated = {r["key"]: r["w"] for r in rules}   # what you've said outranks what stars suggest
     out = []
     for k, rs in by.items():
         n = len(rs)
@@ -283,6 +295,13 @@ def _effects(films: list[tuple[int, float]], mean: float, min_n: int = 3) -> lis
 
 
 def build(force: bool = False) -> dict:
+    try:
+        return _build(force)
+    finally:
+        _BUILD.rules = None
+
+
+def _build(force: bool = False) -> dict:
     with _L:
         ids, E, mu, lo, hi, sig = _pool()
         if _C["out"] and _C["sig"] == (sig, taste.load().get("updated")) and not force:
@@ -296,6 +315,7 @@ def build(force: bool = False) -> dict:
                 _REG[tid] = nextup.register(tid)
         T = taste.pool_adjustments(ids)
         blocked = set(T["blocked"])
+        _BUILD.rules = taste.load().get("rules", [])      # taste_overrides.json, read once for the whole build
         allr = [r["r"] for r in rated.values() if r.get("r") is not None]
         gmean = float(np.mean(allr))
         lib = nextup._plex_ids()

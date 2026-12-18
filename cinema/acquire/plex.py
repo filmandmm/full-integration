@@ -55,13 +55,15 @@ class Plex:
         return None
 
     def by_file(self, section: str, path: str) -> dict | None:
-        """The library item that holds this exact file, with its external ids."""
-        d = self._get(f"/library/sections/{section}/all", type=1, includeGuids=1) or {}
+        """The library item that holds this exact file, with its external ids. A film just copied is among the recent
+        additions, so those are checked first; the whole library is only fetched when it isn't there."""
         want = self._norm(path)
-        for m in (d.get("MediaContainer") or {}).get("Metadata", []):
-            if any(self._norm(p.get("file")) == want for x in m.get("Media", []) for p in x.get("Part", [])):
-                return {"key": m.get("ratingKey"), "title": m.get("title"), "year": m.get("year"),
-                        "ids": {g.get("id") for g in m.get("Guid", [])}}
+        for where, extra in (("recentlyAdded", {}), ("all", {"type": 1})):
+            d = self._get(f"/library/sections/{section}/{where}", includeGuids=1, **extra) or {}
+            for m in (d.get("MediaContainer") or {}).get("Metadata", []):
+                if any(self._norm(p.get("file")) == want for x in m.get("Media", []) for p in x.get("Part", [])):
+                    return {"key": m.get("ratingKey"), "title": m.get("title"), "year": m.get("year"),
+                            "ids": {g.get("id") for g in m.get("Guid", [])}}
         return None
 
     def fix_match(self, key: str, tmdb_id: int) -> str | None:

@@ -122,6 +122,8 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
 # ------------------------------------------------------------------ fast downloads
 CONNECTIONS = 16          # one connection to TorBox swings between 2 and 16 MB/s; many together fill the line
 PIECE = 32 << 20          # each connection fetches the film in pieces of this size
+PROBE_TRIES, PROBE_WAIT = 3, 2.0        # the first "how big is it?" request
+REFRESH_TRIES, REFRESH_WAIT = 3, 2.0    # asking TorBox for a fresh link when one expires
 
 
 def _written(part: Path, piece: int) -> list[int]:
@@ -138,14 +140,25 @@ def _written(part: Path, piece: int) -> list[int]:
 def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = CONNECTIONS, piece: int = PIECE) -> Path:
     """Download over many connections at once into ``dest.part``, then rename. ``link()`` returns the address and is
     asked again if it expires. Finished pieces are listed in ``dest.part.json``, so a restart only repeats the pieces
-    that were in flight; a ``.part`` without that list (from ``download``) counts as complete up to its length."""
+    that were in flight. A ``.part`` without that list (from ``download``, or a crash) is checked piece by piece:
+    only pieces with no zero-filled hole count as done, so a sparse file never passes for a finished one."""
     url = [link()]
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url[0], headers={"User-Agent": UA, "Range": "bytes=0-0"}), timeout=60) as r:
-            m = re.match(r"bytes 0-0/(\d+)", r.headers.get("Content-Range") or "") if r.status == 206 else None
-            total = int(m.group(1)) if m else 0
-    except (urllib.error.URLError, TimeoutError, ConnectionError):
-        total = 0
+    total = 0
+    for attempt in range(PROBE_TRIES):         # one dropped probe used to send a multi-GB film down the slow path
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url[0], headers={"User-Agent": UA, "Range": "bytes=0-0"}), timeout=60) as r:
+                m = re.match(r"bytes 0-0/(\d+)", r.headers.get("Content-Range") or "") if r.status == 206 else None
+                total = int(m.group(1)) if m else 0
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            if attempt == PROBE_TRIES - 1:
+                break
+            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410):
+                try:
+                    url[0] = link()
+                except Exception:
+                    pass
+            time.sleep(PROBE_WAIT * (attempt + 1))
     part = dest.with_name(dest.name + ".part")
     book = dest.with_name(dest.name + ".part.json")
     if total < 2 * piece and not book.exists():     # subtitles, or a server without ranges
@@ -163,7 +176,9 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
             except ValueError:                   # the list was damaged by a crash: look at the film itself
                 b = {"total": total, "piece": piece, "have": _written(part, piece)}
             if b is None:
-                have = {i for i in range(n) if i * piece + size(i) <= part.stat().st_size}
+                # no list of finished pieces: an old sequential .part is solid up to its length, but a sparse
+                # multi-connection file of that length can hold zero-filled holes, so look at the data itself
+                have = {i for i in _written(part, piece) if i * piece + size(i) <= part.stat().st_size}
             elif b["total"] == total and b["piece"] == piece:
                 have = {i for i in b["have"] if i * piece + size(i) <= part.stat().st_size}
         except (ValueError, KeyError, OSError):
@@ -172,12 +187,29 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
         part.touch()
     todo = [i for i in range(n) if i not in have][::-1]
     lock, done, bad = threading.Lock(), [sum(map(size, have))], []
+    _refresh_lock = threading.Lock()         # one worker refreshes an expired link; the others keep copying
 
     def keep() -> None:                      # caller holds the lock
-        try:
-            book.write_text(json.dumps({"total": total, "piece": piece, "have": sorted(have)}))
+        tmp = book.with_name(book.name + ".tmp")
+        try:                                 # atomic: a crash mid-write must not leave a damaged list
+            tmp.write_text(json.dumps({"total": total, "piece": piece, "have": sorted(have)}))
+            os.replace(tmp, book)
         except OSError:
             pass                             # briefly locked by another program: the next piece saves it
+
+    def refresh(old: str) -> None:
+        """Ask for a fresh address, outside the progress lock, a few times. A failed refresh never ends the copy:
+        the piece's own retries carry on with whatever address is current."""
+        with _refresh_lock:
+            if url[0] != old:                # another worker already got a fresh one
+                return
+            for k in range(REFRESH_TRIES):
+                try:
+                    url[0] = link()
+                    return
+                except Exception:
+                    if k < REFRESH_TRIES - 1:
+                        time.sleep(REFRESH_WAIT * (k + 1))
 
     def one(i: int, f) -> None:
         start, want = i * piece, size(i)
@@ -210,8 +242,8 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
             except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
                 with lock:
                     done[0] -= got
-                    if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410) and url[0] == u:
-                        url[0] = link()      # the address expired: get a fresh one
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410) and url[0] == u:
+                    refresh(u)               # the address expired: get a fresh one
                 if attempt == 7:
                     raise HTTPError(getattr(e, "code", 0) or 0, f"download failed: {type(e).__name__}") from None
                 time.sleep(min(30, 1 + 2 * attempt))

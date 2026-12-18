@@ -46,6 +46,15 @@ def years_since(ts) -> np.ndarray:
     return ((ts - T_ORIGIN).dt.days / 365.25).to_numpy(dtype=float)
 
 
+def _mean_std(v: np.ndarray) -> tuple[float, float]:
+    """nanmean/nanstd without numpy's "mean of empty slice" warning when a column is all missing (e.g. no IMDb data).
+    An all-missing column gives (nan, 1.0): it is never used (use_imdb needs half the films to have it)."""
+    v = np.asarray(v, float)
+    if not np.isfinite(v).any():
+        return float("nan"), 1.0
+    return float(np.nanmean(v)), float(np.nanstd(v) or 1)
+
+
 @dataclass
 class Col:
     name: str
@@ -114,7 +123,7 @@ class FeatureSpace:
         self.use_imdb = USE_IMDB and np.isfinite(ia).mean() > 0.5
         rt = np.clip(np.array([f["runtime"] or np.nan for f in films], float), 60, 200)
         yr = np.array([float(f["year"]) if f.get("year") else np.nan for f in films], float)
-        self.dense_stats = {k: (float(np.nanmean(v)), float(np.nanstd(v) or 1)) for k, v in
+        self.dense_stats = {k: _mean_std(v) for k, v in
                             {"vote_avg": va, "log_votes": vc, "runtime": rt, "year": yr,
                              "imdb_avg": ia, "imdb_log_votes": iv}.items()}
         self.spline = SplineTransformer(n_knots=5, degree=3, extrapolation="constant").fit(

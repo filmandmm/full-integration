@@ -36,6 +36,12 @@ INCIDENTS_FILE = PATHS.state / "plex_incidents.jsonl"
 _STATE = {"last": None, "findings": [], "thread": None, "error": None, "static": None, "static_t": 0.0}
 _LOCK = threading.Lock()
 _PREV = {"net": None, "disk": None, "t": None}
+_PROCS: dict = {}                      # pid -> psutil.Process, kept so cpu_percent() measures since the last tick
+_TS = {"t": 0.0, "peers": None}        # tailscale status, cached for TS_EVERY seconds
+TS_EVERY = 60
+_GPUS: list | None = None              # graphics card names: they don't change while the app runs
+INCIDENT_COOLDOWN = 10 * 60            # a problem that stays active is written once, not every 15 s
+_INC_SEEN: dict[str, float] = {}       # incident key -> when it was last seen active
 
 
 # ------------------------------------------------------------------------------------------- collection
@@ -113,16 +119,47 @@ def _pc(paths: list[str]) -> dict:
             out["disk_read_mbs"] = round((disk.read_bytes - _PREV["disk"].read_bytes) / dt / 1e6, 1)
             out["disk_write_mbs"] = round((disk.write_bytes - _PREV["disk"].write_bytes) / dt / 1e6, 1)
     _PREV.update(net=net, disk=disk, t=now)
-    pms = [p for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower().startswith("plex")]
     try:
-        out["plex_cpu_pct"] = round(sum(p.cpu_percent(None) for p in pms) / (psutil.cpu_count() or 1), 1)
-        out["transcoders"] = sum(1 for p in pms if "transcoder" in (p.info.get("name") or "").lower())
+        out["plex_cpu_pct"], out["transcoders"] = _plex_cpu()
     except Exception:
         pass
     return out
 
 
+def _plex_cpu() -> tuple[float, int]:
+    """Plex's share of the CPU. cpu_percent(None) measures since the previous call on the same Process object, so
+    a fresh object every tick always read 0: the objects are kept by PID across ticks."""
+    alive, total, tc = set(), 0.0, 0
+    for p in psutil.process_iter(["name"]):
+        name = (p.info.get("name") or "").lower()
+        if not name.startswith("plex"):
+            continue
+        alive.add(p.pid)
+        proc = _PROCS.get(p.pid)
+        if proc is None:
+            _PROCS[p.pid] = proc = p
+        try:
+            total += proc.cpu_percent(None)
+        except Exception:
+            _PROCS.pop(p.pid, None)
+            continue
+        tc += "transcoder" in name
+    for pid in list(_PROCS):
+        if pid not in alive:
+            del _PROCS[pid]
+    return round(total / (psutil.cpu_count() or 1), 1), tc
+
+
 def _tailscale() -> list[dict]:
+    """Peers and how each reaches this PC. Cached for a minute: the CLI is slow and paths rarely change."""
+    if _TS["peers"] is not None and time.time() - _TS["t"] < TS_EVERY:
+        return _TS["peers"]
+    out = _tailscale_now()
+    _TS.update(t=time.time(), peers=out)
+    return out
+
+
+def _tailscale_now() -> list[dict]:
     try:
         r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -146,14 +183,7 @@ def _static(plex) -> dict:
         return _STATE["static"]
     info = _mc(plex._get("/"))
     prefs = {s.get("id"): s.get("value") for s in _mc(plex._get("/:/prefs")).get("Setting", [])}
-    gpus = []
-    try:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                            "(Get-CimInstance Win32_VideoController).Name"], capture_output=True, text=True, timeout=20,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        gpus = [x.strip() for x in r.stdout.splitlines() if x.strip()]
-    except Exception:
-        pass
+    gpus = _gpus()
     st = {"version": info.get("version"), "plex_pass": bool(info.get("myPlexSubscription")),
           "remote_access": info.get("myPlexMappingState"), "signed_in": info.get("myPlexSigninState"),
           "hw_accel_pref": prefs.get("HardwareAcceleratedCodecs"), "hw_encode_pref": prefs.get("HardwareAcceleratedEncoders"),
@@ -164,11 +194,29 @@ def _static(plex) -> dict:
     return st
 
 
+def _gpus() -> list[str]:
+    """Graphics card names, asked once per process (a PowerShell call takes seconds)."""
+    global _GPUS
+    if _GPUS is None:
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                "(Get-CimInstance Win32_VideoController).Name"], capture_output=True, text=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _GPUS = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+        except Exception:
+            _GPUS = []
+    return _GPUS
+
+
 def _downloads() -> list[dict]:
+    """Copies writing to this PC right now. TorBox-side downloads and copies on hold for playback don't touch the
+    disk or the home network, so they can't be what makes playback stutter."""
     try:
-        from .acquire import jobs
+        from .acquire import jobs, watching
+        if watching.holding():
+            return []
         return [{"title": j.get("title"), "status": j.get("status"), "speed": j.get("speed")}
-                for j in jobs.list_jobs() if j.get("status") in ("torbox", "downloading", "scanning")]
+                for j in jobs.list_jobs() if j.get("status") == "downloading"]
     except Exception:
         return []
 
@@ -287,6 +335,17 @@ def diagnose(snap: dict) -> list[dict]:
     return sorted(out, key=lambda f: order[f["level"]])
 
 
+def _height(res) -> int | None:
+    """Plex's videoResolution as lines: "4k" -> 2160, "1080" / "1080p" -> 1080, "sd" -> 480."""
+    r = str(res or "").strip().lower()
+    if r in ("4k", "uhd", "2160", "2160p"):
+        return 2160
+    if r == "sd":
+        return 480
+    r = r.rstrip("pi")
+    return int(r) if r.isdigit() else None
+
+
 def _why_transcode(x: dict) -> str:
     src, tgt = x["source"], x["target"]
     bits = []
@@ -294,7 +353,8 @@ def _why_transcode(x: dict) -> str:
         bits.append(f"the player can't decode {src['vcodec'].upper()}, so it's converted to {tgt['vcodec'].upper()}")
     if src.get("hdr"):
         bits.append("the film is HDR and the player isn't, so Plex tone-maps it (very heavy without a GPU)")
-    if tgt.get("height") and src.get("res") and str(src["res"]).rstrip("pk").isdigit() and int(tgt["height"] or 0) < int(str(src["res"]).rstrip("pk")) - 50:
+    h = _height(src.get("res"))
+    if tgt.get("height") and h and int(tgt["height"] or 0) < h - 50:
         bits.append(f"the player asked for a lower quality ({tgt['height']}p), usually a quality or bandwidth setting")
     if x.get("subtitle_decision") == "burn":
         bits.append(f"{(x.get('subtitle') or 'image').upper()} subtitles are burned into the picture, which forces a transcode")
@@ -348,6 +408,14 @@ def _trim(snap: dict) -> dict:
 
 def _incident(snap: dict, findings: list[dict]) -> None:
     bad = [f for f in findings if f["level"] == "bad" and f["key"].startswith(("buf:", "slow:", "down"))]
+    now = snap.get("t") or time.time()
+    with _LOCK:
+        new = [f for f in bad if now - _INC_SEEN.get(f["key"], -1e18) > INCIDENT_COOLDOWN]
+        for f in bad:                      # still active: pushes its cooldown on, so an all-night outage is one entry
+            _INC_SEEN[f["key"]] = now
+        for k in [k for k, t in _INC_SEEN.items() if now - t > INCIDENT_COOLDOWN]:
+            del _INC_SEEN[k]
+    bad = new
     if not bad:
         return
     INCIDENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -377,13 +445,14 @@ def _loop() -> None:
 
 
 def start() -> None:
-    if _STATE["thread"]:
-        return
-    if psutil:
-        psutil.cpu_percent(interval=None)
-    t = threading.Thread(target=_loop, name="plex-health", daemon=True)
-    _STATE["thread"] = t
-    t.start()
+    with _LOCK:
+        if _STATE["thread"]:
+            return
+        if psutil:
+            psutil.cpu_percent(interval=None)
+        t = threading.Thread(target=_loop, name="plex-health", daemon=True)
+        _STATE["thread"] = t
+        t.start()
 
 
 def incidents(limit: int = 50) -> list[dict]:

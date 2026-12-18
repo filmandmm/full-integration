@@ -33,7 +33,9 @@ def _s(name: str, default: str = "") -> str:
 class AcquireSettings:
     # --- TorBox (required) ---
     torbox_key: str = field(default_factory=lambda: _s("TORBOX_API_KEY"))
-    torbox_search: bool = field(default_factory=lambda: _b("TORBOX_SEARCH", True))   # TorBox's own search API
+    # TorBox's own search API. Off by default: search-api.torbox.app doesn't resolve in public DNS (Dec 2026), and
+    # each failed lookup cost ~6 s of retry backoff on every search. Set TORBOX_SEARCH=1 to try it again.
+    torbox_search: bool = field(default_factory=lambda: _b("TORBOX_SEARCH", False))
     torbox_search_url: str = field(default_factory=lambda: _s("TORBOX_SEARCH_URL", "https://search-api.torbox.app"))
     torbox_delete_after: bool = field(default_factory=lambda: _b("TORBOX_DELETE_AFTER", False))
     # --- Plex (required) ---

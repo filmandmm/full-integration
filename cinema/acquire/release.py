@@ -1,8 +1,12 @@
 """Parse release names and rank them.
 
 A release name like ``Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-FraMeSToRe`` is turned into
-resolution / source / group / extras, then scored with the weights in config/release_prefs.json.
+resolution / format / group / extras, then scored with the weights in config/release_prefs.json.
 Every score comes with the reasons behind it, so the app can show *why* a release was picked.
+
+Keys: on a ranked candidate ``source`` is the indexer or provider it came from ("Knaben", "Prowlarr · TorrentLeech")
+and ``format`` is the release type ("remux", "bluray", "web-dl", ...). ``parse()`` still returns the release type
+under both keys, for callers that read ``parse(name)["source"]``.
 """
 from __future__ import annotations
 
@@ -14,6 +18,24 @@ from .settings import release_prefs
 
 VIDEO_EXT = (".mkv", ".mp4", ".m2ts", ".avi", ".m4v", ".ts", ".mov", ".wmv")
 SUB_EXT = (".srt", ".ass", ".ssa", ".sub", ".idx", ".sup")
+FORMATS = ("remux", "bluray", "web-dl", "webrip", "hdtv", "dvd", "cam")
+# what follows a dash inside a quality tag ("WEB-DL.x264", "BD-Rip") is not a release group
+_NOT_GROUP = {"dl", "rip", "ray", "remux", "x264", "x265", "h264", "h265", "hevc", "avc", "hdr", "dv", "sdr",
+              "web", "webdl", "webrip", "bluray", "dts", "ma", "hd", "x", "audio", "sub", "subs", "dual"}
+# the first resolution / video-source tag: everything before it (and before the year) is the film's title
+_QUALITY_TAG = re.compile(r"(?i)(?<![a-z0-9])(2160p|1080[pi]|720p|576p|480p|4k|uhd|blu-?ray|bdrip|brrip|remux|"
+                          r"web-?dl|webrip|web|hdtv|dvdrip|dvd)(?![a-z0-9])")
+_YEAR = re.compile(r"(?<!\d)(19[0-9]{2}|20[0-9]{2})(?!\d)")
+
+
+def fmt(c: dict) -> str | None:
+    """A candidate's release type. Ranked candidates carry it as ``format``; older saved ones (and hand-built ones)
+    carried it in ``source``, which is only trusted when it is one of the known release types."""
+    f = c.get("format")
+    if f:
+        return f
+    s = c.get("source")
+    return s if s in FORMATS else None
 
 
 def norm(s: str) -> str:
@@ -46,6 +68,7 @@ def parse(name: str) -> dict:
     else:
         src = None
     out["source"] = src
+    out["format"] = src
     ex = []
     if re.search(r"\b(hdr|hdr10|hdr10p|hdr10plus|hlg)\b", low):      # "hdr10+" ends at the 0, so it matches too
         ex.append("hdr")
@@ -65,7 +88,7 @@ def parse(name: str) -> dict:
         ex.append("criterion")
     out["extras"] = ex
     g = re.search(r"-\s*([A-Za-z0-9][A-Za-z0-9._]{1,24})\s*(?:\.(?:mkv|mp4|avi|m2ts))?\s*(?:\[[^\]]*\])?\s*$", n)
-    out["group"] = g.group(1) if g else None
+    out["group"] = g.group(1) if g and g.group(1).split(".")[0].lower() not in _NOT_GROUP else None
     y = re.findall(r"(?<!\d)(19[0-9]{2}|20[0-9]{2})(?!\d)", n)
     out["year"] = int(y[0]) if y else None
     out["tv"] = bool(re.search(r"\bs\d{1,2}e\d{1,3}\b|\bs\d{1,2}\b.*\bcomplete\b|\bseason\b", tok))
@@ -84,6 +107,34 @@ def title_matches(release: str, title: str, year: int | None, alt_titles: list[s
         if nt and (r.startswith(nt + " ") or r == nt):
             return True
     return False
+
+
+def _title_end(name: str) -> int | None:
+    """Where the film's title stops: at the first resolution/source tag, or else after the last year. ``None`` when
+    the name has neither, so nothing in it can be told apart from the title."""
+    q = _QUALITY_TAG.search(name)
+    if q:
+        return q.start()
+    ys = list(_YEAR.finditer(name))
+    return ys[-1].end() if ys else None
+
+
+def resolve_group(name: str, prefs: dict | None = None) -> str | None:
+    """The release group: the part after the last dash, or, when that isn't a group we know (``x264 DTS FGT``,
+    ``[FraMeSToR]``), a known group name found after the title. Words in the title itself (The Lord of the Rings,
+    Don, Kings, Simple, Prince, Classic, Criterion) never count as a group."""
+    P = prefs or release_prefs()
+    p = parse(name)
+    known = {x.lower(): x for t in ("best", "first", "top", "good", "avoid") for x in P["groups"].get(t, [])}
+    g = p["group"]
+    if g and g.lower() in known:
+        return known[g.lower()]
+    end = _title_end(name or "")
+    if end is not None:
+        hit = next((w for w in re.findall(r"[A-Za-z0-9]+", name[end:]) if w.lower() in known and len(w) >= 3), None)
+        if hit:
+            return known[hit.lower()]
+    return g
 
 
 def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float = 120) -> tuple[float, list[str]]:
@@ -117,12 +168,9 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         v = P["extras"].get(e, 0); s += v
         if v:
             why.append(f"{e} {v:+.0f}")
-    g = (p["group"] or "").lower()
-    known = {x.lower(): x for t in ("best", "first", "top", "good", "avoid") for x in P["groups"].get(t, [])}
-    if g not in known:   # group not after a dash ("x264 DTS FGT", "[FraMeSToR]"): look for a known group name anywhere
-        hit = next((w for w in re.findall(r"[A-Za-z0-9]+", c.get("title", "")) if w.lower() in known and len(w) >= 3), None)
-        if hit:
-            g = hit.lower(); p = {**p, "group": known[g]}
+    grp = resolve_group(c.get("title", ""), P)
+    g = (grp or "").lower()
+    p = {**p, "group": grp}
     if g:
         for tier in ("best", "first", "top", "good", "avoid"):
             if g in {x.lower() for x in P["groups"].get(tier, [])}:
@@ -143,10 +191,14 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
 
 
 def rank(cands: list[dict], **kw) -> list[dict]:
+    """Score and sort. ``source`` (where it was found) is kept; ``format``, ``res`` and ``group`` come from the name."""
     out = []
+    P = kw.get("prefs") or release_prefs()
     for c in cands:
         sc, why = score(c, **kw)
-        c = {**c, "score": sc, "why": why, **{k: v for k, v in parse(c.get("title", "")).items() if k in ("res", "source", "group")}}
+        p = parse(c.get("title", ""))
+        c = {**c, "score": sc, "why": why, "res": p["res"], "format": p["format"],
+             "group": resolve_group(c.get("title", ""), P)}
         out.append(c)
     out.sort(key=lambda c: (c["score"] != -math.inf, c["score"], c.get("seeders") or 0), reverse=True)
     return out
@@ -172,6 +224,7 @@ def best_dv(c: dict) -> bool:
     its size. Large = a remux, or an encode of 20 GB and up (not a whole untouched disc, which Plex handles badly). Reputable = a known good group; being on
     TorrentLeech isn't enough. The groups he named go ahead of the rest, CiNEPHiLES (tier "best") ahead of them all."""
     p, gb = parse(c.get("title", "")), (c.get("size") or 0) / 1e9
+    p["group"] = c.get("group") or resolve_group(c.get("title", ""))
     encode = p["source"] == "bluray" and gb >= 20 and re.search(r"\b[xh][ .]?265\b", (c.get("title") or "").lower())
     if p["res"] != 2160 or "dv" not in p["extras"] or not (p["source"] == "remux" or encode):
         return False
@@ -185,7 +238,7 @@ def best_dv(c: dict) -> bool:
 def his_group(c: dict) -> int:
     """Groups Cedric named, always ahead of ones he doesn't know: 2 for CiNEPHiLES (they combine the best video and sound
     from every disc, which matters most for older films), 1 for FraMeSToR and EPSiLON, else 0."""
-    G, has = release_prefs()["groups"], {w.lower() for w in (c.get("group"), parse(c.get("title", ""))["group"]) if w}
+    G, has = release_prefs()["groups"], {w.lower() for w in (c.get("group"), resolve_group(c.get("title", ""))) if w}
     return next((n for n, t in ((2, "best"), (1, "first")) if has & {g.lower() for g in G.get(t, [])}), 0)
 
 
@@ -200,7 +253,7 @@ def hdr_first(ranked: list[dict]) -> list[dict]:
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}
-    top = sorted((c for c in yes if best_dv(c)), key=lambda c: (c.get("source") != "remux", -his_group(c)))
+    top = sorted((c for c in yes if best_dv(c)), key=lambda c: (fmt(c) != "remux", -his_group(c)))
     yes = [c for c in yes if not best_dv(c)]
     return top + lean(yes) + lean([c for c in ranked if id(c) not in ids])
 
@@ -214,7 +267,7 @@ def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
     avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
 
     def good(c):
-        gb, src = (c.get("size") or 0) / 1e9, c.get("source")
+        gb, src = (c.get("size") or 0) / 1e9, fmt(c)
         if not 0 < gb <= limit or not (c.get("seeders") is None or c["seeders"] or c.get("cached")):
             return False
         if src == "remux":
@@ -223,7 +276,7 @@ def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
         return src in ("bluray", "web-dl") and c.get("res") == 2160 and gb >= 10 and (c.get("group") or "").lower() not in avoid
 
     small = [c for c in ok if good(c)]
-    small.sort(key=lambda c: c["source"] != "remux")
+    small.sort(key=lambda c: fmt(c) != "remux")
     ids = {id(c) for c in small}
     return small + [c for c in ranked if id(c) not in ids]
 
@@ -237,7 +290,19 @@ def named(release: str, title: str, year: int | None) -> bool:
     The Call (2020), and "On the Rocks 2020" is not Rocks."""
     squash = lambda t: re.sub(r"^(the|an?) ", "", norm(t)).replace(" ", "")
     r, t = squash(release), squash(title)
-    return bool(t) and r.startswith(t) and (not year or r[len(t):len(t) + 4] in {str(int(year) + d) for d in (-1, 0, 1)})
+    if not t or not r.startswith(t):
+        return False
+    rest = r[len(t):]
+    while True:              # "Blade Runner The Final Cut 1982", "Apocalypse Now Redux 1979" are still that film
+        m = _EDITION.match(rest)
+        if not m:
+            break
+        rest = rest[m.end():]
+    return not year or rest[:4] in {str(int(year) + d) for d in (-1, 0, 1)}
+
+
+_EDITION = re.compile(r"(the)?(directorscut|directors|finalcut|extended|unrated|remastered|imax|criterion|redux|"
+                      r"theatrical|uncut)(edition|version|cut)?")
 
 
 def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None) -> list[dict]:
@@ -252,7 +317,7 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
     def worth(c):
         name, gb, p = c.get("title") or "", (c.get("size") or 0) / 1e9, parse(c.get("title", ""))
         tier = next((tiers[g] for g in (re.sub(r"\.(mkv|mp4)$", "", (x or "").lower()) for x in (c.get("group"), p["group"])) if g in tiers), None)
-        res, src = c.get("res") or 0, c.get("source")
+        res, src = c.get("res") or 0, fmt(c)
         if c.get("score") == -math.inf or not 2 <= gb or tier == "avoid" or _POOR.search(name):
             return None
         if not (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")) or res < 1080 or src not in ("remux", "bluray", "web-dl", "webrip"):
@@ -285,11 +350,11 @@ def disc_first(ranked: list[dict]) -> list[dict]:
     avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
 
     def disc(c):
-        return (c.get("score") != -math.inf and c.get("source") in ("remux", "bluray") and (c.get("res") or 0) >= 1080
+        return (c.get("score") != -math.inf and fmt(c) in ("remux", "bluray") and (c.get("res") or 0) >= 1080
                 and (c.get("group") or "").lower() not in avoid and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     if not any(disc(c) for c in ranked):
         return ranked
-    return sorted(ranked, key=lambda c: c.get("source") in ("web-dl", "webrip"))
+    return sorted(ranked, key=lambda c: fmt(c) in ("web-dl", "webrip"))
 
 
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:

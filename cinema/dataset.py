@@ -28,6 +28,22 @@ def load_feedback() -> list[dict]:
     return out
 
 
+def replay_feedback(events: list[dict] | None = None) -> list[dict]:
+    """The feedback log with every ``undo`` applied: an undo removes all earlier events for that film, the same way
+    the app replays its own event list. Everything that reads feedback.jsonl goes through this, so an undone
+    rating or dismissal never leaks into training, the seen set or autopilot's exclusions."""
+    out: list[dict] = []
+    for e in load_feedback() if events is None else events:
+        if not isinstance(e, dict):
+            continue
+        if e.get("type") == "undo":
+            tid = e.get("tmdb_id")
+            out = [x for x in out if x.get("tmdb_id") != tid]
+        else:
+            out.append(e)
+    return out
+
+
 def append_feedback(events: list[dict]) -> int:
     allowed = {"rate", "not_interested", "seen", "want", "explanation_wrong", "unwant", "undo"}
     n = 0
@@ -92,8 +108,8 @@ def build(ex: Export | None = None, matches: pd.DataFrame | None = None) -> tupl
 
     # ---- in-app feedback: ratings and "already seen" ------------------------------------
     cat = load_catalog()
-    for e in load_feedback():
-        if e["type"] not in ("rate", "seen"):
+    for e in replay_feedback():
+        if e.get("type") not in ("rate", "seen") or e.get("tmdb_id") is None:
             continue
         tid, media = e["tmdb_id"], e.get("media_type", "movie")
         idx = films.index[(films["tmdb_id"] == tid) & (films["media_type"] == media)]
@@ -132,9 +148,7 @@ def build(ex: Export | None = None, matches: pd.DataFrame | None = None) -> tupl
 def dismissed_ids() -> dict[int, str]:
     """tmdb ids the user marked not-interested / seen (removed from recommendations)."""
     out: dict[int, str] = {}
-    for e in load_feedback():
-        if e["type"] in ("not_interested", "seen"):
+    for e in replay_feedback():
+        if e.get("type") in ("not_interested", "seen"):
             out[e["tmdb_id"]] = e.get("reason") or e["type"]
-        elif e["type"] == "undo":
-            out.pop(e["tmdb_id"], None)
     return out

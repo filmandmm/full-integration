@@ -8,6 +8,7 @@ Steps and statuses shown in the app:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -42,6 +43,10 @@ _COPYING: set[str] = set()                      # films being written right now:
 RETRY_S = 30
 YIELD_AFTER = 20 * 60                           # a film stuck in TorBox's own queue this long lets another one go
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
+LOG = logging.getLogger(__name__)
+_ACTIVE_RUN: dict[str, str] = {}               # job id -> token of the one _run() allowed to work on it
+_RUN_DONE: dict[str, threading.Event] = {}     # run token -> set when that run has fully stopped
+_TLS = threading.local()                       # the run token of the _run() on this thread
 
 
 def _save() -> None:
@@ -157,8 +162,8 @@ def pause(job_id: str) -> bool:
     if frm == "torbox" and j.get("torbox_id"):
         try:
             TorBox(load().torbox_key).control(j["torbox_id"], "stop_seeding")   # TorBox has no "pause" for torrents
-        except Exception:
-            pass
+        except Exception as e:
+            LOG.warning("pause %s: couldn't stop torrent %s on TorBox: %s", job_id, j.get("torbox_id"), e)
     return True
 
 
@@ -173,9 +178,9 @@ def resume(job_id: str) -> bool:
     if j["status"] == "torbox" and j.get("torbox_id"):
         try:
             TorBox(load().torbox_key).control(j["torbox_id"], "resume")
-        except Exception:
-            pass
-    threading.Thread(target=_run, args=(job_id,), daemon=True).start()
+        except Exception as e:
+            LOG.warning("resume %s: couldn't restart torrent %s on TorBox: %s", job_id, j.get("torbox_id"), e)
+    threading.Thread(target=_run, args=(job_id,), daemon=True).start()     # _run waits for any older run to stop
     return True
 
 
@@ -309,11 +314,12 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
 
 # ------------------------------------------------------------------ room on the drive
 def _room(s) -> float:
-    """Bytes that can still be written before the drive reaches the space you want left free."""
+    """Bytes that can still be written before the drive reaches the space you want left free. A drive that can't be
+    read (unplugged) has no room: copies wait for it instead of assuming endless space."""
     try:
         return shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free - s.min_free_gb * 1e9
     except OSError:
-        return float("inf")
+        return 0.0
 
 
 def _need(j: dict) -> float:
@@ -435,46 +441,108 @@ def free_slots(tb) -> list[str]:
         try:
             tb.control(t["id"], "stop_seeding")
             out.append(str(t.get("name")))
-        except Exception:
-            pass
+        except Exception as e:
+            LOG.warning("free_slots: couldn't stop torrent %s on TorBox: %s", t.get("id"), e)
     return out
 
 
-def _stopped(j: dict) -> bool:
-    return j["id"] in _STOP or j["id"] in _PAUSE
+def _superseded(job_id: str, token: str | None = None) -> bool:
+    """A newer run of this job has taken over (resume or answer_size started one): this run must stop."""
+    token = token or getattr(_TLS, "token", None)
+    return bool(token) and _ACTIVE_RUN.get(job_id) not in (None, token)
+
+
+def _stopped(j: dict, token: str | None = None) -> bool:
+    return j["id"] in _STOP or j["id"] in _PAUSE or _superseded(j["id"], token)
+
+
+def remaining_bytes(j: dict) -> float | None:
+    """Bytes a film still has to add to the drive, from what it's copying, the release it chose or its best
+    candidate. None when no size is known yet."""
+    c = j.get("chosen") if j.get("torbox_id") and j.get("chosen") else (j.get("candidates") or [None])[0]
+    t = j.get("total_bytes") or (c or {}).get("size") or 0
+    return max(0.0, float(t) - float(j.get("bytes") or 0)) if t else None
+
+
+def active_size_remaining() -> dict[str, float | None]:
+    """Job id -> bytes each active film still has to add to the drive. Reads the queue itself: list_jobs() leaves
+    out candidates, so a queued film's size looked unknown (and was counted as a 32 GB guess)."""
+    with _LOCK:
+        _load()
+        return {i: remaining_bytes(j) for i, j in _JOBS.items() if j.get("status") in ACTIVE}
+
+
+def _claim_run(job_id: str) -> str | None:
+    """Become the one run of this job: wait for an older run to stop first. None if a newer run took over meanwhile."""
+    token = uuid.uuid4().hex
+    with _LOCK:
+        prev = _ACTIVE_RUN.get(job_id)
+        _ACTIVE_RUN[job_id] = token
+        _RUN_DONE[token] = threading.Event()
+        prev_done = _RUN_DONE.get(prev) if prev else None
+    while prev_done is not None and not prev_done.wait(1):
+        if _ACTIVE_RUN.get(job_id) != token:
+            break
+    if _ACTIVE_RUN.get(job_id) != token:
+        _release_run(job_id, token)
+        return None
+    return token
+
+
+def _release_run(job_id: str, token: str) -> None:
+    with _LOCK:
+        if _ACTIVE_RUN.get(job_id) == token:
+            del _ACTIVE_RUN[job_id]
+        ev = _RUN_DONE.pop(token, None)
+    if ev:
+        ev.set()
 
 
 def _run(job_id: str) -> None:
     j = get(job_id)
     if not j:
         return
-    again, wait = False, 0
+    token = _claim_run(job_id)
+    if token is None:
+        return                               # a newer resume already runs it
+    _TLS.token = token
     try:
-        _pipeline(j)
-    except InterruptedError:
-        if j["id"] not in _PAUSE:
-            _upd(j, status="cancelled")
-    except Exception as e:
-        if "ITEM_NOT_FOUND" in str(e) and j.get("torbox_id") and j.get("regrabs", 0) < 2:
-            again = True                    # TorBox drops idle torrents after a while: fetch the film again from scratch
-            for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates"):
-                j.pop(k, None)
-            _upd(j, status="queued", progress=0.0, regrabs=j.get("regrabs", 0) + 1, msg="TorBox had dropped it; fetching it again")
-        elif isinstance(e, HTTPError) and (e.code in (0, 429) or (e.code or 0) >= 500) and j["status"] in ACTIVE and j.get("retries", 0) < 24:
-            again, wait = True, 300         # the internet, TorBox or Plex was away: what's done is kept
-            _upd(j, retries=j.get("retries", 0) + 1, msg="lost the connection; trying again in 5 minutes")
-        else:
-            _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
+        while True:
+            again, wait = False, 0
+            current = True
+            try:
+                _pipeline(j)
+            except InterruptedError:
+                current = not _superseded(job_id, token)
+                if current and j["id"] not in _PAUSE:
+                    _upd(j, status="cancelled")
+            except Exception as e:
+                if "ITEM_NOT_FOUND" in str(e) and j.get("torbox_id") and j.get("regrabs", 0) < 2:
+                    again = True            # TorBox drops idle torrents after a while: fetch the film again from scratch
+                    for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates"):
+                        j.pop(k, None)
+                    _upd(j, status="queued", progress=0.0, regrabs=j.get("regrabs", 0) + 1, msg="TorBox had dropped it; fetching it again")
+                elif isinstance(e, HTTPError) and (e.code in (0, 429) or (e.code or 0) >= 500) and j["status"] in ACTIVE and j.get("retries", 0) < 24:
+                    again, wait = True, 300  # the internet, TorBox or Plex was away: what's done is kept
+                    _upd(j, retries=j.get("retries", 0) + 1, msg="lost the connection; trying again in 5 minutes")
+                else:
+                    _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
+            finally:
+                if not _superseded(job_id, token):      # a newer run owns these places now: leave them to it
+                    with _TURN:
+                        _SPACE.pop(j["id"], None)
+                        _COPYING.discard(j["id"])
+                    _end_turn(j)
+            if not again:
+                return
+            end = time.time() + wait
+            while time.time() < end and not _stopped(j, token):
+                time.sleep(1)
+            if _superseded(job_id, token):
+                return
     finally:
-        with _TURN:
-            _SPACE.pop(j["id"], None)
-            _COPYING.discard(j["id"])
-        _end_turn(j)
-    if again:
-        end = time.time() + wait
-        while time.time() < end and not _stopped(j):
-            time.sleep(1)
-        _run(job_id)
+        _TLS.token = None
+        _release_run(job_id, token)
 
 
 def _repick(j: dict, s) -> None:
@@ -494,6 +562,11 @@ def _repick(j: dict, s) -> None:
             return
     if j.get("torbox_id"):
         j.setdefault("stalled_ids", []).append(j["torbox_id"])      # lets free_slots stop it; nothing is deleted
+        if getattr(s, "torbox_key", ""):
+            try:                       # free its TorBox slot now rather than when free_slots next runs
+                TorBox(s.torbox_key).control(j["torbox_id"], "stop_seeding")
+            except Exception as e:
+                LOG.warning("repick %s: couldn't stop torrent %s on TorBox: %s", j.get("id"), j.get("torbox_id"), e)
     for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "_best_p", "_best_t"):
         j.pop(k, None)
     _upd(j, status="queued", progress=0.0, msg="looking again: an HDR or Dolby Vision copy exists")
@@ -522,6 +595,10 @@ def _pipeline(j: dict) -> None:
                     return _upd(j, status="in_plex", progress=1.0, msg=f"already in Plex: {hit['title']} ({hit.get('year')})")
         except Exception as e:
             _upd(j, msg=f"Plex check skipped: {e}")
+            have = None if j.get("upgrade") else _on_disk(s, film["title"], film["year"])
+            if have:                   # Plex is away, but the film is already in its folder: don't fetch it twice
+                return _upd(j, status="in_plex", progress=1.0, folder=str(have.parent),
+                            msg=f"already on your drive: {have.name}")
         _upd(j, msg="searching " + ", ".join(s.sources()))
         with _WORKERS:
             if _stopped(j):
@@ -557,14 +634,36 @@ def _pipeline(j: dict) -> None:
     _finish(j, s, tb, plex)
 
 
+def _on_disk(s, title: str, year) -> Path | None:
+    """A non-empty video already in the film's folder (not a partial or an upgrade in progress)."""
+    try:
+        folder = Path(s.movies_dir) / folder_name(title or "", year)
+        if not folder.is_dir():
+            return None
+        for f in folder.iterdir():
+            if (f.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in f.name and f.is_file()
+                    and f.stat().st_size > 0):
+                return f
+    except OSError:
+        pass
+    return None
+
+
+def _stalled_hashes(j: dict) -> set[str]:
+    return {str(x).lower() for x in j.get("stalled") or [] if x}
+
+
 def _torbox(j: dict, s, tb) -> None:
+    """Add the film to TorBox and wait for it there. A stalled or lost torrent goes round again with the next
+    release (a loop, not recursion, so a long run of swaps can't exhaust the stack)."""
+    while True:
         # 2. add to TorBox (falls back to the next release if one is refused) ---------------
         if j["status"] == "adding":
             last = None
             for c in j.get("candidates", []):
                 if _stopped(j):
                     raise InterruptedError
-                if (c.get("hash") and c["hash"].lower() in j.get("stalled", [])) or c.get("title") in j.get("stalled_titles", []):
+                if (c.get("hash") or "").lower() in _stalled_hashes(j) or c.get("title") in j.get("stalled_titles", []):
                     continue
                 try:
                     _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
@@ -584,12 +683,14 @@ def _torbox(j: dict, s, tb) -> None:
                                 tb.delete(r["torrent_id"])
                             elif r.get("queued_id"):
                                 tb.delete_queued(r["queued_id"])
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            LOG.warning("cancel %s: couldn't take it back off TorBox: %s", j.get("id"), e)
                         raise InterruptedError
+                    chosen = {k: c.get(k) for k in
+                              ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "private", "tracker")}
+                    chosen["format"] = release.fmt(c)         # source = where it was found, format = release type
                     _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
-                         torbox_queued=r.get("queued_id"), chosen={k: c.get(k) for k in
-                         ("title", "size", "seeders", "source", "res", "source", "group", "cached", "why", "hash", "private", "tracker")},
+                         torbox_queued=r.get("queued_id"), chosen=chosen,
                          msg=("instant: TorBox already has it" if c.get("cached") else "TorBox is downloading"))
                     break
                 except InterruptedError:
@@ -600,6 +701,7 @@ def _torbox(j: dict, s, tb) -> None:
             else:
                 raise RuntimeError(f"TorBox refused every release: {last}")
         # 3. wait for TorBox --------------------------------------------------------------------
+        again = False
         if j["status"] == "torbox":
             t0 = time.time()
             while True:
@@ -638,11 +740,12 @@ def _torbox(j: dict, s, tb) -> None:
                             freed = free_slots(tb)
                             if freed:
                                 _upd(j, msg="freed a TorBox slot held by: " + ", ".join(x[:60] for x in freed))
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            LOG.warning("free_slots failed for %s: %s", j.get("id"), e)
                         if not t and time.time() - t0 > 300:     # in neither list: TorBox dropped it, so add it again
                             _upd(j, status="adding", torbox_state=None, torbox_queued=None, msg="TorBox lost it; adding it again")
-                            return _torbox(j, s, tb)
+                            again = True
+                            break
                         if time.time() - t0 > YIELD_AFTER and _WAIT and not j.get("rush"):
                             _upd(j, msg="still waiting for a TorBox slot; letting the next film go first")
                             _end_turn(j)
@@ -652,8 +755,8 @@ def _torbox(j: dict, s, tb) -> None:
                         if q and t and t.get("id"):
                             try:   # nudge it: TorBox starts it if a slot is free, and refuses harmlessly if not
                                 tb.start_queued(t["id"])
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                LOG.info("start_queued %s refused: %s", t.get("id"), e)
                         time.sleep(30)
                         continue
                 try:
@@ -680,8 +783,8 @@ def _torbox(j: dict, s, tb) -> None:
                     for op in ("reannounce", "resume"):
                         try:
                             tb.control(j["torbox_id"], op)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            LOG.warning("%s %s on TorBox failed: %s", op, j.get("torbox_id"), e)
                 elif time.time() - j.setdefault("_best_t", time.time()) > limit * 3600:
                     h_ = (t.get("hash") or j.get("torbox_hash") or "").lower()
                     try:
@@ -689,20 +792,26 @@ def _torbox(j: dict, s, tb) -> None:
                     except Exception as e:
                         _upd(j, msg=f"couldn't stop the stalled torrent on TorBox: {e}")
                     j.setdefault("stalled_ids", []).append(j["torbox_id"])
-                    j.setdefault("stalled", []).append(h_)
+                    if h_:                       # an empty hash would rule out every private release with no hash
+                        j.setdefault("stalled", []).append(h_)
                     j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
                     j.pop("_best_p", None); j.pop("_best_t", None); j.pop("_nudged", None)
-                    left = [c for c in j.get("candidates", []) if (c.get("hash") or "").lower() not in j["stalled"]
+                    bad = _stalled_hashes(j)
+                    left = [c for c in j.get("candidates", []) if (c.get("hash") or "").lower() not in bad
                             and c.get("title") not in j["stalled_titles"]]
                     if not left:
                         raise RuntimeError(f"every release stalled on TorBox (no seeds); stopped there, nothing deleted")
                     _upd(j, status="adding", torbox_id=None, torbox_hash=None, torbox_state=None, progress=0.0,
                          msg=f"stalled for {limit:g} h with almost no seeds; stopped it on TorBox and trying the next-best release")
-                    return _torbox(j, s, tb)
+                    again = True
+                    break
                 if time.time() - t0 > s.wait_hours * 3600:
                     raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
                 time.sleep(15 if p < 0.98 else 5)
+            if again:
+                continue
             _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
+        return
         # 4. download into <movies>/<Title (Year)>/ ---------------------------------------
 
 
@@ -771,7 +880,11 @@ def _wait_for_film(j: dict) -> None:
 
 
 def _my_lane(j: dict) -> bool:
-    return bool(j.get("rush")) or j["id"] in _LANES[:_side_by_side()]
+    if j.get("rush"):
+        return True
+    n = _side_by_side()
+    with _LOCK:
+        return j["id"] in _LANES[:n]
 
 
 def _side_by_side() -> int:
@@ -779,14 +892,17 @@ def _side_by_side() -> int:
     def gb(i):
         j = _JOBS.get(i) or {}
         return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
-    return min(pc.lanes(), 2 if any(gb(i) >= BIG_GB for i in _LANES[:3]) else 3)
+    most = pc.lanes()
+    with _LOCK:
+        return min(most, 2 if any(gb(i) >= BIG_GB for i in _LANES[:3]) else 3)
 
 
 def _step_aside(j: dict) -> None:
     """A stuck copy goes to the back, so the next film gets its place. It keeps what it has and comes round again."""
-    if j["id"] in _LANES and len(_LANES) > 1:
-        _LANES.remove(j["id"])
-        _LANES.append(j["id"])
+    with _LOCK:
+        if j["id"] in _LANES and len(_LANES) > 1:
+            _LANES.remove(j["id"])
+            _LANES.append(j["id"])
 
 
 def _wait_lane(j: dict) -> None:
@@ -802,11 +918,14 @@ def _wait_lane(j: dict) -> None:
 
 def _copy(j: dict, s, tb) -> None:
     pc.start()
-    _LANES.append(j["id"])
+    with _LOCK:
+        _LANES.append(j["id"])
     try:
         _copy_files(j, s, tb)
     finally:
-        _LANES.remove(j["id"])
+        with _LOCK:
+            if j["id"] in _LANES:
+                _LANES.remove(j["id"])
 
 
 def _copy_files(j: dict, s, tb) -> None:
@@ -859,9 +978,10 @@ def _copy_files(j: dict, s, tb) -> None:
                 _wait_lane(j)
                 _upd(j, msg="copying to your PC", total_bytes=total)
                 mark[:] = [time.time(), 0, 0]
+                tok = getattr(_TLS, "token", None)     # fetch asks from its own threads: carry this run's token
                 try:
                     fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                          should_stop=lambda: _stopped(j) or bool(watching.holding()) or not _my_lane(j) or stuck(),
+                          should_stop=lambda: _stopped(j, tok) or bool(watching.holding()) or not _my_lane(j) or stuck(),
                           connections=8)
                     break
                 except InterruptedError:
@@ -908,8 +1028,8 @@ def _finish(j: dict, s, tb, plex) -> None:
     if j.get("torbox_id") and not (j.get("chosen") or {}).get("private"):
         try:
             tb.control(j["torbox_id"], "stop_seeding")
-        except Exception:
-            pass
+        except Exception as e:
+            LOG.warning("finish %s: couldn't stop seeding %s on TorBox: %s", j.get("id"), j.get("torbox_id"), e)
     # 5. tell Plex -------------------------------------------------------------------------
     _plex_up(j, plex)
     if j["status"] == "scanning":
@@ -941,6 +1061,11 @@ def _finish(j: dict, s, tb, plex) -> None:
         if s.torbox_delete_after and not (j.get("chosen") or {}).get("private"):
             try:
                 tb.delete(j["torbox_id"])
-            except Exception:
-                pass
+            except Exception as e:
+                LOG.warning("finish %s: couldn't delete %s from TorBox: %s", j.get("id"), j.get("torbox_id"), e)
         _upd(j, status="done", progress=1.0, msg="done: it's in Plex")
+        try:                           # the library changed: autopilot must not count on a 30-minute-old copy
+            from . import autopilot
+            autopilot.invalidate_library()
+        except Exception as e:
+            LOG.warning("couldn't refresh autopilot's library view: %s", e)

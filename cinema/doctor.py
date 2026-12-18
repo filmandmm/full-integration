@@ -56,15 +56,19 @@ def run() -> int:
             problems += 1
             print(BAD, f"Could not reach TMDB: {e}. Check the internet connection / firewall.")
 
-    try:
-        with urllib.request.urlopen(urllib.request.Request(
-                f"https://letterboxd.com/{SETTINGS.letterboxd_user}/rss/",
-                headers={"User-Agent": "cinema-intelligence-personal/0.1"}), timeout=20) as r:
-            r.read(200)
-        print(OK, f"Letterboxd RSS feed for '{SETTINGS.letterboxd_user}' reachable")
-    except Exception as e:
-        print(WARN, f"Letterboxd RSS for '{SETTINGS.letterboxd_user}' failed ({e}). "
-                    "Check LETTERBOXD_USER in .env (yours is mmaandfilm). Training still works without it.")
+    if not SETTINGS.letterboxd_user:
+        print(WARN, "LETTERBOXD_USER isn't set in .env, so new diary entries aren't picked up between exports. "
+                    "Add LETTERBOXD_USER=<your Letterboxd username>. Training still works without it.")
+    else:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    f"https://letterboxd.com/{SETTINGS.letterboxd_user}/rss/",
+                    headers={"User-Agent": "cinema-intelligence-personal/0.1"}), timeout=20) as r:
+                r.read(200)
+            print(OK, f"Letterboxd RSS feed for '{SETTINGS.letterboxd_user}' reachable")
+        except Exception as e:
+            print(WARN, f"Letterboxd RSS for '{SETTINGS.letterboxd_user}' failed ({e}). "
+                        "Check LETTERBOXD_USER in .env (your Letterboxd username). Training still works without it.")
 
     if (PATHS.export / "ratings.csv").exists():
         print(OK, "Letterboxd export imported")

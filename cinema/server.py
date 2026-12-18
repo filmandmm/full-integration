@@ -16,6 +16,8 @@ from .config import PATHS
 from .dataset import append_feedback
 
 STATE = {"running": False, "last": None, "log": []}
+_STATE_LOCK = threading.Lock()       # one retrain/sync at a time, even when two taps arrive together
+_API_LOCK = threading.Lock()
 
 
 def _job(kind: str):
@@ -24,7 +26,8 @@ def _job(kind: str):
     import subprocess
     import sys
     args = {"retrain": ["train", "--no-validate"], "sync": ["nightly"], "full": ["full"]}[kind]
-    STATE["running"], STATE["log"] = kind, []
+    with _STATE_LOCK:
+        STATE["running"], STATE["log"] = kind, []
     try:
         p = subprocess.Popen([sys.executable, "-u", "-m", "cinema", *args], cwd=str(PATHS.root),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -44,7 +47,18 @@ def _job(kind: str):
     except Exception as e:  # report to the app instead of crashing the server
         STATE["last"] = {"kind": kind, "ok": False, "error": str(e)}
     finally:
-        STATE["running"] = False
+        with _STATE_LOCK:
+            STATE["running"] = False
+
+
+def _start_job(kind: str) -> bool:
+    """Claim the one job slot and start ``kind``; False when a job is already running."""
+    with _STATE_LOCK:
+        if STATE["running"]:
+            return False
+        STATE["running"] = kind          # claimed before the thread starts, so a second tap sees it
+    threading.Thread(target=_job, args=(kind,), daemon=True).start()
+    return True
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -81,8 +95,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _tmdb(self):
         from .tmdb import TMDB
-        if not hasattr(Handler, "_api"):
-            Handler._api = TMDB()
+        with _API_LOCK:
+            if not hasattr(Handler, "_api"):
+                Handler._api = TMDB()
         return Handler._api
 
     def do_GET(self):
@@ -206,6 +221,8 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if self.path.startswith("/api/status"):
+            if not self._auth():         # enough to tell the app (and the desktop launcher) the server is up
+                return self._json(200, {"server": True})
             return self._json(200, {"server": True, "running": STATE["running"], "last": STATE["last"],
                                     "log": STATE["log"][-30:]})
         if self.path.startswith("/data/") and not self._auth():
@@ -215,6 +232,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if not self._auth():
             return self._json(401, {"error": "token required"})
+        if not self._same_origin():      # every POST changes something: refuse other websites' requests outright
+            return self._json(403, {"error": "cross-site request refused"})
         n = int(self.headers.get("Content-Length", 0) or 0)
         if n > 1_000_000:
             return self._json(413, {"error": "too large"})
@@ -225,11 +244,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/feedback":
             evs = body.get("events", [])
             return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
-        if self.path.startswith("/api/plex/") and not self._same_origin():
-            return self._json(403, {"error": "cross-site request refused"})
         if self.path == "/api/taste":
-            if not self._same_origin():
-                return self._json(403, {"error": "cross-site request refused"})
             from . import taste
             from .nextup import _embeddings
             try:
@@ -255,13 +270,9 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as e:
                 return self._json(400, {"error": str(e)[:300]})
         if self.path == "/api/discover/duel":
-            if not self._same_origin():
-                return self._json(403, {"error": "cross-site request refused"})
             from . import explore
             return self._json(200, explore.duel_pick(int(body["win"]), int(body["lose"])))
         if self.path == "/api/next/tell":
-            if not self._same_origin():
-                return self._json(403, {"error": "cross-site request refused"})
             from . import nextup
             try:
                 nextup.tell_set(int(body["tmdb_id"]), str(body.get("title") or ""), dict(body.get("aspects") or {}))
@@ -310,16 +321,18 @@ class Handler(SimpleHTTPRequestHandler):
             j = jobs.get(str(body.get("id") or ""))
             if not j:
                 return self._json(404, {"error": "no such job"})
-            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"), upgrade=j.get("upgrade"))
+            # a retry is the same request again: keep the release you picked, the size cap, who asked and why
+            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"), pick_hash=j.get("pick"),
+                            max_gb=j.get("max_gb"), origin=j.get("origin") or "button", why=j.get("why") or "",
+                            upgrade=j.get("upgrade"), compact=bool(j.get("compact")))
             return self._json(202, {k: v for k, v in n.items() if k != "candidates"})
         if self.path == "/api/plex/cancel":
             from .acquire import jobs
             return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})
         if self.path in ("/api/retrain", "/api/sync", "/api/full"):
-            if STATE["running"]:
-                return self._json(409, {"error": "a job is already running"})
             kind = {"/api/retrain": "retrain", "/api/sync": "sync", "/api/full": "full"}[self.path]
-            threading.Thread(target=_job, args=(kind,), daemon=True).start()
+            if not _start_job(kind):
+                return self._json(409, {"error": "a job is already running"})
             return self._json(202, {"started": kind})
         return self._json(404, {"error": "unknown endpoint"})
 
@@ -340,10 +353,13 @@ def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServe
     try:
         from . import plexhealth
         plexhealth.start()      # watches Plex every 15 s; explains lag and buffering
+    except Exception as e:
+        print("Plex health monitor skipped:", e)
+    try:                        # separate: a health-monitor failure must not keep autopilot from starting
         from .acquire import autopilot
         autopilot.start()       # fills Plex from recommendations when switched on
     except Exception as e:
-        print("Plex health monitor skipped:", e)
+        print("Plex autopilot skipped:", e)
     return srv
 
 

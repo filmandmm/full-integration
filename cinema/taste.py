@@ -19,6 +19,7 @@ import time
 import uuid
 
 from .config import PATHS
+from .io_utils import write_json_atomic
 
 STATE = PATHS.state / "taste_overrides.json"
 STEP, CAP = 0.3, 1.2
@@ -79,8 +80,7 @@ def load() -> dict:
 
 def save(d: dict) -> dict:
     d["updated"] = _now()
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(d, indent=1, ensure_ascii=False), encoding="utf-8")
+    write_json_atomic(STATE, d, indent=1, ensure_ascii=False, backup=True)   # your rules must survive a crash mid-write
     _C.get("adjc", {}).clear()
     return d
 

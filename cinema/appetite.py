@@ -84,10 +84,19 @@ def _kmeans(X: np.ndarray, k: int, seed: int = 7, it: int = 40) -> np.ndarray:
     return C
 
 
+def _fresh(emb) -> bool:
+    """True when the cache matches this bundle; otherwise forget the per-register means and review wins it derived."""
+    if _C.get("sig") == id(emb):
+        return True
+    for k in ("bn", "rev"):
+        _C.pop(k, None)
+    return False
+
+
 def model() -> dict:
     with _L:
         emb = nextup._embeddings()
-        if _C["sig"] == id(emb):
+        if _fresh(emb):
             return _C
         R = emb["rated"]; vec = emb["vec"]
         engaged = {int(i) for i in judgment().get("engaged", [])}

@@ -42,7 +42,7 @@ class Paths:
 
 @dataclass
 class Settings:
-    letterboxd_user: str = os.environ.get("LETTERBOXD_USER", "mmaandfilm")
+    letterboxd_user: str = os.environ.get("LETTERBOXD_USER", "")      # set in .env; no personal default in a public repo
     tmdb_key: str | None = os.environ.get("TMDB_API_KEY")
     tmdb_rps: float = 35.0                 # stay well under TMDB's published soft limit
     seed: int = 7

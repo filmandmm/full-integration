@@ -17,6 +17,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import PATHS
+from .io_utils import write_json_atomic
 
 CACHE = PATHS.cache / "colors.json"
 IMG = "https://image.tmdb.org/t/p/w300"
@@ -117,15 +118,15 @@ def build() -> None:
         have = _load()
         todo = [(i, p) for i, p in _targets() if str(i) not in have]
         _S.update(done=0, total=len(todo), t=time.time())
+        CACHE.parent.mkdir(parents=True, exist_ok=True)      # before the first checkpoint, not after the last
         with ThreadPoolExecutor(8) as ex:
             for k, ((i, _), res) in enumerate(zip(todo, ex.map(lambda t: _fetch(t[1]), todo))):
                 if res:
                     have[str(i)] = res
                 _S["done"] = k + 1
                 if (k + 1) % 200 == 0:
-                    CACHE.write_text(json.dumps(have), encoding="utf-8")
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.write_text(json.dumps(have), encoding="utf-8")
+                    write_json_atomic(CACHE, have)
+        write_json_atomic(CACHE, have)
         _S["report"] = None
     finally:
         _S["running"] = False

@@ -16,6 +16,7 @@ from . import imdb
 from . import lexicon
 from .catalog import cat_key, load_catalog
 from .config import PATHS, SETTINGS
+from .io_utils import write_json_atomic
 from .dataset import build, dismissed_ids
 from .features import FeatureSpace, block_slices, list_tiebreak_offsets, years_since
 from .ingest import personal_ranked_lists
@@ -46,10 +47,43 @@ def q8(E: np.ndarray) -> str:
     return base64.b64encode(np.clip(np.round(E * 127), -127, 127).astype(np.int8).tobytes()).decode()
 
 
+def register_slices(mu: np.ndarray, regs: np.ndarray, per: int = 3000) -> list[np.ndarray]:
+    """Pool indexes split by pace register (slow/art-house, middle-ground, kinetic genre), each best-first."""
+    return [np.where(m)[0][np.argsort(-mu[m], kind="stable")[:per]]
+            for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)]
+
+
+def round_robin(slices: list) -> list[int]:
+    """One from each slice in turn, so no register's higher average rating crowds the others out of a cut-off."""
+    out: list[int] = []
+    for k in range(max((len(s) for s in slices), default=0)):
+        out += [int(s[k]) for s in slices if k < len(s)]
+    return out
+
+
+def append_version(hist, row: dict) -> None:
+    """Add one row to model_versions.csv; an older file without the newer columns is rewritten with them."""
+    new = pd.DataFrame([row])
+    if hist.exists():
+        try:
+            old = pd.read_csv(hist)
+            if list(old.columns) != list(new.columns):
+                pd.concat([old, new], ignore_index=True).reindex(columns=list(dict.fromkeys([*old.columns, *new.columns]))) \
+                    .to_csv(hist, index=False)
+                return
+        except (OSError, ValueError, pd.errors.ParserError):
+            pass
+    new.to_csv(hist, mode="a", header=not hist.exists(), index=False)
+
+
 def fit_kernel(E: np.ndarray, resid: np.ndarray, seed: int = 7) -> dict:
     """Empirical GP kernel for on-device updates: cov(r_i, r_j) ≈ s2 * exp((sim_ij - 1)/ell)."""
     rng = np.random.default_rng(seed)
     n = len(resid)
+    var = float(np.var(resid)) if n else 0.0
+    flat = {"ell": 0.2, "s2": 1e-4, "noise": round(max(var, 0.05), 4), "bins": []}
+    if n < 2:
+        return flat
     i = rng.integers(0, n, 200000)
     j = rng.integers(0, n, 200000)
     m = i != j
@@ -64,6 +98,8 @@ def fit_kernel(E: np.ndarray, resid: np.ndarray, seed: int = 7) -> dict:
         if mk.sum() >= 30:
             xs.append(sim[mk].mean()); cs.append(prod[mk].mean()); ws.append(mk.sum())
     xs, cs, ws = map(np.array, (xs, cs, ws))
+    if not len(xs):                  # no similarity bin had 30 pairs (a tiny history): nothing to fit
+        return flat
     best = None
     for ell in (0.05, 0.1, 0.15, 0.2, 0.3, 0.5):
         f = np.exp((xs - 1) / ell)
@@ -72,7 +108,6 @@ def fit_kernel(E: np.ndarray, resid: np.ndarray, seed: int = 7) -> dict:
         if best is None or err < best[0]:
             best = (err, ell, s2)
     _, ell, s2 = best
-    var = float(np.var(resid))
     s2 = min(s2, 0.6 * var)
     return {"ell": ell, "s2": round(s2, 4), "noise": round(max(var - s2, 0.05), 4),
             "bins": [{"sim": round(float(x), 3), "cov": round(float(c), 4)} for x, c in zip(xs, cs)]}
@@ -368,7 +403,8 @@ def run(validate_model: bool = True, log=print) -> dict:
     # overall top 3,500 by predicted rating, which was 85% art-house because you rate art films higher on average.
     from .nextup import register as _reg
     regs = np.array([_reg(f["id"]) or 0.0 for f in feed["pool_films"]])
-    order = np.concatenate([np.where(m)[0][np.argsort(-mu_all[m])[:3000]] for m in (regs < 0.4, (regs >= 0.4) & (regs <= 1.3), regs > 1.3)])
+    slices = register_slices(np.asarray(mu_all), regs)
+    order = np.concatenate(slices)
     order = order[np.argsort(-mu_all[order])]
     # plus well-known films the ranking would otherwise drop: every film with 1,500+ votes and every kinetic genre film with
     # 800+ (Doom, Timecop, Universal Soldier sat below the cut), so popular genre cinema is always in reach
@@ -387,7 +423,7 @@ def run(validate_model: bool = True, log=print) -> dict:
     # ---------------- Plex autopilot payload: the ranked unseen pool with what variety needs
     try:
         auto_pool = []
-        for i in order[:1500]:
+        for i in round_robin(slices)[:1500]:      # balanced across the three registers, best-first within each
             f = feed["pool_films"][i]
             auto_pool.append({"id": f["id"], "t": f["title"], "ot": f.get("original_title"), "y": f.get("year"),
                               "p": f.get("poster"), "g": f["genres"][:4], "c": f["countries"][:3], "l": f.get("lang"),
@@ -395,7 +431,7 @@ def run(validate_model: bool = True, log=print) -> dict:
                               "vc": f.get("vote_count"), "mu": round(float(feed["all"]["mu"][i]), 3),
                               "lo": round(float(feed["all"]["lo"][i]), 3), "hi": round(float(feed["all"]["hi"][i]), 3),
                               "wl": f["id"] in wl_ids})
-        (PATHS.out / "autopilot_pool.json").write_text(json.dumps(clean(auto_pool), ensure_ascii=False), encoding="utf-8")
+        write_json_atomic(PATHS.out / "autopilot_pool.json", clean(auto_pool), ensure_ascii=False)
     except Exception as e:   # never block a retrain on it
         log(f"autopilot pool skipped: {e}")
 
@@ -470,15 +506,15 @@ def run(validate_model: bool = True, log=print) -> dict:
             f = idmap.get(r["key"])
             if f:
                 r.update({"id": f["id"], "t": f["title"], "y": f["year"], "p": f.get("poster")})
-    PATHS.bundle.write_text(json.dumps(clean(bundle), ensure_ascii=False, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-    (PATHS.out / "effects.json").write_text(json.dumps(clean(effects), allow_nan=False), encoding="utf-8")
+    write_json_atomic(PATHS.bundle, clean(bundle), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    write_json_atomic(PATHS.out / "effects.json", clean(effects), allow_nan=False)
     if report and not report.get("stale"):
         report["validated_version"] = version
-        (PATHS.out / "validation.json").write_text(json.dumps(clean(report), indent=1, allow_nan=False), encoding="utf-8")
+        write_json_atomic(PATHS.out / "validation.json", clean(report), indent=1, allow_nan=False)
     hist = PATHS.state / "model_versions.csv"
-    row = pd.DataFrame([{"version": version, "trained_at": bundle["meta"]["generated"], "n_train": len(y),
-                         "temporal_mae": report["temporal"]["metrics"]["E ensemble (M1+M2+kNN)"]["mae"] if report else None,
-                         "ledger_n": outcomes.get("n", 0), "ledger_mae": outcomes.get("mae_model")}])
-    row.to_csv(hist, mode="a", header=not hist.exists(), index=False)
+    stale = bool(report and report.get("stale"))    # a reused old report: its error isn't this model's
+    append_version(hist, {"version": version, "trained_at": bundle["meta"]["generated"], "n_train": len(y),
+                          "temporal_mae": report["temporal"]["metrics"]["E ensemble (M1+M2+kNN)"]["mae"] if report and not stale else None,
+                          "ledger_n": outcomes.get("n", 0), "ledger_mae": outcomes.get("mae_model"), "stale": stale})
     log(f"bundle written ({PATHS.bundle.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.0f}s, version {version}")
     return bundle

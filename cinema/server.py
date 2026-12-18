@@ -1,0 +1,352 @@
+"""Tiny local server (stdlib only): serves the web app and a JSON API for feedback/sync/retrain.
+
+Run on your own machine (e.g. the Plex server) and reach it from the iPhone over Tailscale.
+Binds to 127.0.0.1 by default; use ``--host 0.0.0.0`` only on a trusted network.
+Optional shared token: set CINEMA_TOKEN in .env; the app then sends it as ``X-Cinema-Token``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .config import PATHS
+from .dataset import append_feedback
+
+STATE = {"running": False, "last": None, "log": []}
+
+
+def _job(kind: str):
+    """Run the job as a fresh `python -m cinema ...` process, so it always uses the code currently on disk
+    (a long-running server would otherwise mix old in-memory modules with updated files)."""
+    import subprocess
+    import sys
+    args = {"retrain": ["train", "--no-validate"], "sync": ["nightly"], "full": ["full"]}[kind]
+    STATE["running"], STATE["log"] = kind, []
+    try:
+        p = subprocess.Popen([sys.executable, "-u", "-m", "cinema", *args], cwd=str(PATHS.root),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                             errors="replace")
+        for line in p.stdout:
+            STATE["log"].append(line.rstrip())
+            del STATE["log"][:-200]
+        code = p.wait()
+        tail = [l for l in STATE["log"] if l.strip()][-1:] or [""]
+        if code == 0 and not any("in progress; skipping" in l for l in STATE["log"][-3:]):
+            STATE["last"] = {"kind": kind, "ok": True}
+        elif code == 0:
+            STATE["last"] = {"kind": kind, "ok": False, "error": "a scheduled run is in progress; try again shortly"}
+        else:
+            STATE["last"] = {"kind": kind, "ok": False, "error": tail[0][-300:],
+                             "trace": "\n".join(STATE["log"][-40:])[-2000:]}
+    except Exception as e:  # report to the app instead of crashing the server
+        STATE["last"] = {"kind": kind, "ok": False, "error": str(e)}
+    finally:
+        STATE["running"] = False
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=str(PATHS.web), **kw)
+
+    def _auth(self) -> bool:
+        tok = os.environ.get("CINEMA_TOKEN")
+        return not tok or self.headers.get("X-Cinema-Token") == tok
+
+    def _same_origin(self) -> bool:
+        """Downloads are triggered by POST, so refuse requests another website makes from your browser:
+        they must be JSON (which forces a CORS preflight this server never approves) and, when the browser
+        names an origin, it must be this server's own."""
+        from urllib.parse import urlsplit
+        if "application/json" not in (self.headers.get("Content-Type") or ""):
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or urlsplit(origin).netloc == (self.headers.get("Host") or "")
+
+    def _json(self, code: int, obj) -> None:
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def end_headers(self):
+        if not self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def _tmdb(self):
+        from .tmdb import TMDB
+        if not hasattr(Handler, "_api"):
+            Handler._api = TMDB()
+        return Handler._api
+
+    def do_GET(self):
+        from urllib.parse import parse_qs, urlparse
+        u = urlparse(self.path)
+        if u.path == "/api/next":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import nextup
+                return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh"))))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path in ("/api/genres", "/api/genre"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from . import genres
+            try:
+                if u.path == "/api/genres":
+                    return self._json(200, genres.summary())
+                return self._json(200, genres.one((parse_qs(u.query).get("g") or [""])[0]))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path.startswith("/api/discover"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from . import explore
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                if u.path == "/api/discover":
+                    return self._json(200, explore.lanes(q.get("seed", "")))
+                if u.path == "/api/discover/rewatch":
+                    return self._json(200, explore.rewatch_page(q.get("seed", "")))
+                if u.path == "/api/discover/find":
+                    return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q}))
+                if u.path == "/api/discover/surprise":
+                    return self._json(200, explore.surprise(q.get("seed", "")))
+                if u.path == "/api/discover/duel":
+                    return self._json(200, explore.duel(q.get("seed", "")))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path in ("/api/taste", "/api/taste/blame", "/api/forme/palettes"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import taste
+                if u.path == "/api/taste/blame":
+                    return self._json(200, {"options": taste.blame_options(int((parse_qs(u.query).get("id") or ["0"])[0]))})
+                if u.path == "/api/forme/palettes":
+                    from . import palettes
+                    return self._json(200, palettes.report(start=True))
+                from .nextup import _embeddings
+                ids = [int(i) for i in _embeddings()["pool"]["ids"]]
+                from .nextup import live_seen
+                P = taste.pool_adjustments(ids)
+                return self._json(200, {**taste.load(), **P, "blocked": sorted(set(P["blocked"]) | live_seen())})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/plex/autopilot":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .acquire import autopilot
+                return self._json(200, {**autopilot.status(), "plan": autopilot.plan(12)})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/plex/health":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from . import plexhealth
+                return self._json(200, plexhealth.report())
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/search":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            q = (parse_qs(u.query).get("q") or [""])[0].strip()
+            if len(q) < 2:
+                return self._json(200, {"results": []})
+            try:
+                res = self._tmdb().search_movie(q)
+            except Exception as e:
+                return self._json(502, {"error": str(e)})
+            out = [{"id": r["id"], "t": r.get("title"), "y": (r.get("release_date") or "")[:4], "p": r.get("poster_path"),
+                    "ov": (r.get("overview") or "")[:200], "vc": r.get("vote_count")} for r in res[:20]]
+            return self._json(200, {"results": out})
+        if u.path.startswith("/api/film/"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .catalog import compact_movie
+                from .pipeline import film_detail
+                d = self._tmdb().movie(int(u.path.rsplit("/", 1)[1]))
+                return self._json(200, film_detail(compact_movie(d)) if d else {"error": "not found"})
+            except Exception as e:
+                return self._json(502, {"error": str(e)})
+        if u.path == "/api/plex/status":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from .acquire import jobs
+            from .acquire.settings import load
+            try:
+                from .acquire import autopilot
+                lib = sorted(autopilot.library().get("tmdb") or ())
+            except Exception:
+                lib = []
+            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib})
+        if u.path == "/api/plex/releases":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .acquire import jobs
+                from .acquire.settings import load
+                tid = int((parse_qs(u.query).get("tmdb") or ["0"])[0])
+                film = jobs.film_info(tid)
+                cands, report = jobs.find_candidates(load(), film, log=lambda m: None)
+                keep = ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "score", "private")
+                out = [{k: c.get(k) for k in keep} for c in cands if c["score"] != float("-inf")][:25]
+                return self._json(200, {"film": film, "releases": out, "sources": report})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if self.path.startswith("/api/status"):
+            return self._json(200, {"server": True, "running": STATE["running"], "last": STATE["last"],
+                                    "log": STATE["log"][-30:]})
+        if self.path.startswith("/data/") and not self._auth():
+            return self._json(401, {"error": "token required"})
+        return super().do_GET()
+
+    def do_POST(self):
+        if not self._auth():
+            return self._json(401, {"error": "token required"})
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        if n > 1_000_000:
+            return self._json(413, {"error": "too large"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError:
+            return self._json(400, {"error": "bad json"})
+        if self.path == "/api/feedback":
+            evs = body.get("events", [])
+            return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
+        if self.path.startswith("/api/plex/") and not self._same_origin():
+            return self._json(403, {"error": "cross-site request refused"})
+        if self.path == "/api/taste":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import taste
+            from .nextup import _embeddings
+            try:
+                added = None
+                if body.get("rule"):
+                    r = body["rule"]
+                    taste.add_rule(str(r["key"]), int(r.get("w", 0)), str(r.get("label") or ""), str(r.get("why") or ""))
+                if body.get("remove"):
+                    taste.remove_rule(str(body["remove"]))
+                if body.get("text"):
+                    _, added = taste.add_text(str(body["text"])[:600])
+                if body.get("bad"):
+                    b = body["bad"]
+                    taste.report_bad(int(b["id"]), str(b.get("title") or ""), str(b.get("why") or ""), list(b.get("keys") or [])[:8])
+                if body.get("unbad"):
+                    taste.unbad(int(body["unbad"]))
+                if body.get("reset"):
+                    taste.reset()
+                ids = [int(i) for i in _embeddings()["pool"]["ids"]]
+                from .nextup import live_seen
+                P = taste.pool_adjustments(ids)
+                return self._json(200, {**taste.load(), **P, "blocked": sorted(set(P["blocked"]) | live_seen()), "added": added})
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/discover/duel":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import explore
+            return self._json(200, explore.duel_pick(int(body["win"]), int(body["lose"])))
+        if self.path == "/api/next/tell":
+            if not self._same_origin():
+                return self._json(403, {"error": "cross-site request refused"})
+            from . import nextup
+            try:
+                nextup.tell_set(int(body["tmdb_id"]), str(body.get("title") or ""), dict(body.get("aspects") or {}))
+                return self._json(200, nextup.report())
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/next/last":
+            from . import nextup
+            try:
+                nextup.set_last(None if body.get("clear") else int(body.get("tmdb_id")), str(body.get("title") or ""),
+                                body.get("year"))
+                return self._json(200, nextup.report())
+            except Exception as e:
+                return self._json(400, {"error": str(e)[:300]})
+        if self.path == "/api/plex/autopilot":
+            from .acquire import autopilot
+            try:
+                if body.get("settings"):
+                    autopilot.update_settings(body["settings"])
+                msg = autopilot.step(force=True) if body.get("add_now") else None
+                return self._json(200, {**autopilot.status(), "msg": msg})
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if self.path == "/api/plex/add":
+            from .acquire import jobs
+            try:
+                tid = int(body.get("tmdb_id"))
+            except (TypeError, ValueError):
+                return self._json(400, {"error": "tmdb_id required"})
+            y = body.get("year")
+            j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
+                            body.get("hash") or None)
+            return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
+        if self.path in ("/api/plex/pause", "/api/plex/resume"):
+            from .acquire import jobs
+            f = jobs.pause if self.path.endswith("pause") else jobs.resume
+            return self._json(200, {"ok": f(str(body.get("id") or ""))})
+        if self.path == "/api/plex/size":
+            from .acquire import jobs
+            return self._json(200, {"ok": jobs.answer_size(str(body.get("id") or ""), bool(body.get("big")))})
+        if self.path == "/api/plex/reveal":
+            from .acquire import jobs
+            return self._json(200, jobs.reveal(str(body.get("id") or "")))
+        if self.path == "/api/plex/retry":
+            from .acquire import jobs
+            j = jobs.get(str(body.get("id") or ""))
+            if not j:
+                return self._json(404, {"error": "no such job"})
+            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"), upgrade=j.get("upgrade"))
+            return self._json(202, {k: v for k, v in n.items() if k != "candidates"})
+        if self.path == "/api/plex/cancel":
+            from .acquire import jobs
+            return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})
+        if self.path in ("/api/retrain", "/api/sync", "/api/full"):
+            if STATE["running"]:
+                return self._json(409, {"error": "a job is already running"})
+            kind = {"/api/retrain": "retrain", "/api/sync": "sync", "/api/full": "full"}[self.path]
+            threading.Thread(target=_job, args=(kind,), daemon=True).start()
+            return self._json(202, {"started": kind})
+        return self._json(404, {"error": "unknown endpoint"})
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), Handler)
+    try:
+        from .acquire import jobs, watching
+        watching.start()        # no copying while a big film plays in Plex
+        n = jobs.resume_unfinished()
+        if n:
+            print(f"Resuming {n} unfinished Add to Plex job(s)")
+    except Exception as e:  # never stop the app from starting
+        print("Add to Plex resume skipped:", e)
+    try:
+        from . import plexhealth
+        plexhealth.start()      # watches Plex every 15 s; explains lag and buffering
+        from .acquire import autopilot
+        autopilot.start()       # fills Plex from recommendations when switched on
+    except Exception as e:
+        print("Plex health monitor skipped:", e)
+    return srv
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
+    print(f"Serving {PATHS.web} on http://{host}:{port}")
+    make_server(host, port).serve_forever()

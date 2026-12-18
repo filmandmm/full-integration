@@ -1,0 +1,8 @@
+data/
+*.zip
+.env
+__pycache__/
+*.pyc
+.venv/
+.pytest_tmp/
+cinema_intelligence.egg-info/

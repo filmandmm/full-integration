@@ -4,3 +4,5 @@ data/
 __pycache__/
 *.pyc
 .venv/
+.pytest_tmp/
+cinema_intelligence.egg-info/

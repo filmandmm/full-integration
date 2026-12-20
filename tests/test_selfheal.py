@@ -74,6 +74,11 @@ def test_leaves_alone_what_is_not_its_business(heal, monkeypatch, tmp_path):
     assert heal({"tmdb": 7}) == []
 
 
+def test_failed_upgrade_is_retried_although_the_old_copy_is_done(heal):
+    assert heal({"tmdb": 7, "status": "done"}, {"tmdb": 7, "upgrade": ["x"]}) == ["j1"]
+    assert heal({"tmdb": 7, "upgrade": ["x"]}, {"tmdb": 7, "status": "done"}) == []      # a later job finished it
+
+
 def test_at_most_three_searches_a_pass(heal):
     assert len(heal(*[{} for _ in range(6)])) == selfheal.MAX_PER_PASS
 

@@ -47,9 +47,11 @@ def _plex_answers() -> bool:
 
 
 def _dealt_with(j: dict, js: list[dict]) -> bool:
-    """Another job for the same film finished, is running, or came later (that one decides)."""
+    """Another job for the same film finished, is running, or came later (that one decides). An upgrade replaces a copy
+    that an earlier job finished, so that earlier job doesn't count."""
+    settled = jobs.ACTIVE | {"asking", "paused"} | (set() if j.get("upgrade") else {"done", "in_plex"})
     return any(x["id"] != j["id"] and x.get("tmdb") == j.get("tmdb")
-               and (x.get("status") in jobs.ACTIVE | {"done", "in_plex", "asking", "paused"}
+               and (x.get("status") in settled
                     or x.get("created", 0) > j.get("created", 0)) for x in js)
 
 

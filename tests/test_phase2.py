@@ -1,0 +1,413 @@
+"""Phase 2: SQLite state store, ffprobe inspector, "In My Plex (Unwatched)", hit-and-run shield, live events and
+phone alerts, plex-audit and batched subtitle translation."""
+import json
+import threading
+import time
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import numpy as np
+import pytest
+
+from cinema.acquire import audit, autopilot, jobs, notify, probe, store, subtitles, watching
+from cinema.config import PATHS
+
+
+# ------------------------------------------------------------------------------------------ 1. SQLite WAL store
+def _old_files(d):
+    (d / "plex_jobs.json").write_text(json.dumps([
+        {"id": "a1", "tmdb": 157336, "title": "Interstellar", "status": "downloading", "created": 1.0, "progress": 0.7},
+        {"id": "b2", "tmdb": 4977, "title": "Paprika", "status": "done", "created": 2.0}]), encoding="utf-8")
+    (d / "autopilot.json").write_text(json.dumps({"settings": {"enabled": True, "shelf": 7},
+                                                   "history": [{"tmdb": 1, "t": 10}, {"tmdb": 2, "t": 20}]}), encoding="utf-8")
+    (d / "watching.json").write_text(json.dumps({"t": 5000.0, "title": "Desperado"}), encoding="utf-8")
+    (d / "plex_incidents.jsonl").write_text("\n".join(json.dumps({"t": t, "findings": [{"key": f"buf:{t}"}]})
+                                                      for t in (100, 200)) + "\n", encoding="utf-8")
+
+
+def test_migration_imports_everything_once_and_leaves_the_files_untouched(tmp_path, monkeypatch):
+    _old_files(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    from cinema import plexhealth
+    monkeypatch.setattr(jobs, "FILE", tmp_path / "plex_jobs.json")
+    monkeypatch.setattr(jobs, "_JOBS", {})
+    monkeypatch.setattr(autopilot, "STATE", tmp_path / "autopilot.json")
+    monkeypatch.setattr(watching, "FILE", tmp_path / "watching.json")
+    monkeypatch.setattr(watching, "_S", {"t": 0.0, "title": "", "read": False, "thread": None})
+    monkeypatch.setattr(plexhealth, "INCIDENTS_FILE", tmp_path / "plex_incidents.jsonl")
+
+    assert {j["id"]: j["progress"] for j in jobs.list_jobs() if j["id"] == "a1"} == {"a1": 0.7}
+    st = autopilot.state()
+    assert st["settings"]["shelf"] == 7 and [h["tmdb"] for h in st["history"]] == [1, 2]
+    watching.check([], now=5100)
+    assert watching.holding(5100) == "Desperado"
+    assert [i["t"] for i in plexhealth.incidents()] == [200, 100]
+
+    db = tmp_path / "cinema.db"
+    assert db.exists() and store.journal_mode(db) == "wal"
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.name in before} == before   # archived as they were
+
+    # idempotent: a second start imports nothing twice
+    monkeypatch.setattr(jobs, "_JOBS", {})
+    assert not store.ensure_imported(db, "plex_incidents", tmp_path / "plex_incidents.jsonl", store.import_incidents_jsonl)
+    assert len(plexhealth.incidents()) == 2 and len(jobs.list_jobs()) == 2
+
+
+def test_an_old_app_still_writing_the_json_is_picked_up_at_the_next_start(tmp_path, monkeypatch):
+    """The server running the old code keeps writing plex_jobs.json until it restarts: no job progress is lost."""
+    _old_files(tmp_path)
+    monkeypatch.setattr(jobs, "FILE", tmp_path / "plex_jobs.json")
+    monkeypatch.setattr(jobs, "_JOBS", {})
+    jobs._load()
+    rows = json.loads((tmp_path / "plex_jobs.json").read_text(encoding="utf-8"))
+    rows[0].update(status="scanning", progress=0.98)
+    rows.append({"id": "c3", "tmdb": 9, "title": "New", "status": "queued", "created": 3.0})
+    time.sleep(0.02)
+    (tmp_path / "plex_jobs.json").write_text(json.dumps(rows), encoding="utf-8")
+    monkeypatch.setattr(jobs, "_JOBS", {})
+    jobs._load()
+    assert jobs.get("a1")["status"] == "scanning" and jobs.get("c3")
+
+
+def test_new_writes_go_to_the_database_not_the_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "FILE", tmp_path / "plex_jobs.json")
+    monkeypatch.setattr(jobs, "_JOBS", {})
+    j = {"id": "x", "tmdb": 1, "title": "X", "status": "queued", "created": 1.0}
+    jobs._JOBS["x"] = j
+    jobs._upd(j, status="looking", msg="looking up the film")
+    assert not (tmp_path / "plex_jobs.json").exists()
+    assert store.load_jobs(tmp_path / "cinema.db")[0]["status"] == "looking"
+
+
+def test_tests_never_touch_the_real_database():
+    real = PATHS.state / store.DB_NAME
+    assert store.db_for(jobs.FILE) != real and store.db_for(autopilot.STATE) != real
+    assert store.db_for(watching.FILE) != real
+
+
+def test_monkeypatched_state_paths_carry_the_database_with_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(autopilot, "STATE", tmp_path / "deep" / "ap.json")
+    autopilot.update_settings({"shelf": 4})
+    assert (tmp_path / "deep" / "cinema.db").exists()
+    assert autopilot.state()["settings"]["shelf"] == 4
+
+
+# ------------------------------------------------------------------------------------------ 2. ffprobe inspector
+def _ff(subs=(), dv=None, compat=None, dur=7200.0, tag="hev1"):
+    v = {"codec_type": "video", "codec_name": "hevc", "height": 2160, "codec_tag_string": tag, "color_transfer": "smpte2084"}
+    if dv is not None:
+        v["side_data_list"] = [{"side_data_type": "DOVI configuration record", "dv_profile": dv,
+                                "dv_bl_signal_compatibility_id": compat}]
+    return {"streams": [v, {"codec_type": "audio"}, *subs], "format": {"duration": str(dur)}}
+
+
+def _sub(lang, forced=0, title=""):
+    return {"codec_type": "subtitle", "tags": {"language": lang, "title": title}, "disposition": {"forced": forced}}
+
+
+def test_embedded_english_subtitles_are_seen_and_forced_ones_dont_count():
+    assert probe.parse(_ff([_sub("fre"), _sub("eng")]))["english_subs"] is True
+    assert probe.parse(_ff([_sub("eng", forced=1)]))["english_subs"] is False
+    assert probe.parse(_ff([_sub("und", title="English SDH")]))["english_subs"] is True
+    assert probe.parse(_ff([_sub("ita")]))["sub_langs"] == ["ita"]
+
+
+def test_dolby_vision_profile_5_is_flagged_and_7_8_are_not():
+    p5 = probe.parse(_ff(dv=5, compat=0))
+    assert p5["dv_profile"] == 5 and "Profile 5" in p5["dv_warning"] and p5["hdr"] == "dv"
+    assert probe.parse(_ff(dv=8, compat=1))["dv_warning"] is None
+    assert probe.parse(_ff(dv=7, compat=6))["dv_warning"] is None
+    assert probe.parse(_ff(tag="dvh1"))["dv_profile"] == 5          # MP4 single-layer DV
+    assert probe.parse(_ff())["hdr"] == "hdr10"
+
+
+def test_without_ffprobe_everything_is_skipped(tmp_path, monkeypatch):
+    monkeypatch.setattr(probe, "ffprobe_path", lambda: None)
+    f = tmp_path / "a.mkv"; f.write_bytes(b"x")
+    assert probe.inspect(f) is None and probe.runtime_ok(None, 120) == (True, "length not checked")
+
+
+def test_upgrade_with_the_wrong_runtime_never_replaces_your_copy(tmp_path, monkeypatch):
+    old = tmp_path / "F.1080p.mkv"; old.write_bytes(b"old")
+    new = tmp_path / "F.1080p.upgrade.mkv"; new.write_bytes(b"better")
+    monkeypatch.setattr(probe, "inspect", lambda p: probe.parse(_ff(dur=25 * 60)))      # a 25-minute sample
+    monkeypatch.setattr(jobs, "_runtime_minutes", lambda tid: 118.0)
+    with pytest.raises(RuntimeError, match="25 min but the film runs 118 min"):
+        jobs._swap_in({"tmdb": 5}, new, 6)
+    assert old.read_bytes() == b"old" and new.exists()
+    monkeypatch.setattr(probe, "inspect", lambda p: probe.parse(_ff(dur=121 * 60)))     # within 20%
+    jobs._swap_in({"tmdb": 5}, new, 6)
+    assert old.read_bytes() == b"better" and not new.exists()
+
+
+def test_inspect_logs_the_dv5_warning_on_the_job(monkeypatch, tmp_path):
+    monkeypatch.setattr(probe, "inspect", lambda p: probe.parse(_ff(dv=5, compat=0)))
+    j = {"id": "d", "tmdb": 1, "title": "D", "status": "downloading"}
+    jobs._inspect(j, tmp_path / "D.2160p.DV.mkv")
+    assert j["media"]["dv_profile"] == 5 and "Profile 5" in j["media_warn"] and "warning" in j["log"][-1]
+
+
+def test_embedded_english_skips_the_plex_wait(monkeypatch, tmp_path):
+    v = tmp_path / "Film.mkv"; v.write_bytes(b"x")
+    monkeypatch.setattr(probe, "inspect", lambda p: probe.parse(_ff([_sub("eng")])))
+    t0 = time.time()
+    note = subtitles.ensure_english(None, None, "1", {"tmdb": 1, "title": "Film", "original_language": "fr"}, v, wait=180)
+    assert note == "English subtitles are embedded in the file" and time.time() - t0 < 5
+
+
+# ------------------------------------------------------------------------------------------ 3. In My Plex (Unwatched)
+def test_genre_page_in_my_plex_shows_only_unwatched_owned_films(monkeypatch):
+    from cinema import genres, nextup
+    page = {"g": "Thriller", "recs": [{"id": 1}, {"id": 2}],
+            "owned": [{"id": 10}, {"id": 11}, {"id": 12}, {"id": 13}]}
+    monkeypatch.setattr(genres, "build", lambda force=False: {"genres": [page]})
+    monkeypatch.setattr(nextup, "_seen", lambda: {12})
+    monkeypatch.setattr(autopilot, "library", lambda force=False: {"tmdb": {10, 11, 12, 13}, "watched": {11}})
+    got = genres.one("Thriller", owned_only=True)
+    assert [x["id"] for x in got["recs"]] == [10, 13] and got["owned_only"]
+    assert [x["id"] for x in genres.one("Thriller")["recs"]] == [1, 2]
+
+
+def test_discover_in_my_plex_drops_the_owned_penalty_and_filters(monkeypatch):
+    from cinema import explore, nextup, taste
+    B = {"ids": [1, 2, 3], "rel": np.array([1.0, 0.9, 0.8]), "generic": np.zeros(3), "app": True}
+    monkeypatch.setattr(explore, "_base", lambda: B)
+    monkeypatch.setattr(taste, "pool_adjustments", lambda ids: {"adj": {}, "blocked": []})
+    monkeypatch.setattr(nextup, "_seen", lambda: set())
+    monkeypatch.setattr(nextup, "_plex_ids", lambda: {2, 3})
+    monkeypatch.setattr(explore, "_read", lambda p, d: {})
+    monkeypatch.setattr(explore, "duel_bias", lambda: {})
+    monkeypatch.setattr(explore, "_owned_unwatched", lambda: {2})
+    score, ok = explore._scores(owned_only=True)
+    assert ok.tolist() == [False, True, False]
+    assert score[1] == pytest.approx(0.9)                       # no 0.3 owned penalty
+
+
+def _serve():
+    from cinema.server import Handler
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+def test_owned_query_reaches_next_discover_find_and_genre(monkeypatch):
+    from cinema import explore, genres, nextup
+    seen = {}
+    monkeypatch.delenv("CINEMA_TOKEN", raising=False)
+    monkeypatch.setattr(nextup, "report", lambda force=False, owned_only=False: seen.setdefault("next", owned_only) or {})
+    monkeypatch.setattr(explore, "lanes", lambda seed="", owned_only=False: seen.setdefault("disc", owned_only) or {})
+    monkeypatch.setattr(explore, "find", lambda owned_only=False, **k: seen.setdefault("find", owned_only) or {})
+    monkeypatch.setattr(genres, "one", lambda g, owned_only=False: seen.setdefault("genre", owned_only) or {})
+    srv, base = _serve()
+    try:
+        for u in ("/api/next?owned=1", "/api/discover?owned=1", "/api/discover/find?mood=dark&owned=1", "/api/genre?g=Crime&owned=1"):
+            urllib.request.urlopen(base + u, timeout=10).read()
+    finally:
+        srv.shutdown()
+    assert seen == {"next": True, "disc": True, "find": True, "genre": True}
+
+
+def test_plex_link_is_built_from_machine_id_and_rating_key():
+    lib = {"rating_keys": {157336: "4242"}, "machine": "abc123"}
+    assert autopilot.plex_link(lib, 157336) == \
+        "https://app.plex.tv/desktop/#!/server/abc123/details?key=%2Flibrary%2Fmetadata%2F4242"
+    assert autopilot.plex_link(lib, 1) is None
+
+
+# ------------------------------------------------------------------------------------------ 4. hit-and-run shield
+class _TB:
+    def __init__(self, ts):
+        self.ts, self.ops = ts, []
+
+    def mylist(self):
+        return self.ts
+
+    def control(self, tid, op):
+        self.ops.append((tid, op))
+
+
+def _privjob(jid="p", tid=77, hours_ago=1.0):
+    return {"id": jid, "tmdb": 1, "title": "P", "status": "done", "torbox_id": tid, "created": time.time() - hours_ago * 3600,
+            "updated": time.time() - hours_ago * 3600, "chosen": {"title": "P.2160p-GRP", "private": True, "hash": "aa"}}
+
+
+def test_private_torrents_keep_seeding_through_their_window(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    row = {"private": 1, "finished_at": time.time() - 10 * 3600, "required_seed_hours": 240}
+    assert jobs.seed_protected(row, {"ratio": 0.3}, min_ratio=1.0)
+    assert not jobs.seed_protected(row, {"ratio": 1.0}, min_ratio=1.0)                     # ratio met
+    assert not jobs.seed_protected({**row, "finished_at": time.time() - 241 * 3600}, {}, min_ratio=1.0)
+    assert not jobs.seed_protected({**row, "private": 0}, {}, min_ratio=1.0)              # public: never owed
+
+
+def test_free_slots_leaves_a_private_torrent_that_still_owes_its_tracker(monkeypatch):
+    jobs._JOBS["p"] = _privjob(hours_ago=5)
+    jobs._JOBS["q"] = {**_privjob("q", 78), "chosen": {"title": "Pub", "private": False, "hash": "bb"}}
+    tb = _TB([{"id": 77, "hash": "aa", "active": True, "download_finished": True, "ratio": 0.2},
+              {"id": 78, "hash": "bb", "active": True, "download_finished": True}])
+    jobs.free_slots(tb)
+    assert tb.ops == [(78, "stop_seeding")]                     # the public one only
+
+
+def test_release_seeds_frees_private_torrents_once_the_window_clears(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    jobs._JOBS["old"] = _privjob("old", 1, hours_ago=300)
+    jobs._JOBS["new"] = _privjob("new", 2, hours_ago=3)
+    jobs._JOBS["rat"] = _privjob("rat", 3, hours_ago=3)
+    tb = _TB([{"id": 1, "name": "old", "download_finished": True, "ratio": 0.1},
+              {"id": 2, "name": "new", "download_finished": True, "ratio": 0.1},
+              {"id": 3, "name": "rat", "download_finished": True, "ratio": 1.4}])
+    freed = jobs.release_seeds(tb)
+    assert sorted(freed) == ["old", "rat"] and sorted(tb.ops) == [(1, "stop_seeding"), (3, "stop_seeding")]
+    rows = {r["job_id"]: r for r in store.torrents(jobs._db())}
+    assert rows["old"]["freed_at"] and rows["rat"]["freed_why"] == "ratio 1.40" and not rows["new"]["freed_at"]
+    tb.ops.clear()
+    assert jobs.release_seeds(tb) == [] and tb.ops == []        # done once, never again
+
+
+def test_each_added_torrent_is_recorded_with_its_obligation(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "120")
+    from cinema.acquire.settings import load
+    j = {"id": "r", "tmdb": 3}
+    jobs._track_seed(j, {"title": "R.1080p", "private": True, "tracker": "TorrentLeech", "hash": "CC"}, {"torrent_id": 9}, load())
+    jobs._track_seed({"id": "s", "tmdb": 4}, {"title": "S", "hash": "dd", "source": "Knaben"}, {"torrent_id": 10}, load())
+    rows = {r["job_id"]: r for r in store.torrents(jobs._db())}
+    assert rows["r"]["private"] == 1 and rows["r"]["required_seed_hours"] == 120 and rows["r"]["tracker"] == "TorrentLeech"
+    assert rows["s"]["private"] == 0 and rows["s"]["required_seed_hours"] == 0 and rows["r"]["added_at"]
+
+
+# ------------------------------------------------------------------------------------------ 5. live events + ntfy
+def test_alerts_go_out_only_for_asking_done_and_failed(monkeypatch):
+    monkeypatch.setenv("NTFY_TOPIC", "test-topic-xyz")
+    monkeypatch.setenv("NTFY_URL", "https://ntfy.example.test")
+    sent = []
+    monkeypatch.setattr(notify, "_post", lambda url, data, headers, timeout=15: sent.append((url, data.decode(), headers)) or 200)
+    base = {"id": "n1", "title": "Klute", "year": 1971}
+    for st in ("downloading", "scanning"):
+        assert not notify.alert({**base, "status": st}, background=False)
+    assert notify.alert({**base, "status": "done"}, background=False)
+    assert notify.alert({**base, "id": "n2", "status": "asking", "ask": {"big": {"gb": 78}}}, background=False)
+    assert notify.alert({**base, "id": "n3", "status": "failed", "error": "no usable release found"}, background=False)
+    assert not notify.alert({**base, "status": "done"}, background=False)            # never twice
+    assert [s[0] for s in sent] == ["https://ntfy.example.test/test-topic-xyz"] * 3
+    assert sent[0][2]["Title"] == "Ready in Plex" and "Klute (1971) is ready" in sent[0][1]
+    assert "78 GB" in sent[1][1] and sent[1][2]["Priority"] == "high"
+    assert "no usable release found" in sent[2][1]
+
+
+def test_no_topic_no_alerts(monkeypatch):
+    called = []
+    monkeypatch.setattr(notify, "_post", lambda *a, **k: called.append(1) or 200)
+    assert not notify.alert({"id": "z", "status": "done", "title": "Z"}, background=False) and not called
+
+
+def test_job_updates_reach_the_live_feed():
+    seq = notify.current_seq()
+    j = {"id": "e1", "tmdb": 5, "title": "E", "status": "torbox", "progress": 0.1}
+    jobs._JOBS["e1"] = j
+    jobs._upd(j, progress=0.2)
+    jobs._upd(j, progress=0.2)                                  # nothing visible changed: no second event
+    evs = [e for _, e in notify.since(seq, timeout=1) if e["job"]["id"] == "e1"]
+    assert len(evs) == 1 and evs[0]["job"]["progress"] == 0.2
+
+
+def test_sse_endpoint_streams_job_events(monkeypatch):
+    monkeypatch.delenv("CINEMA_TOKEN", raising=False)
+    srv, base = _serve()
+    try:
+        r = urllib.request.urlopen(base + "/api/plex/events", timeout=10)
+        assert r.headers["Content-Type"].startswith("text/event-stream")
+        assert r.readline().startswith(b"retry:") and r.readline().startswith(b"event: hello")
+        notify.publish({"type": "job", "job": {"id": "s1", "tmdb": 7, "status": "done"}})
+        got = b""
+        for _ in range(12):
+            got += r.readline()
+            if b'"s1"' in got:
+                break
+        assert b"event: job" in got and b'"status": "done"' in got
+        r.close()
+    finally:
+        srv.shutdown()
+
+
+def test_sse_needs_the_token_when_one_is_set(monkeypatch):
+    monkeypatch.setenv("CINEMA_TOKEN", "secret-test-token")
+    srv, base = _serve()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(base + "/api/plex/events", timeout=10)
+        assert e.value.code == 401
+        r = urllib.request.urlopen(base + "/api/plex/events?token=secret-test-token", timeout=10)
+        assert r.status == 200
+        r.close()
+    finally:
+        srv.shutdown()
+
+
+# ------------------------------------------------------------------------------------------ 6. plex-audit + subtitles
+def test_audit_finds_leftovers_not_tied_to_a_running_job(tmp_path):
+    a = tmp_path / "Alien (1979)"; a.mkdir()
+    (a / "Alien.1979.mkv").write_bytes(b"v")
+    (a / "Alien.1979.2160p.upgrade.mkv").write_bytes(b"u" * 10)
+    b = tmp_path / "Heat (1995)"; b.mkdir()
+    (b / "Heat.1995.mkv.part").write_bytes(b"p")
+    (b / "Heat.1995.mkv.part.json").write_text("{}")
+    c = tmp_path / "Ran (1985)"; c.mkdir()
+    (c / "Ran.1985.mkv.part").write_bytes(b"p")                 # a job is copying this one right now
+    got = sorted(o["path"].replace(str(tmp_path), "").lstrip("\\/") for o in audit.find_orphans(tmp_path, {str(c)}))
+    assert [g.replace("\\", "/") for g in got] == ["Alien (1979)/Alien.1979.2160p.upgrade.mkv",
+                                                   "Heat (1995)/Heat.1995.mkv.part", "Heat (1995)/Heat.1995.mkv.part.json"]
+
+
+def test_audit_active_folders_come_from_running_jobs(tmp_path):
+    jobs._JOBS["run"] = {"id": "run", "tmdb": 1, "title": "Ran", "status": "downloading", "folder": str(tmp_path / "Ran (1985)")}
+    jobs._JOBS["end"] = {"id": "end", "tmdb": 2, "title": "Heat", "status": "done", "folder": str(tmp_path / "Heat (1995)")}
+    assert audit.active_folders() == {str(tmp_path / "Ran (1985)")}
+
+
+def test_audit_duplicates_storage_rank_and_missing_subs():
+    items = [{"tmdb": 1, "title": "Alien", "year": 1979, "file": "D:/A/a.mkv", "size": 60e9, "duration_ms": 117 * 60000},
+             {"tmdb": 1, "title": "Alien", "year": 1979, "file": "D:/A/b.mkv", "size": 20e9, "duration_ms": 117 * 60000},
+             {"tmdb": 2, "title": "Heat", "year": 1995, "file": "D:/H/h.mkv", "size": 30e9, "duration_ms": 170 * 60000},
+             {"tmdb": 3, "title": "Ran", "year": 1985, "file": "D:/R/r.mkv", "size": 40e9, "duration_ms": 0}]
+    d = audit.find_duplicates(items)
+    assert len(d) == 1 and d[0]["tmdb"] == 1 and d[0]["extra_gb"] == 20.0
+    r = audit.gb_per_hour(items, top=3, runtime_of=lambda t: 162 if t == 3 else None)
+    assert [x["title"] for x in r] == ["Alien", "Ran", "Heat"] and r[0]["gb_per_hour"] == pytest.approx(30.8, abs=0.1)
+    m = audit.missing_english(items, {1: "en", 2: "en", 3: "ja"}.get, lambda it: False)
+    assert [x["title"] for x in m] == ["Ran"]
+
+
+def test_translation_batches_cues_instead_of_one_request_each(monkeypatch):
+    srt = "\n\n".join(f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\nfrase numero {i}" for i in range(1, 41))
+    calls = []
+
+    def fake(method, url, params=None, timeout=30, **k):
+        calls.append(params["q"])
+        return {"responseStatus": 200, "responseData": {"translatedText": "\n".join(
+            l.replace("frase numero", "sentence number") for l in params["q"].split("\n"))}}
+    monkeypatch.setattr(subtitles, "request", fake)
+    monkeypatch.setattr(subtitles, "_argos", lambda lang: None)
+    monkeypatch.setattr(subtitles.time, "sleep", lambda s: None)
+    out = subtitles.translate_srt(srt, "it")
+    assert len(calls) < 6 and all(len(q.encode("utf-8")) <= subtitles.BATCH_BYTES for q in calls)
+    assert "sentence number 40" in out and out.count("-->") == 40 and "00:00:07,000 --> 00:00:07,900" in out
+
+
+def test_translation_falls_back_cue_by_cue_when_lines_merge(monkeypatch):
+    srt = "1\n00:00:01,000 --> 00:00:02,000\nciao\n\n2\n00:00:03,000 --> 00:00:04,000\naddio"
+    monkeypatch.setattr(subtitles, "_argos", lambda lang: None)
+    monkeypatch.setattr(subtitles.time, "sleep", lambda s: None)
+    tr = {"ciao": "hello", "addio": "goodbye", "ciao\naddio": "hello goodbye"}          # the batch came back as one line
+    monkeypatch.setattr(subtitles, "request", lambda m, u, params=None, **k:
+                        {"responseStatus": 200, "responseData": {"translatedText": tr[params["q"]]}})
+    out = subtitles.translate_srt(srt, "it")
+    assert "hello" in out and "goodbye" in out and "hello goodbye" not in out
+
+
+def test_translation_prefers_offline_argos(monkeypatch):
+    monkeypatch.setattr(subtitles, "_argos", lambda lang: (lambda t: t.upper()))
+    monkeypatch.setattr(subtitles, "request", lambda *a, **k: pytest.fail("no network when argostranslate works"))
+    out = subtitles.translate_srt("1\n00:00:01,000 --> 00:00:02,000\nciao", "it")
+    assert "CIAO" in out

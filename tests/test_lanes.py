@@ -1,0 +1,87 @@
+import threading
+import time
+
+from cinema.acquire import jobs
+from cinema.acquire import load as pc
+from tests.test_queue import q  # noqa: F401
+
+CALM = {"cpu": 20, "free_gb": 5, "disk_ms": 10}
+
+
+def test_steps_down_under_strain_and_back_up_after_calm(monkeypatch):
+    monkeypatch.setattr(pc, "_S", {"lanes": 3, "why": "", "ok_since": 0.0, "thread": None, "disk": None})
+    assert pc.step(CALM, 1000) == 3
+    assert pc.step({**CALM, "cpu": 95}, 1000) == 2
+    for t in (1030, 1045, 1060):
+        pc.step({**CALM, "disk_ms": 900}, t)
+    assert pc.lanes() == 1                      # one film always keeps going
+    assert pc.step(CALM, 1100) == 1 and pc.step(CALM, 1361) == 2
+
+
+def test_a_copy_gives_up_its_lane_when_the_pc_strains(q, monkeypatch, tmp_path):  # noqa: F811
+    lanes, running, peak = [2], set(), []
+    monkeypatch.setattr(pc, "lanes", lambda: lanes[0])
+    monkeypatch.setattr(pc, "start", lambda: None)
+    monkeypatch.setattr(jobs.watching, "holding", lambda now=None: "")
+    monkeypatch.setattr(jobs, "_LANES", [])
+    go = threading.Event()
+
+    def fetch(link, dest, progress=None, should_stop=None, connections=0):
+        running.add(str(dest))
+        peak.append(len(running))
+        try:
+            while not go.is_set():
+                if should_stop():
+                    raise InterruptedError
+                time.sleep(0.01)
+        finally:
+            running.discard(str(dest))
+    monkeypatch.setattr(jobs, "fetch", fetch)
+    S = type("S", (), {"movies_dir": str(tmp_path), "download_subtitles": False})()
+    js = [q(t, year=1990, status="downloading", torbox_id=1, files=[{"id": 1, "name": f"{t}.mkv", "size": 9 * 10 ** 9}]) for t in "ABC"]
+    ts = [threading.Thread(target=jobs._copy, args=(j, S, None), daemon=True) for j in js]
+    for t in ts:
+        t.start()
+    time.sleep(0.5)
+    assert len(running) == 2 and max(peak) == 2
+    lanes[0] = 1
+    time.sleep(0.5)
+    assert len(running) == 1
+    go.set()
+    for t in ts:
+        t.join(5)
+    assert all(j["status"] == "scanning" for j in js) and jobs._LANES == []
+
+
+def test_two_side_by_side_when_one_is_big(q, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(pc, "lanes", lambda: 3)
+    a, b, c = (q(t, year=1990, status="downloading", total_bytes=g * 1e9) for t, g in (("A", 20), ("B", 25), ("C", 22)))
+    monkeypatch.setattr(jobs, "_LANES", [a["id"], b["id"], c["id"]])
+    assert jobs._side_by_side() == 3
+    b["total_bytes"] = 45e9
+    assert jobs._side_by_side() == 2
+
+
+def test_a_broken_copy_lets_the_next_go_then_finishes(q, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setattr(pc, "lanes", lambda: 1)
+    monkeypatch.setattr(pc, "start", lambda: None)
+    monkeypatch.setattr(jobs.watching, "holding", lambda now=None: "")
+    monkeypatch.setattr(jobs, "_LANES", [])
+    monkeypatch.setattr(jobs, "RETRY_S", 0)
+    calls = []
+
+    def fetch(link, dest, progress=None, should_stop=None, connections=0):
+        calls.append(dest.name[0])
+        time.sleep(0.2)
+        if calls == ["A"]:
+            raise jobs.HTTPError(0, "download failed")
+    monkeypatch.setattr(jobs, "fetch", fetch)
+    S = type("S", (), {"movies_dir": str(tmp_path), "download_subtitles": False})()
+    js = [q(t, year=1990, status="downloading", torbox_id=1, files=[{"id": 1, "name": f"{t}.mkv", "size": 9 * 10 ** 9}]) for t in "AB"]
+    ts = [threading.Thread(target=jobs._copy, args=(j, S, None), daemon=True) for j in js]
+    for t in ts:
+        t.start()
+        time.sleep(0.05)
+    for t in ts:
+        t.join(8)
+    assert calls == ["A", "B", "A"] and all(j["status"] == "scanning" for j in js)

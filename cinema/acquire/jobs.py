@@ -552,7 +552,7 @@ def _run(job_id: str) -> None:
                     again, wait = True, 300  # the internet, TorBox or Plex was away: what's done is kept
                     _upd(j, retries=j.get("retries", 0) + 1, msg="lost the connection; trying again in 5 minutes")
                 else:
-                    _upd(j, status="failed", error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
+                    _upd(j, status="failed", failed_from=j["status"], error=str(e)[:300], msg=f"failed: {e}", trace=traceback.format_exc()[-1500:])
             finally:
                 if not _superseded(job_id, token):      # a newer run owns these places now: leave them to it
                     with _TURN:

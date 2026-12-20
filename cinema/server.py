@@ -395,8 +395,14 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
 
+class _Server(ThreadingHTTPServer):
+    # On Windows "reuse address" lets a second copy of the app share the port with the first, and both would then run
+    # the download queue. Without it the second copy stops with an error, as it should.
+    allow_reuse_address = os.name != "nt"
+
+
 def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = _Server((host, port), Handler)
     try:
         from .acquire import jobs, watching
         watching.start()        # no copying while a big film plays in Plex
@@ -406,6 +412,11 @@ def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServe
         jobs.start_seed_guard()  # private torrents seed until their tracker's window clears, then stop by themselves
     except Exception as e:  # never stop the app from starting
         print("Add to Plex resume skipped:", e)
+    try:
+        from .acquire import selfheal
+        selfheal.start()        # failed films are tried again by themselves
+    except Exception as e:
+        print("Add to Plex self-heal skipped:", e)
     try:
         from . import plexhealth
         plexhealth.start()      # watches Plex every 15 s; explains lag and buffering

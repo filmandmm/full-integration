@@ -112,7 +112,8 @@ def staged_protected(staged_names: str) -> list[str]:
 
 
 def changed_protected(names: str) -> list[str]:
-    """--base mode: a branch must not carry catalog rewrites (the running app regenerates them)."""
+    """--base mode: a branch must not modify or delete the catalog (the running app regenerates it).
+    Adding it (the first import) is fine, which is why run_scan asks git for non-added files only."""
     got = {n.strip().replace("\\", "/") for n in names.splitlines() if n.strip()}
     return [f"{p} changed on this branch; drop that change (the app rewrites it at runtime)"
             for p in PROTECTED_STAGED if p in got]
@@ -125,7 +126,7 @@ def run_scan(base: str | None = None) -> list[str]:
     findings = staged_protected(git("diff", "--cached", "--name-only"))
     if base:
         diff += "\n" + git("diff", "--no-color", "--no-ext-diff", "-U0", f"{base}...HEAD")
-        findings += changed_protected(git("diff", "--name-only", f"{base}...HEAD"))
+        findings += changed_protected(git("diff", "--name-only", "--diff-filter=a", f"{base}...HEAD"))
     return scan_diff(diff, env_values) + findings
 
 

@@ -1,17 +1,26 @@
 """Deterministic self-test and safety gate.
 
-    python scripts/preflight.py              run everything, print a report, exit 0/1
-    python scripts/preflight.py --stop-hook  Claude Code Stop hook: exit 0 or exit 2 with reasons on stderr
+    python scripts/preflight.py                 run everything, print a report, exit 0/1
+    python scripts/preflight.py --stop-hook     Claude Code Stop hook: exit 0, or exit 2 with reasons on stderr
+    python scripts/preflight.py --base REF      CI: also scan every line a branch adds since REF (merge base)
 
 Checks:
   1. Full pytest suite, with a fresh --basetemp under .pytest_tmp/ (removed afterwards). This avoids the
      teardown PermissionError that plain pytest hits on this Windows machine's %TEMP% symlink.
-  2. Added lines of `git diff` and `git diff --cached`: no .env values, no secret-looking literals.
-  3. Neither catalog file is staged.
+  2. Added lines of `git diff` and `git diff --cached` (and, with --base, `git diff REF...HEAD`):
+     no .env values, no secret-looking literals.
+  3. Neither catalog file is staged (or, with --base, changed on the branch).
+
+Stop-hook mode is built for long unattended sessions:
+  * It skips the test run when nothing changed since the last passing run (a question-only turn costs
+    nothing), keyed on HEAD + the working-tree diff + untracked files. The diff scan always runs.
+  * A failure sends Claude back to fix it (exit 2) up to MAX_TRIES times in a row; after that it lets the
+    session stop with a visible warning instead of looping on a check that cannot pass.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -26,6 +35,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TMP_PARENT = ROOT / ".pytest_tmp"
 PROTECTED_STAGED = ("catalog/films.json.gz", "catalog/graph.json.gz")
 MIN_ENV_VALUE_LEN = 8
+MAX_TRIES = 3
+# Set while preflight's own pytest run is going, so a test that runs the Stop hook never recurses.
+RUNNING_ENV = "CINEMA_PREFLIGHT_RUNNING"
 
 # Each pattern needs a concrete value after the marker, so code like f"Bearer {key}" or
 # api_key=settings.get(...) is fine while a pasted literal token is not.
@@ -96,14 +108,89 @@ def scan_diff(diff_text: str, env_values: dict[str, str]) -> list[str]:
 
 def staged_protected(staged_names: str) -> list[str]:
     names = {n.strip().replace("\\", "/") for n in staged_names.splitlines() if n.strip()}
-    return [f"{p} is staged; unstage it (git restore --staged {p})" for p in PROTECTED_STAGED if p in names]
+    return [f"{p} is staged; unstage it (git reset -q -- {p})" for p in PROTECTED_STAGED if p in names]
 
 
-def run_scan() -> list[str]:
+def changed_protected(names: str) -> list[str]:
+    """--base mode: a branch must not carry catalog rewrites (the running app regenerates them)."""
+    got = {n.strip().replace("\\", "/") for n in names.splitlines() if n.strip()}
+    return [f"{p} changed on this branch; drop that change (the app rewrites it at runtime)"
+            for p in PROTECTED_STAGED if p in got]
+
+
+def run_scan(base: str | None = None) -> list[str]:
     env_values = secret_env_values(parse_env(ROOT / ".env"), parse_env(ROOT / ".env.example"))
     diff = git("diff", "--no-color", "--no-ext-diff", "-U0") + "\n" + \
         git("diff", "--cached", "--no-color", "--no-ext-diff", "-U0")
-    return scan_diff(diff, env_values) + staged_protected(git("diff", "--cached", "--name-only"))
+    findings = staged_protected(git("diff", "--cached", "--name-only"))
+    if base:
+        diff += "\n" + git("diff", "--no-color", "--no-ext-diff", "-U0", f"{base}...HEAD")
+        findings += changed_protected(git("diff", "--name-only", f"{base}...HEAD"))
+    return scan_diff(diff, env_values) + findings
+
+
+# ---------------------------------------------------------------- stop-hook state (kept inside .git/)
+
+def _git_dir() -> Path:
+    try:
+        d = Path(git("rev-parse", "--git-dir").strip())
+    except (RuntimeError, OSError):
+        return TMP_PARENT
+    return d if d.is_absolute() else ROOT / d
+
+
+def _state(name: str) -> Path:
+    return _git_dir() / f"cinema-preflight-{name}"
+
+
+def fingerprint() -> str:
+    """What the tests would see: HEAD, the full working-tree diff and every untracked file's bytes."""
+    h = hashlib.sha256()
+    try:
+        h.update(git("rev-parse", "HEAD").encode())
+        h.update(git("diff", "HEAD", "--no-color", "--no-ext-diff", "--binary").encode())
+        for name in sorted(git("ls-files", "--others", "--exclude-standard", "-z").split("\0")):
+            if not name:
+                continue
+            h.update(name.encode())
+            try:
+                h.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
+            except OSError:
+                h.update(b"?")
+    except (RuntimeError, OSError):
+        return ""
+    return h.hexdigest()
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _write(path: Path, text: str) -> None:
+    try:
+        path.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def bump_tries() -> int:
+    p = _state("tries")
+    try:
+        n = int(_read(p) or 0) + 1
+    except ValueError:
+        n = 1
+    _write(p, str(n))
+    return n
+
+
+def reset_tries() -> None:
+    try:
+        _state("tries").unlink()
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- tests
@@ -131,7 +218,7 @@ def run_tests() -> tuple[bool, str]:
     try:
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                "--basetemp", str(work / "base"), "tests"]
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", RUNNING_ENV: "1"}
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            cwd=ROOT, env=env)
         return r.returncode == 0, (r.stdout + r.stderr).strip()
@@ -153,45 +240,59 @@ def _tail(text: str, n: int = 40) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stop-hook", action="store_true", help="run as a Claude Code Stop hook")
+    ap.add_argument("--base", metavar="REF", help="also scan what the branch adds since REF (used by CI)")
     args = ap.parse_args(argv)
+    hook = args.stop_hook
 
-    if args.stop_hook:
-        try:
-            payload = json.loads(sys.stdin.read() or "{}")
-        except json.JSONDecodeError:
-            payload = {}
-        if isinstance(payload, dict) and payload.get("stop_hook_active") is True:
-            return 0  # already continuing because of this hook: never trap the agent in a loop
+    if hook:
+        sys.stdin.read()  # the hook payload; nothing in it changes what we check
+        if os.environ.get(RUNNING_ENV):
+            return 0  # called from inside preflight's own test run: never recurse
 
     failures: list[str] = []
 
-    ok, out = run_tests()
-    if not args.stop_hook:
+    fp = fingerprint() if hook else ""
+    if hook and fp and fp == _read(_state("passed")):
+        ok, out = True, "skipped: nothing changed since the last passing run"
+    else:
+        ok, out = run_tests()
+    if not hook:
         print("== pytest ==")
         print(out)
     if not ok:
         failures.append("pytest failed:\n" + _tail(out))
 
     try:
-        findings = run_scan()
+        findings = run_scan(args.base)
     except RuntimeError as e:
         findings = [str(e)]
-    if not args.stop_hook:
+    if not hook:
         print("\n== diff scan ==")
         print("\n".join(findings) if findings else "clean: no .env values, secret literals or staged catalog files")
     if findings:
         failures.append("diff scan failed:\n" + "\n".join(findings))
 
-    if failures:
-        msg = "preflight FAILED\n" + "\n\n".join(failures)
-        if args.stop_hook:
-            print(msg + "\n\nFix these before stopping (see CLAUDE.md).", file=sys.stderr)
-            return 2
+    if not failures:
+        if hook:
+            reset_tries()
+            if fp:
+                _write(_state("passed"), fp)
+        else:
+            print("\npreflight OK")
+        return 0
+
+    msg = "preflight FAILED\n" + "\n\n".join(failures)
+    if not hook:
         print("\n" + msg)
         return 1
-    if not args.stop_hook:
-        print("\npreflight OK")
-    return 0
+    if bump_tries() > MAX_TRIES:
+        reset_tries()
+        print(json.dumps({"systemMessage": f"scripts/preflight.py is still failing after {MAX_TRIES} tries"}))
+        return 0
+    print(msg + "\n\nFix the cause before stopping (see CLAUDE.md). If a check is wrong or you can't reach "
+          "something, don't work around it: say what's blocking you.", file=sys.stderr)
+    print("Checks failed")  # keep stdout non-empty so Claude Code doesn't read the hook as missing
+    return 2
 
 
 if __name__ == "__main__":

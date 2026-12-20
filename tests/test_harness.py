@@ -90,10 +90,69 @@ def test_post_edit_ignores_missing_and_non_code_files(tmp_path):
 
 # ------------------------------------------------------------- preflight
 
-def test_stop_hook_active_short_circuits():
-    r = _run(PREFLIGHT, ["--stop-hook"], {"stop_hook_active": True})
+def test_stop_hook_inside_preflight_run_never_recurses():
+    import os
+    env = {**os.environ, preflight.RUNNING_ENV: "1"}
+    r = subprocess.run([sys.executable, str(PREFLIGHT), "--stop-hook"], input="{}", env=env,
+                       capture_output=True, text=True, cwd=ROOT, timeout=60)
     assert r.returncode == 0
     assert r.stdout == "" and r.stderr == ""
+
+
+def _hook_env(monkeypatch, tmp_path, tests_ok=True, findings=()):
+    import io
+    calls = {"tests": 0}
+
+    def fake_tests():
+        calls["tests"] += 1
+        return tests_ok, "1 failed" if not tests_ok else "1 passed"
+
+    monkeypatch.delenv(preflight.RUNNING_ENV, raising=False)
+    monkeypatch.setattr(preflight, "_git_dir", lambda: tmp_path)
+    monkeypatch.setattr(preflight, "fingerprint", lambda: "fp-1")
+    monkeypatch.setattr(preflight, "run_tests", fake_tests)
+    monkeypatch.setattr(preflight, "run_scan", lambda base=None: list(findings))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    return calls
+
+
+def test_stop_hook_sends_claude_back_then_gives_up_after_three_tries(monkeypatch, tmp_path, capsys):
+    _hook_env(monkeypatch, tmp_path, tests_ok=False)
+    for _ in range(preflight.MAX_TRIES):
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("{}"))
+        assert preflight.main(["--stop-hook"]) == 2
+        out = capsys.readouterr()
+        assert "pytest failed" in out.err and out.out.strip() == "Checks failed"
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("{}"))
+    assert preflight.main(["--stop-hook"]) == 0
+    assert "still failing" in json.loads(capsys.readouterr().out)["systemMessage"]
+    assert not (tmp_path / "cinema-preflight-tries").exists()
+
+
+def test_stop_hook_skips_tests_when_nothing_changed_since_a_pass(monkeypatch, tmp_path):
+    calls = _hook_env(monkeypatch, tmp_path)
+    assert preflight.main(["--stop-hook"]) == 0
+    assert calls["tests"] == 1
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("{}"))
+    assert preflight.main(["--stop-hook"]) == 0
+    assert calls["tests"] == 1  # same fingerprint: the suite is not re-run
+    monkeypatch.setattr(preflight, "fingerprint", lambda: "fp-2")
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("{}"))
+    assert preflight.main(["--stop-hook"]) == 0
+    assert calls["tests"] == 2
+
+
+def test_stop_hook_still_scans_the_diff_when_tests_are_skipped(monkeypatch, tmp_path):
+    _hook_env(monkeypatch, tmp_path)
+    (tmp_path / "cinema-preflight-passed").write_text("fp-1")
+    monkeypatch.setattr(preflight, "run_scan", lambda base=None: ["x.py: added line matches Bearer token literal"])
+    assert preflight.main(["--stop-hook"]) == 2
+
+
+def test_branch_catalog_change_is_flagged():
+    found = preflight.changed_protected("cinema/server.py\ncatalog/films.json.gz\n")
+    assert len(found) == 1 and "catalog/films.json.gz" in found[0]
+    assert preflight.changed_protected("cinema/server.py\n") == []
 
 
 def _diff(added_line, path="cinema/acquire/torbox.py"):

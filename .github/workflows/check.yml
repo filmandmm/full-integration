@@ -1,0 +1,45 @@
+# Runs the same gate as the Claude Code Stop hook (scripts/preflight.py) on every pull request and on
+# pushes to main: the full offline test suite, plus a secret / catalog scan of everything the branch adds.
+# This repository is public, so the scan is the last line of defence before a key becomes public.
+# No secrets are given to this job, and it is never behind a condition (a skipped job counts as passed).
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: JavaScript syntax (web/app.js)
+        run: node --check web/app.js
+      - name: Preflight (tests + secret scan of the branch)
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_REF" ] && git cat-file -e "$BASE_REF^{commit}" 2>/dev/null; then
+            python scripts/preflight.py --base "$BASE_REF"
+          else
+            python scripts/preflight.py
+          fi

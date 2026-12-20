@@ -1,0 +1,21 @@
+# Files that decide what passes, and the paths where a bug costs the most.
+# With branch protection's "Require review from Code Owners", a change here needs the owner's approval.
+
+# The gates: CI, the Claude Code harness, and the checks it runs
+/.github/                       @filmandmm
+/.claude/                       @filmandmm
+/scripts/preflight.py           @filmandmm
+/scripts/hook_guard.py          @filmandmm
+/tests/                         @filmandmm
+/REVIEW.md                      @filmandmm
+/CLAUDE.md                      @filmandmm
+
+# Risky paths: these move real files on the Plex drive, pick what gets downloaded, or hold the rules
+/cinema/acquire/jobs.py         @filmandmm
+/cinema/acquire/http.py         @filmandmm
+/cinema/acquire/autopilot.py    @filmandmm
+/cinema/acquire/selfheal.py     @filmandmm
+/cinema/acquire/release.py      @filmandmm
+/cinema/acquire/settings.py     @filmandmm
+/config/release_prefs.json      @filmandmm
+/cinema/server.py               @filmandmm

@@ -10,6 +10,7 @@ CALM = {"cpu": 20, "free_gb": 5, "disk_ms": 10}
 
 def test_steps_down_under_strain_and_back_up_after_calm(monkeypatch):
     monkeypatch.setattr(pc, "_S", {"lanes": 3, "why": "", "ok_since": 0.0, "thread": None, "disk": None})
+    monkeypatch.setattr(pc, "_hour", lambda now: 12)          # daytime: overnight has its own test
     assert pc.step(CALM, 1000) == 3
     assert pc.step({**CALM, "cpu": 95}, 1000) == 2
     for t in (1030, 1045, 1060):
@@ -55,6 +56,7 @@ def test_a_copy_gives_up_its_lane_when_the_pc_strains(q, monkeypatch, tmp_path):
 
 def test_two_side_by_side_when_one_is_big(q, monkeypatch):  # noqa: F811
     monkeypatch.setattr(pc, "lanes", lambda: 3)
+    monkeypatch.setattr(pc, "_hour", lambda now: 12)          # daytime: overnight has its own test
     a, b, c = (q(t, year=1990, status="downloading", total_bytes=g * 1e9) for t, g in (("A", 20), ("B", 25), ("C", 22)))
     monkeypatch.setattr(jobs, "_LANES", [a["id"], b["id"], c["id"]])
     assert jobs._side_by_side() == 3

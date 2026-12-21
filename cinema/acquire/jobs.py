@@ -145,7 +145,15 @@ def cancel(job_id: str) -> bool:
             return False
         _STOP.add(job_id)
         _upd(j, status="cancelled", msg="cancelled from the app")
-        return True
+        queued = j.get("torbox_queued") if not j.get("torbox_id") else None
+    if queued:
+        # still in TorBox's own waiting line: take it out, or it starts later and holds one of the 3 slots for a
+        # film nobody wants (the old Pocahontas and Great Silence copies, 2026-12-21). Never started, so nothing is lost.
+        try:
+            TorBox(load().torbox_key).delete_queued(queued)
+        except Exception as e:
+            LOG.warning("cancel %s: couldn't take it out of TorBox's queue: %s", job_id, e)
+    return True
 
 
 def where(j: dict) -> str:

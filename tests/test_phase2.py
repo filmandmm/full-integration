@@ -436,3 +436,19 @@ def test_a_finished_torrent_that_left_torbox_is_marked_freed(monkeypatch):
     jobs.release_seeds(_TB([]))
     row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "g")
     assert row["freed_why"] == "no longer on TorBox"
+
+
+def test_cancelling_a_film_in_torboxs_waiting_line_takes_it_out_of_that_line(monkeypatch):
+    gone = []
+
+    class TB:
+        def __init__(self, key):
+            pass
+
+        def delete_queued(self, qid):
+            gone.append(qid)
+    monkeypatch.setattr(jobs, "TorBox", TB)
+    jobs._JOBS["cq"] = {"id": "cq", "tmdb": 1, "title": "C", "status": "torbox", "torbox_queued": 6288613, "log": []}
+    jobs._JOBS["cs"] = {"id": "cs", "tmdb": 2, "title": "S", "status": "torbox", "torbox_id": 55, "torbox_queued": 7, "log": []}
+    assert jobs.cancel("cq") and jobs.cancel("cs")
+    assert gone == [6288613]                    # a torrent TorBox already started is left for free_slots

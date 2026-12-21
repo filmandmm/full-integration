@@ -39,6 +39,7 @@ TB_MAX = 3                                      # films downloading at TorBox at
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
 _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> sort key (lowest goes first)
+_READY: set[str] = set()                        # waiting films TorBox already has a copy for: they needn't wait
 _SPACE: dict[str, float] = {}                   # bytes each running film still has to write to your drive
 _COPYING: set[str] = set()                      # films being written right now: their space is spoken for
 RETRY_S = 30
@@ -518,7 +519,7 @@ def _take_turn(j: dict, back: bool = False) -> None:
             while True:
                 room = _room(s)        # films that don't fit step aside, so smaller ones can fill the space that's left
                 able = [i for i in _WAIT if i in _JOBS and _fits(_JOBS[i], room)]
-                if j["id"] in able and (ready or (len(_HOLD) < TB_MAX and min(able, key=_WAIT.get) == j["id"])):
+                if j["id"] in able and (ready or j["id"] in _READY or (len(_HOLD) < TB_MAX and min(able, key=_WAIT.get) == j["id"])):
                     break
                 if _stopped(j):
                     raise InterruptedError
@@ -531,6 +532,7 @@ def _take_turn(j: dict, back: bool = False) -> None:
             _SPACE[j["id"]] = _need(j)
         finally:
             _WAIT.pop(j["id"], None)
+            _READY.discard(j["id"])
             _TURN.notify_all()
 
 
@@ -885,11 +887,79 @@ def _easiest_first(j: dict, tb) -> None:
     for a release you picked yourself or an upgrade."""
     if j.get("pick") or j.get("upgrade"):
         return
+    ok, _ = _still_good(j)
+    if ok and _mark_ready(tb, ok):
+        _put_easiest_first(j)
+
+
+def _still_good(j: dict) -> tuple[list[dict], list[dict]]:
+    """(releases still worth trying, ones that already stalled for this film)."""
     bad, seen = _stalled_hashes(j), j.get("stalled_titles", [])
     out = [c for c in j.get("candidates") or [] if (c.get("hash") or "").lower() in bad or c.get("title") in seen]
-    ok = [c for c in j.get("candidates") or [] if not any(c is x for x in out)]
-    if ok and _mark_ready(tb, ok):
+    return [c for c in j.get("candidates") or [] if not any(c is x for x in out)], out
+
+
+def _put_easiest_first(j: dict) -> None:
+    if not (j.get("pick") or j.get("upgrade")):
+        ok, out = _still_good(j)
         j["candidates"] = release.prefer_instant(ok) + out
+
+
+def _waiting(j: dict) -> bool:
+    """Found, but not downloading anywhere yet: waiting for one of the TB_MAX places, or in TorBox's own queue."""
+    return bool(j.get("candidates")) and j["id"] not in _HOLD and (
+        j.get("status") == "adding" or (j.get("status") == "torbox" and not j.get("torbox_id") and bool(j.get("chosen"))))
+
+
+def _ready_now(j: dict, finished: set[str]) -> bool:
+    """Would this waiting film go straight to the PC? TorBox has its copy, or one just as good, ready (_mark_ready), or
+    has finished it without anyone here noticing (``finished``: hashes of its finished torrents)."""
+    ok, _ = _still_good(j)
+    if j["status"] == "adding":
+        return bool(ok and ok[0].get("cached"))
+    if str(j.get("torbox_hash") or j["chosen"].get("hash") or "").lower() in finished:
+        return True
+    if j.get("pick") or j.get("upgrade"):             # exactly this release: never swapped for another
+        return False
+    cur = {**next((c for c in ok if _same_release(c, j["chosen"])), j["chosen"]), "cached": False}
+    tried = [cur, *j.get("switched", [])]
+    best = release.easier([c for c in ok if not any(_same_release(c, x) for x in tried)], cur)
+    return bool(best and best.get("cached"))
+
+
+def start_ready() -> list[str]:
+    """Films that only wait for a TorBox place fill the MAX_RUNNERS runners for days, so films behind them never got to
+    find out that TorBox has their copy ready. This asks for every waiting film at once and lets those through: they
+    download nothing at TorBox, so nobody loses a place to them. Returns the titles started past the cap."""
+    s = load()
+    with _LOCK:
+        js = [j for j in _JOBS.values() if _waiting(j)]
+    if not js or not s.torbox_key:
+        return []
+    tb = TorBox(s.torbox_key)
+    if not _mark_ready(tb, [c for j in js for c in j["candidates"]]):
+        return []
+    finished = {str(t.get("hash") or "").lower() for t in tb.mylist() if TorBox.ready(t)} - {""}
+    ready = []
+    for j in sorted(js, key=lambda j: _pending_key(j["id"])):
+        if _waiting(j):                                # it may have moved on while TorBox answered
+            if j["status"] == "adding":
+                _put_easiest_first(j)
+            if _ready_now(j, finished):
+                ready.append(j)
+    with _TURN:
+        _READY.clear()
+        _READY.update(j["id"] for j in ready)
+        _TURN.notify_all()
+    room, out = _room(s), []
+    for j in ready:
+        with _LOCK:
+            go = j["id"] in _PENDING and _RUNNERS[0] < 2 * MAX_RUNNERS and _fits(j, room)
+        if go and start(j["id"], now=True):
+            out.append(str(j.get("title")))
+    if out:
+        LOG.info("ready at TorBox, started ahead of the line: %s", "; ".join(out))
+    return out
 
 
 def _switch(j: dict, s, tb, queued: dict | None, search: bool = False) -> bool:

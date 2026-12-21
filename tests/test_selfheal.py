@@ -167,3 +167,28 @@ def test_watchdog_waits_for_a_plex_update(wd, monkeypatch):
     for _ in range(8):
         wd.main([])
     assert wd.did == []
+
+
+def test_restart_gives_runners_to_the_films_closest_to_done(monkeypatch):
+    """16 runners, 20 older films only waiting for TorBox: the ones already copying must still start."""
+    ran = []
+
+    class Idle:
+        def __init__(self, target, args=(), **k):
+            self.args = args
+
+        def start(self):
+            ran.append(self.args[0])
+    monkeypatch.setattr(jobs.threading, "Thread", Idle)
+    monkeypatch.setattr(jobs, "_RUNNERS", [0])
+    monkeypatch.setattr(jobs, "_PENDING", [])
+    jobs._JOBS.update({f"w{n}": {"id": f"w{n}", "status": "torbox", "created": n} for n in range(20)})
+    jobs._JOBS["t"] = {"id": "t", "status": "torbox", "torbox_id": 9, "created": 98}
+    jobs._JOBS["c"] = {"id": "c", "status": "downloading", "origin": "autopilot", "created": 99}
+    assert jobs.resume_unfinished() == 22
+    assert ran[:2] == ["c", "t"] and len(ran) == jobs.MAX_RUNNERS and len(jobs._PENDING) == 6
+
+
+def test_a_film_waiting_for_a_runner_is_not_an_orphan(heal, monkeypatch):
+    monkeypatch.setattr(jobs, "_PENDING", ["j0"])
+    assert heal({"status": "torbox", "updated": NOW - 3600}) == []

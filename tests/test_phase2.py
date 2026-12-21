@@ -476,3 +476,21 @@ def test_add_can_name_the_exact_release_to_upgrade_to(monkeypatch):
         assert got["upgrade"] is None                       # anything but a list of names is ignored
     finally:
         srv.shutdown()
+
+
+def test_torrents_wrongly_marked_gone_while_queued_get_their_protection_back(monkeypatch):
+    """29 private torrents waiting in TorBox's queue were marked "no longer on TorBox" by the old bug (2026-12-21)."""
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    db = jobs._db()
+    k1 = store.track_torrent(db, job_id="q1", tmdb=1, torbox_id=None, hash_="aa", name="Q", tracker="TorrentLeech",
+                             private=True, required_seed_hours=240)
+    k2 = store.track_torrent(db, job_id="q2", tmdb=2, torbox_id=9, hash_="bb", name="G", tracker="TorrentLeech",
+                             private=True, required_seed_hours=240)
+    store.update_torrent(db, k1, freed_at=time.time(), freed_why="no longer on TorBox")
+    store.update_torrent(db, k2, finished_at=time.time() - 300 * 3600, freed_at=time.time(), freed_why="no longer on TorBox")
+    tb = _TB([{"id": 5, "hash": "aa", "active": True, "download_finished": True, "ratio": 0.0, "name": "Q"}])
+    assert jobs.release_seeds(tb) == [] and tb.ops == []      # it finished now: it owes its tracker, so it keeps seeding
+    rows = {r["job_id"]: r for r in store.torrents(db)}
+    assert not rows["q1"]["freed_at"] and rows["q1"]["finished_at"]
+    assert rows["q2"]["freed_why"] == "no longer on TorBox"   # it had finished and then left TorBox: really gone

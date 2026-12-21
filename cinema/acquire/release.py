@@ -244,12 +244,13 @@ def his_group(c: dict) -> int:
 
 def hdr_first(ranked: list[dict]) -> list[dict]:
     """Cedric's rule (2026-12-15): never pick a copy without HDR/DV when one with it exists. Copies nobody is sharing,
-    from groups on the avoid list, or squeezed to under 10 GB don't count as existing."""
+    from groups on the avoid list, squeezed to under 10 GB, or upscaled/AI/dubbed (_POOR) don't count as existing: an
+    upscale tagged HDR beat real Blu-ray remuxes of The Wild Bunch and The Getaway (2026-12-21)."""
     avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
 
     def usable(c):
         return (c.get("score") != -math.inf and is_hdr(c) and (c.get("res") or 0) >= 1080
-                and not 0 < (c.get("size") or 0) < 10e9 and (c.get("group") or "").lower() not in avoid
+                and not 0 < (c.get("size") or 0) < 10e9 and not _POOR.search(c.get("title") or "") and (c.get("group") or "").lower() not in avoid
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}
@@ -355,6 +356,45 @@ def disc_first(ranked: list[dict]) -> list[dict]:
     if not any(disc(c) for c in ranked):
         return ranked
     return sorted(ranked, key=lambda c: fmt(c) in ("web-dl", "webrip"))
+
+
+_CUT = re.compile(r"(?i)\bdirector'?s?[ ._-]*cut\b")
+
+
+def cut_first(ranked: list[dict]) -> list[dict]:
+    """Cedric (2026-12-21): "will always want directors cut in all cases". A director's cut that can really be had
+    (shared or instant, 1080p or more, not an upscale/AI/dub) goes ahead of every other copy; the order is otherwise kept."""
+    def cut(c):
+        return (c.get("score") != -math.inf and _CUT.search(c.get("title") or "") and (c.get("res") or 0) >= 1080
+                and not _POOR.search(c.get("title") or "")
+                and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
+    if not any(cut(c) for c in ranked):
+        return ranked
+    return sorted(ranked, key=lambda c: not cut(c))
+
+
+def _twin(a: dict, b: dict) -> bool:
+    """The same release from two places: the name matches and so does the size (within 2%) when both are known."""
+    if norm(a.get("title") or "") != norm(b.get("title") or "") or not norm(a.get("title") or ""):
+        return False
+    sa, sb = a.get("size") or 0, b.get("size") or 0
+    return not (sa and sb) or abs(sa - sb) <= 0.02 * max(sa, sb)
+
+
+def prefer_instant(ranked: list[dict]) -> list[dict]:
+    """When the release picked has to download (say from TorrentLeech) but TorBox already holds the very same release
+    under another hash, take the copy TorBox has: it's ready at once, needs none of TorBox's 3 download slots and owes
+    no tracker any seeding. Nothing else moves."""
+    out = list(ranked)
+    i = 0
+    while i < len(out):
+        c = out[i]
+        if not c.get("cached"):
+            j = next((k for k in range(i + 1, len(out)) if out[k].get("cached") and _twin(c, out[k])), None)
+            if j is not None:
+                out.insert(i, out.pop(j))
+        i += 1
+    return out
 
 
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:

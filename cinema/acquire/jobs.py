@@ -146,7 +146,15 @@ def cancel(job_id: str) -> bool:
             return False
         _STOP.add(job_id)
         _upd(j, status="cancelled", msg="cancelled from the app")
-        return True
+        queued = j.get("torbox_queued") if not j.get("torbox_id") else None
+    if queued:
+        # still in TorBox's own waiting line: take it out, or it starts later and holds one of the 3 slots for a
+        # film nobody wants (the old Pocahontas and Great Silence copies, 2026-12-21). Never started, so nothing is lost.
+        try:
+            TorBox(load().torbox_key).delete_queued(queued)
+        except Exception as e:
+            LOG.warning("cancel %s: couldn't take it out of TorBox's queue: %s", job_id, e)
+    return True
 
 
 def where(j: dict) -> str:
@@ -389,8 +397,8 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
     if compact:
-        return release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))), report
-    return release.disc_first(release.hdr_first(ranked)), report
+        return release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))))), report
+    return release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked)))), report
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -1379,6 +1387,8 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
     for r in rows:
         t = by_id.get(str(r.get("torbox_id"))) or by_h.get(str(r.get("hash") or "").lower())
         if not t:
+            if not r.get("finished_at"):
+                continue          # TorBox lists torrents waiting in its own queue elsewhere: it hasn't started yet
             store.update_torrent(_db(), r["key"], freed_at=now, freed_why="no longer on TorBox")
             continue
         if not t.get("download_finished"):

@@ -224,3 +224,39 @@ def test_bluray_goes_ahead_of_web():
     disc = {"title": "Heat 1995 1080p BluRay x264-DON", "size": 14e9, "seeders": 5}
     assert release.disc_first(release.hdr_first(release.rank([web, disc])))[0]["title"] == disc["title"]
     assert release.disc_first(release.rank([web]))[0]["title"] == web["title"]
+
+
+def test_the_same_release_torbox_already_has_beats_the_copy_that_must_download():
+    """Pocahontas, Pat Garrett (2026-12-21): the app picked a TorrentLeech copy that waits for one of TorBox's 3 slots
+    while TorBox held the identical release, ready at once."""
+    from cinema.acquire import release
+    tl = {"title": "Pocahontas 1995 1080p BluRay REMUX AVC DTS-HD MA 5.1-FraMeSToR", "size": 16.0e9, "source": "TorrentLeech",
+          "private": True, "hash": "a1"}
+    other = {"title": "Pocahontas.1995.1080p.BluRay.x264-GRP", "size": 9e9, "cached": True, "hash": "b2"}
+    twin = {"title": "Pocahontas.1995.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR", "size": 16.1e9, "cached": True,
+            "hash": "c3"}
+    assert [c["hash"] for c in release.prefer_instant([tl, other, twin])] == ["c3", "a1", "b2"]
+    # a different release (or a size that doesn't match) isn't the same copy, so nothing moves
+    assert [c["hash"] for c in release.prefer_instant([tl, other])] == ["a1", "b2"]
+    assert [c["hash"] for c in release.prefer_instant([tl, {**twin, "size": 12e9}])] == ["a1", "c3"]
+
+
+def test_an_upscale_tagged_hdr_doesnt_beat_a_real_remux():
+    """The Wild Bunch (2026-12-21): "Upscaled 4K HDR10" went ahead of the FraMeSToR 1080p Blu-ray remux."""
+    from cinema.acquire import release
+    up = {"title": "The Wild Bunch 1969 Upscaled 2160p HDR10 x265-E", "size": 29.5e9, "seeders": 10, "cached": True, "hash": "u"}
+    rx = {"title": "The Wild Bunch 1969 1080p BluRay REMUX AVC DTS-HD MA 5.1-FraMeSToR", "size": 20.8e9, "seeders": 58, "hash": "r"}
+    out = release.disc_first(release.hdr_first(release.rank([up, rx])))
+    assert out[0]["hash"] == "r"
+
+
+def test_a_directors_cut_always_goes_first():
+    """Cedric (2026-12-21): "will always want directors cut in all cases"."""
+    from cinema.acquire import release
+    th = {"title": "Kingdom of Heaven 2005 2160p UHD BluRay REMUX DV HDR HEVC TrueHD 7.1-FraMeSToR", "size": 60e9, "seeders": 30, "hash": "t"}
+    dc = {"title": "Kingdom of Heaven 2005 Directors Cut 1080p BluRay REMUX AVC DTS-HD MA 5.1-KRaLiMaRKo", "size": 40e9, "seeders": 12, "hash": "d"}
+    dead = {"title": "Kingdom.of.Heaven.2005.Director's.Cut.2160p.UHD.BluRay.REMUX-GRP", "size": 70e9, "seeders": 0, "hash": "z"}
+    up = {"title": "Kingdom of Heaven Directors Cut Upscaled 2160p HDR", "size": 20e9, "seeders": 50, "hash": "u"}
+    out = release.cut_first(release.disc_first(release.hdr_first(release.rank([th, dc, dead, up]))))
+    assert out[0]["hash"] == "d"                 # the real, seeded director's cut; not the dead one or the upscale
+    assert release.cut_first(release.rank([th])) [0]["hash"] == "t"       # no cut on offer: nothing changes

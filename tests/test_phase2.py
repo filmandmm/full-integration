@@ -411,3 +411,68 @@ def test_translation_prefers_offline_argos(monkeypatch):
     monkeypatch.setattr(subtitles, "request", lambda *a, **k: pytest.fail("no network when argostranslate works"))
     out = subtitles.translate_srt("1\n00:00:01,000 --> 00:00:02,000\nciao", "it")
     assert "CIAO" in out
+
+
+def test_a_private_torrent_waiting_in_torboxs_own_queue_keeps_its_protection(monkeypatch):
+    """TorBox doesn't list queued torrents in mylist. One that hasn't started yet isn't "gone": marking it freed let
+    free_slots stop it at ratio 0 the moment it finished (Brazil, Black Box, 2026-12-20)."""
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    jobs._JOBS["w"] = {**_privjob("w", 5, hours_ago=2), "status": "torbox"}
+    tb = _TB([])                                                # still in TorBox's queue, so not listed yet
+    assert jobs.release_seeds(tb) == []
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "w")
+    assert not row["freed_at"]
+    tb.ts = [{"id": 5, "hash": "aa", "active": True, "download_finished": True, "ratio": 0.0}]
+    jobs._JOBS["w"]["status"] = "done"
+    jobs.free_slots(tb)
+    assert tb.ops == []                                         # finished now, and still owes its tracker
+
+
+def test_a_finished_torrent_that_left_torbox_is_marked_freed(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    jobs._JOBS["g"] = _privjob("g", 6, hours_ago=3)             # done: its record counts as finished
+    jobs.release_seeds(_TB([]))
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "g")
+    assert row["freed_why"] == "no longer on TorBox"
+
+
+def test_cancelling_a_film_in_torboxs_waiting_line_takes_it_out_of_that_line(monkeypatch):
+    gone = []
+
+    class TB:
+        def __init__(self, key):
+            pass
+
+        def delete_queued(self, qid):
+            gone.append(qid)
+    monkeypatch.setattr(jobs, "TorBox", TB)
+    jobs._JOBS["cq"] = {"id": "cq", "tmdb": 1, "title": "C", "status": "torbox", "torbox_queued": 6288613, "log": []}
+    jobs._JOBS["cs"] = {"id": "cs", "tmdb": 2, "title": "S", "status": "torbox", "torbox_id": 55, "torbox_queued": 7, "log": []}
+    assert jobs.cancel("cq") and jobs.cancel("cs")
+    assert gone == [6288613]                    # a torrent TorBox already started is left for free_slots
+
+
+def test_add_can_name_the_exact_release_to_upgrade_to(monkeypatch):
+    """The Raid 2 (2026-12-21): the FraMeSToR uncut remux had no hash in the listings, so only its name can pick it."""
+    monkeypatch.delenv("CINEMA_TOKEN", raising=False)
+    got = {}
+
+    def submit(tid, title="", year=None, pick_hash=None, **kw):
+        got.update(tid=tid, hash=pick_hash, **kw)
+        return {"id": "x", "tmdb": tid, "status": "queued"}
+    monkeypatch.setattr(jobs, "submit", submit)
+    srv, base = _serve()
+    try:
+        name = "The Raid 2 2014 Uncut BluRay 1080p DTS-HD MA 5 1 AVC REMUX-FraMeSToR"
+        req = urllib.request.Request(base + "/api/plex/add", method="POST", headers={"Content-Type": "application/json"},
+                                     data=json.dumps({"tmdb_id": 180299, "title": "The Raid 2", "year": 2014,
+                                                      "upgrade": [name, "  "]}).encode())
+        assert urllib.request.urlopen(req, timeout=10).status == 202
+        assert got["tid"] == 180299 and got["upgrade"] == [name] and got["hash"] is None
+        req.data = json.dumps({"tmdb_id": 5, "upgrade": "not a list"}).encode()
+        urllib.request.urlopen(req, timeout=10)
+        assert got["upgrade"] is None                       # anything but a list of names is ignored
+    finally:
+        srv.shutdown()

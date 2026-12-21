@@ -6,6 +6,7 @@ Runs inside the server, every PASS_EVERY seconds. (A stopped server or a stopped
   * failed while copying to the PC                -> the copy carries on from its partial file.
   * failed any other way                          -> searched for again from scratch, with longer and longer waits.
   * marked as running, but no thread works on it  -> started again.
+  * waiting its turn, but TorBox has its copy     -> started now (jobs.start_ready).
 
 Never touched: films you cancelled or paused, films another job has already dealt with, and films on the old-drive
 list (autopilot.OLD), which are not to be fetched again.
@@ -126,6 +127,10 @@ def _loop() -> None:
             heal()
         except Exception as e:
             LOG.warning("self-heal pass failed: %s", e)
+        try:
+            jobs.start_ready()
+        except Exception as e:
+            LOG.warning("couldn't look for films TorBox has ready: %s", e)
         time.sleep(PASS_EVERY)
 
 

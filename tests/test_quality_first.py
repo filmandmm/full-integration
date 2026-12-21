@@ -140,6 +140,66 @@ def test_a_ready_film_doesnt_wait_behind_stuck_ones(monkeypatch):
     assert "r" in jobs._HOLD
 
 
+def _line(monkeypatch, js, tb, room=500 * GB):
+    """These films wait, every runner is taken, and TorBox answers with ``tb``. Returns the ids started past the cap."""
+    from types import SimpleNamespace
+    for n, v in (("_HOLD", set()), ("_WAIT", {}), ("_SPACE", {}), ("_READY", set()), ("_RUNNERS", [jobs.MAX_RUNNERS]),
+                 ("_PENDING", [j["id"] for j in js]), ("_JOBS", {j["id"]: j for j in js})):
+        monkeypatch.setattr(jobs, n, v)
+    monkeypatch.setattr(jobs, "_room", lambda s: room)
+    monkeypatch.setattr(jobs, "load", lambda: SimpleNamespace(torbox_key="k"))
+    monkeypatch.setattr(jobs, "TorBox", type("T", (), {"__new__": lambda cls, key: tb, "ready": staticmethod(lambda t: t["done"])}))
+    began = []
+    monkeypatch.setattr(jobs, "start", lambda i, now=False: (began.append(i), now)[1])
+    jobs.start_ready()
+    return began
+
+
+def _adding(i, *cands, **kw):
+    return {"id": i, "tmdb": i, "title": i, "status": "adding", "created": 1, "log": [], "candidates": list(cands), **kw}
+
+
+def test_ready_films_start_even_when_waiting_films_fill_every_runner(monkeypatch):
+    pick, alt = tl(R1.format("KRaLiMaRKo"), 30, "tl"), c(R1.format("HiFi"), 29, "alt", seeders=2)
+    web = c("Film.1995.1080p.WEB-DL.H264-FLUX", 8, "web")
+    js = [_adding("own", tl("F", 30, "own")), _adding("as_good", {**pick, "hash": "tl2"}, web, alt),
+          _adding("lesser", {**pick, "hash": "tl3"}, web), _adding("picked", {**pick, "hash": "tl4"}, alt, pick="tl4"),
+          _adding("failed_before", {**pick, "hash": "tl5"}, alt, stalled=["alt"]),
+          _stuck(id="stuck"), _stuck(id="done_there", torbox_hash="fin", chosen={**pick, "hash": "fin"}, candidates=[web]),
+          _stuck(id="busy", torbox_id=5), {**_adding("paused", alt), "status": "paused"}]
+    tb = TB(ready=["own", "alt", "web"])
+    tb.mylist = lambda: [{"hash": "FIN", "done": True}, {"hash": "tl3", "done": False}]
+    assert set(_line(monkeypatch, js, tb)) == {"own", "as_good", "stuck", "done_there"}
+    assert js[1]["candidates"][0]["hash"] == "alt" and js[3]["candidates"][0]["hash"] == "tl4"
+    assert jobs._READY == {"own", "as_good", "stuck", "done_there"}
+
+
+def test_ready_films_wait_for_space_and_never_flood_the_pc(monkeypatch):
+    js = [_adding(f"f{i:02}", c("F", 20, f"h{i}")) for i in range(40)]
+    tb = TB(ready=[f"h{i}" for i in range(40)])
+    tb.mylist = lambda: []
+    assert _line(monkeypatch, js, tb, room=10 * GB) == []                 # no room on the drive
+    monkeypatch.setattr(jobs, "MAX_RUNNERS", 0)
+    assert _line(monkeypatch, js, tb) == []                               # twice the cap is the most
+
+
+def test_a_film_already_in_line_leaves_it_when_its_copy_turns_up(monkeypatch):
+    import threading
+    j = _adding("w", c("F", 20, "h"))
+    for n, v in (("_HOLD", {"a", "b", "c"}), ("_WAIT", {}), ("_SPACE", {}), ("_READY", set()), ("_JOBS", {"w": j})):
+        monkeypatch.setattr(jobs, n, v)
+    monkeypatch.setattr(jobs, "_room", lambda s: 500 * GB)
+    t = threading.Thread(target=jobs._take_turn, args=(j,), daemon=True)
+    t.start()
+    t.join(0.5)
+    assert t.is_alive()                                                   # three films hold the places
+    with jobs._TURN:
+        jobs._READY.add("w")
+        jobs._TURN.notify_all()
+    t.join(3)
+    assert not t.is_alive() and "w" in jobs._HOLD and "w" not in jobs._READY
+
+
 def test_public_trackers_found_through_prowlarr_are_not_private(monkeypatch):
     rows = [{"title": R1.format("A"), "infoHash": "a", "indexer": "The Pirate Bay", "indexerId": 1},
             {"title": R1.format("B"), "infoHash": "b", "indexer": "TorrentLeech", "indexerId": 2},

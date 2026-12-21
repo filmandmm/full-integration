@@ -1349,7 +1349,13 @@ def _still_owed(t: dict, hashes: set[str], owed: dict) -> bool:
 def _backfill_seeds(s) -> None:
     """Private torrents added before records existed get one now, so release_seeds can free them on time."""
     try:
-        known = {r["job_id"] for r in store.torrents(_db())}
+        rows = store.torrents(_db())
+        for r in rows:
+            # repair (2026-12-21): before the fix in release_seeds, a private torrent still waiting in TorBox's own
+            # queue was recorded as gone, which dropped its protection. One that never finished was never gone.
+            if r.get("private") and r.get("freed_why") == "no longer on TorBox" and not r.get("finished_at"):
+                store.update_torrent(_db(), r["key"], freed_at=None, freed_why=None)
+        known = {r["job_id"] for r in rows}
         with _LOCK:
             js = [dict(j) for j in _JOBS.values()]
         for j in js:

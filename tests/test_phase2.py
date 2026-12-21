@@ -411,3 +411,28 @@ def test_translation_prefers_offline_argos(monkeypatch):
     monkeypatch.setattr(subtitles, "request", lambda *a, **k: pytest.fail("no network when argostranslate works"))
     out = subtitles.translate_srt("1\n00:00:01,000 --> 00:00:02,000\nciao", "it")
     assert "CIAO" in out
+
+
+def test_a_private_torrent_waiting_in_torboxs_own_queue_keeps_its_protection(monkeypatch):
+    """TorBox doesn't list queued torrents in mylist. One that hasn't started yet isn't "gone": marking it freed let
+    free_slots stop it at ratio 0 the moment it finished (Brazil, Black Box, 2026-12-20)."""
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    jobs._JOBS["w"] = {**_privjob("w", 5, hours_ago=2), "status": "torbox"}
+    tb = _TB([])                                                # still in TorBox's queue, so not listed yet
+    assert jobs.release_seeds(tb) == []
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "w")
+    assert not row["freed_at"]
+    tb.ts = [{"id": 5, "hash": "aa", "active": True, "download_finished": True, "ratio": 0.0}]
+    jobs._JOBS["w"]["status"] = "done"
+    jobs.free_slots(tb)
+    assert tb.ops == []                                         # finished now, and still owes its tracker
+
+
+def test_a_finished_torrent_that_left_torbox_is_marked_freed(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    jobs._JOBS["g"] = _privjob("g", 6, hours_ago=3)             # done: its record counts as finished
+    jobs.release_seeds(_TB([]))
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "g")
+    assert row["freed_why"] == "no longer on TorBox"

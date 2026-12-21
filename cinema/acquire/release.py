@@ -357,6 +357,30 @@ def disc_first(ranked: list[dict]) -> list[dict]:
     return sorted(ranked, key=lambda c: fmt(c) in ("web-dl", "webrip"))
 
 
+def _twin(a: dict, b: dict) -> bool:
+    """The same release from two places: the name matches and so does the size (within 2%) when both are known."""
+    if norm(a.get("title") or "") != norm(b.get("title") or "") or not norm(a.get("title") or ""):
+        return False
+    sa, sb = a.get("size") or 0, b.get("size") or 0
+    return not (sa and sb) or abs(sa - sb) <= 0.02 * max(sa, sb)
+
+
+def prefer_instant(ranked: list[dict]) -> list[dict]:
+    """When the release picked has to download (say from TorrentLeech) but TorBox already holds the very same release
+    under another hash, take the copy TorBox has: it's ready at once, needs none of TorBox's 3 download slots and owes
+    no tracker any seeding. Nothing else moves."""
+    out = list(ranked)
+    i = 0
+    while i < len(out):
+        c = out[i]
+        if not c.get("cached"):
+            j = next((k for k in range(i + 1, len(out)) if out[k].get("cached") and _twin(c, out[k])), None)
+            if j is not None:
+                out.insert(i, out.pop(j))
+        i += 1
+    return out
+
+
 def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:
     """From a finished torrent's file list choose the main video (largest non-sample) and its subtitles."""
     vids = [f for f in files if str(f.get("name", "")).lower().endswith(VIDEO_EXT) and "sample" not in str(f.get("name", "")).lower()]

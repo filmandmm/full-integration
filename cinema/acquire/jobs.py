@@ -331,8 +331,8 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
     if compact:
-        return release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))), report
-    return release.disc_first(release.hdr_first(ranked)), report
+        return release.prefer_instant(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang")))), report
+    return release.prefer_instant(release.disc_first(release.hdr_first(ranked))), report
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -1274,6 +1274,8 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
     for r in rows:
         t = by_id.get(str(r.get("torbox_id"))) or by_h.get(str(r.get("hash") or "").lower())
         if not t:
+            if not r.get("finished_at"):
+                continue          # TorBox lists torrents waiting in its own queue elsewhere: it hasn't started yet
             store.update_torrent(_db(), r["key"], freed_at=now, freed_why="no longer on TorBox")
             continue
         if not t.get("download_finished"):

@@ -224,3 +224,18 @@ def test_bluray_goes_ahead_of_web():
     disc = {"title": "Heat 1995 1080p BluRay x264-DON", "size": 14e9, "seeders": 5}
     assert release.disc_first(release.hdr_first(release.rank([web, disc])))[0]["title"] == disc["title"]
     assert release.disc_first(release.rank([web]))[0]["title"] == web["title"]
+
+
+def test_the_same_release_torbox_already_has_beats_the_copy_that_must_download():
+    """Pocahontas, Pat Garrett (2026-12-21): the app picked a TorrentLeech copy that waits for one of TorBox's 3 slots
+    while TorBox held the identical release, ready at once."""
+    from cinema.acquire import release
+    tl = {"title": "Pocahontas 1995 1080p BluRay REMUX AVC DTS-HD MA 5.1-FraMeSToR", "size": 16.0e9, "source": "TorrentLeech",
+          "private": True, "hash": "a1"}
+    other = {"title": "Pocahontas.1995.1080p.BluRay.x264-GRP", "size": 9e9, "cached": True, "hash": "b2"}
+    twin = {"title": "Pocahontas.1995.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR", "size": 16.1e9, "cached": True,
+            "hash": "c3"}
+    assert [c["hash"] for c in release.prefer_instant([tl, other, twin])] == ["c3", "a1", "b2"]
+    # a different release (or a size that doesn't match) isn't the same copy, so nothing moves
+    assert [c["hash"] for c in release.prefer_instant([tl, other])] == ["a1", "b2"]
+    assert [c["hash"] for c in release.prefer_instant([tl, {**twin, "size": 12e9}])] == ["a1", "c3"]

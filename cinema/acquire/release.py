@@ -358,6 +358,21 @@ def disc_first(ranked: list[dict]) -> list[dict]:
     return sorted(ranked, key=lambda c: fmt(c) in ("web-dl", "webrip"))
 
 
+_CUT = re.compile(r"(?i)\bdirector'?s?[ ._-]*cut\b")
+
+
+def cut_first(ranked: list[dict]) -> list[dict]:
+    """Cedric (2026-12-21): "will always want directors cut in all cases". A director's cut that can really be had
+    (shared or instant, 1080p or more, not an upscale/AI/dub) goes ahead of every other copy; the order is otherwise kept."""
+    def cut(c):
+        return (c.get("score") != -math.inf and _CUT.search(c.get("title") or "") and (c.get("res") or 0) >= 1080
+                and not _POOR.search(c.get("title") or "")
+                and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
+    if not any(cut(c) for c in ranked):
+        return ranked
+    return sorted(ranked, key=lambda c: not cut(c))
+
+
 def _twin(a: dict, b: dict) -> bool:
     """The same release from two places: the name matches and so does the size (within 2%) when both are known."""
     if norm(a.get("title") or "") != norm(b.get("title") or "") or not norm(a.get("title") or ""):

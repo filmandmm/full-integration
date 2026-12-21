@@ -248,3 +248,15 @@ def test_an_upscale_tagged_hdr_doesnt_beat_a_real_remux():
     rx = {"title": "The Wild Bunch 1969 1080p BluRay REMUX AVC DTS-HD MA 5.1-FraMeSToR", "size": 20.8e9, "seeders": 58, "hash": "r"}
     out = release.disc_first(release.hdr_first(release.rank([up, rx])))
     assert out[0]["hash"] == "r"
+
+
+def test_a_directors_cut_always_goes_first():
+    """Cedric (2026-12-21): "will always want directors cut in all cases"."""
+    from cinema.acquire import release
+    th = {"title": "Kingdom of Heaven 2005 2160p UHD BluRay REMUX DV HDR HEVC TrueHD 7.1-FraMeSToR", "size": 60e9, "seeders": 30, "hash": "t"}
+    dc = {"title": "Kingdom of Heaven 2005 Directors Cut 1080p BluRay REMUX AVC DTS-HD MA 5.1-KRaLiMaRKo", "size": 40e9, "seeders": 12, "hash": "d"}
+    dead = {"title": "Kingdom.of.Heaven.2005.Director's.Cut.2160p.UHD.BluRay.REMUX-GRP", "size": 70e9, "seeders": 0, "hash": "z"}
+    up = {"title": "Kingdom of Heaven Directors Cut Upscaled 2160p HDR", "size": 20e9, "seeders": 50, "hash": "u"}
+    out = release.cut_first(release.disc_first(release.hdr_first(release.rank([th, dc, dead, up]))))
+    assert out[0]["hash"] == "d"                 # the real, seeded director's cut; not the dead one or the upscale
+    assert release.cut_first(release.rank([th])) [0]["hash"] == "t"       # no cut on offer: nothing changes

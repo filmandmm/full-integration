@@ -11,6 +11,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import PATHS
+from .io_utils import write_gzip_atomic
 from .tmdb import TMDB
 
 GRAPH_FILE = PATHS.catalog / "graph.json.gz"
@@ -24,8 +25,9 @@ def load_graph() -> dict[int, list[tuple[int, float]]]:
 
 
 def save_graph(g: dict) -> None:
-    with gzip.open(GRAPH_FILE, "wt") as f:
-        json.dump({str(k): [[t, round(w, 3)] for t, w in v] for k, v in g.items()}, f, separators=(",", ":"))
+    """Written whole beside the old file, then swapped in, so a crash never leaves half a graph."""
+    blob = json.dumps({str(k): [[t, round(w, 3)] for t, w in v] for k, v in g.items()}, separators=(",", ":"))
+    write_gzip_atomic(GRAPH_FILE, blob.encode("utf-8"))
 
 
 def edges_for(api: TMDB, mid: int) -> list[tuple[int, float]]:

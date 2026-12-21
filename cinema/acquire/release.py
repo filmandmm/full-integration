@@ -80,6 +80,10 @@ def parse(name: str) -> dict:
         ex.append("truehd")
     if re.search(r"dts[ .-]?(hd|x)", low):
         ex.append("dts-hd")
+    if re.search(r"\b(l?pcm|flac)(?![a-z])", low):     # lossless audio besides DTS-HD MA and TrueHD (mono/stereo originals)
+        ex.append("lossless")
+    if re.search(r"\bav1\b", low):
+        ex.append("av1")
     if "imax" in low:
         ex.append("imax")
     if re.search(r"\b(repack\d?|proper)\b", tok):      # a corrected release of the same thing
@@ -137,6 +141,12 @@ def resolve_group(name: str, prefs: dict | None = None) -> str | None:
     return g
 
 
+# Points for tags a personal data/state/release_prefs.json written before they existed doesn't list. AV1: the Shield
+# can't decode it, so Plex converts it while you watch (it buffers); lossless PCM/FLAC counts like DTS-HD MA and TrueHD.
+EXTRA_DEFAULTS = {"av1": -45, "lossless": 3}
+_AV1 = re.compile(r"(?i)\bav1\b")
+
+
 def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float = 120) -> tuple[float, list[str]]:
     """Return (score, reasons). Score is -inf for releases that must never be picked."""
     P = prefs or release_prefs()
@@ -165,7 +175,7 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
             return -math.inf, ["rejected: cam/telesync"]
         s += v; why.append(f"{p['source']} {v:+.0f}")
     for e in p["extras"]:
-        v = P["extras"].get(e, 0); s += v
+        v = P["extras"].get(e, EXTRA_DEFAULTS.get(e, 0)); s += v
         if v:
             why.append(f"{e} {v:+.0f}")
     grp = resolve_group(c.get("title", ""), P)
@@ -251,6 +261,7 @@ def hdr_first(ranked: list[dict]) -> list[dict]:
     def usable(c):
         return (c.get("score") != -math.inf and is_hdr(c) and (c.get("res") or 0) >= 1080
                 and not 0 < (c.get("size") or 0) < 10e9 and not _POOR.search(c.get("title") or "") and (c.get("group") or "").lower() not in avoid
+                and not _AV1.search(c.get("title") or "")       # an HDR copy the Shield can't play doesn't count either
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}

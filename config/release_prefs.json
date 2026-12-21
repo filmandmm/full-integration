@@ -22,6 +22,8 @@
     "atmos": 3,
     "truehd": 3,
     "dts-hd": 3,
+    "lossless": 3,
+    "av1": -45,
     "criterion": 6,
     "imax": 2,
     "fixed": 8

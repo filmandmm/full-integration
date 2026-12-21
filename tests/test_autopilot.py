@@ -11,6 +11,8 @@ def _setup(monkeypatch, tmp_path, pool):
     monkeypatch.setattr(autopilot, "_pool", lambda: pool)
     monkeypatch.setattr(autopilot, "_pages", lambda: [])
     monkeypatch.setattr(autopilot, "_excluded_ids", lambda: set())
+    from cinema import nextup   # no bundle here: an unreadable seen-list now stops autopilot, so give it an empty one
+    monkeypatch.setattr(nextup, "_seen", lambda: set())
     from cinema import guide
     monkeypatch.setattr(guide, "load", lambda: {"recs": {}, "avoid": {}})
     monkeypatch.setattr(autopilot.jobs, "list_jobs", lambda: [])

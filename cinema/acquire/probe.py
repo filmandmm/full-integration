@@ -84,7 +84,7 @@ def parse(data: dict | None) -> dict | None:
     except (TypeError, ValueError):
         dur = None
     transfer = str(v.get("color_transfer") or "").lower()
-    hdr = "dv" if dv else "hdr10" if transfer in ("smpte2084", "arib-std-b67") else None
+    hdr = "dv" if dv else "hdr10" if transfer == "smpte2084" else "hlg" if transfer == "arib-std-b67" else None
     warn = DV5_WARNING if dv == 5 or (dv is not None and compat == 0) else None
     return {"duration_s": dur, "duration_min": round(dur / 60, 1) if dur else None, "english_subs": english,
             "sub_langs": sorted({_lang(s) for s in subs if _lang(s)}), "dv_profile": dv, "dv_compat": compat,

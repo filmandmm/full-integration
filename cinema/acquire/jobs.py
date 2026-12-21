@@ -230,17 +230,58 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
                 j.update(status="cancelled", msg="you picked a release yourself")
             if j["tmdb"] == tmdb_id and j["status"] in ACTIVE:
                 return j
-        j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
-             "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": [],
-             "max_gb": max_gb, "origin": origin, "why": why}
-        if upgrade:
-            j.update(upgrade=list(upgrade))
-        if compact:
-            j.update(compact=True)
-        _JOBS[j["id"]] = j
-        _save()
+        # a paused film is still on its way: another plain Add makes no second copy (a click carries it on). Picking
+        # a release yourself or asking for an upgrade is a new request, as before.
+        paused = None if pick_hash or upgrade else next(
+            (x for x in _JOBS.values() if x["tmdb"] == tmdb_id and x["status"] == "paused"), None)
+        if paused is None:
+            j = {"id": uuid.uuid4().hex[:10], "tmdb": tmdb_id, "title": title, "year": year, "status": "queued",
+                 "progress": 0.0, "created": time.time(), "updated": time.time(), "pick": pick_hash, "log": [],
+                 "max_gb": max_gb, "origin": origin, "why": why}
+            if upgrade:
+                j.update(upgrade=list(upgrade))
+            if compact:
+                j.update(compact=True)
+            _JOBS[j["id"]] = j
+            _save()
+    if paused is not None:
+        if origin != "autopilot":
+            resume(paused["id"])
+        return paused
     start(j["id"], now=origin != "autopilot")     # a click starts at once; autopilot's films take a runner when one is free
     return j
+
+
+def retry(job_id: str) -> dict | None:
+    """You pressed retry. A failed film carries on as the same job from where it stopped, as self-heal would do it: a
+    film already on the PC only goes to Plex again, a broken copy resumes its partial file, and anything else searches
+    again with the release, size cap and reasons you gave. A new job used to start from scratch, which could fetch a
+    film that was already on the drive a second time. Anything else (cancelled, done) is asked for again as before."""
+    from . import selfheal
+    with _LOCK:
+        _load()
+        j = _JOBS.get(job_id)
+        if not j:
+            return None
+        if j["status"] == "failed" and job_id not in _ACTIVE_RUN:
+            other = next((x for x in _JOBS.values() if x["id"] != job_id and x["tmdb"] == j["tmdb"]
+                          and x["status"] in ACTIVE | {"asking", "paused"}), None)
+            if other:
+                return other               # that film is already on its way in another job
+            status, msg = selfheal._restart_from(j)
+            j.pop("error", None); j.pop("trace", None)
+            j["status"] = status
+            _upd(j, retries=0, regrabs=0, msg=msg.replace("trying again by itself", "trying again"))
+            run_now = True
+        else:
+            run_now = False
+            old = dict(j)
+    if run_now:
+        start(job_id, now=True)
+        return j
+    return submit(old["tmdb"], old.get("title", ""), old.get("year"), pick_hash=old.get("pick"),
+                  max_gb=old.get("max_gb"), origin=old.get("origin") or "button", why=old.get("why") or "",
+                  upgrade=old.get("upgrade"), compact=bool(old.get("compact")))
 
 
 def answer_size(job_id: str, big: bool) -> bool:
@@ -791,6 +832,31 @@ def _stalled_hashes(j: dict) -> set[str]:
     return {str(x).lower() for x in j.get("stalled") or [] if x}
 
 
+def _add_to_torbox(tb, c: dict) -> dict:
+    """Add one release to TorBox, once. When the answer is lost (a timeout, a 5xx), TorBox may still have taken it, so
+    look it up by its hash before trying anything else: asking again, or moving to the next release, would take a
+    second of the plan's 3 slots for the same film."""
+    try:
+        if c.get("private") and c.get("torrent_url"):
+            blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+            return tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
+        if c.get("torrent_url") and not (c.get("magnet") or c.get("hash")):   # e.g. Internet Archive
+            blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+            return tb.add(torrent=blob, name=c["title"], seed=3)
+        # public: no seeding, so a finished film frees its TorBox slot straight away
+        return tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
+    except Exception:
+        h = (c.get("hash") or "").lower()
+        if h:
+            try:
+                t, queued = tb.find(h)
+            except Exception:
+                t, queued = None, False
+            if t and (t.get("hash") or "").lower() == h:
+                return {"queued_id": t.get("id"), "hash": h} if queued else {"torrent_id": t.get("id"), "hash": h}
+        raise
+
+
 def _torbox(j: dict, s, tb) -> None:
     """Add the film to TorBox and wait for it there. A stalled or lost torrent goes round again with the next
     release (a loop, not recursion, so a long run of swaps can't exhaust the stack)."""
@@ -805,16 +871,7 @@ def _torbox(j: dict, s, tb) -> None:
                     continue
                 try:
                     _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
-                    if c.get("private") and c.get("torrent_url"):
-                        blob = request("GET", c["torrent_url"], raw=True, timeout=60)
-                        r = tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
-                    elif c.get("torrent_url") and not (c.get("magnet") or c.get("hash")):   # e.g. Internet Archive
-                        blob = request("GET", c["torrent_url"], raw=True, timeout=60)
-                        r = tb.add(torrent=blob, name=c["title"], seed=3)
-                    else:
-                        # public: no seeding, so a finished film frees its TorBox slot straight away
-                        r = tb.add(magnet=c.get("magnet") or sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
-                    r = r or {}
+                    r = _add_to_torbox(tb, c) or {}
                     if j["id"] in _STOP:   # cancelled while TorBox was accepting it: take it back off TorBox
                         try:
                             if r.get("torrent_id"):
@@ -1001,7 +1058,7 @@ def _inspect(j: dict, video: Path) -> dict | None:
     info = probe.inspect(video)
     if not info:
         return None
-    media = {k: info.get(k) for k in ("duration_min", "english_subs", "sub_langs", "dv_profile", "hdr", "video_codec",
+    media = {k: info.get(k) for k in ("duration_s", "duration_min", "english_subs", "sub_langs", "dv_profile", "hdr", "video_codec",
                                       "height", "dv_warning")}
     media["file"] = video.name.replace(".upgrade", "")
     if info.get("dv_warning"):
@@ -1050,9 +1107,13 @@ def _right_film(j: dict, plex, sec: str, video: Path, s, looks: int = 24) -> Non
         if m and m["ids"]:
             if want not in m["ids"]:
                 name = plex.fix_match(m["key"], j["tmdb"])
-                _upd(j, msg=f"Plex took it for {m['title']} ({m['year']}): " + (f"corrected to {name}" if name else "couldn't correct it"))
+                _upd(j, plex_match=bool(name),
+                     msg=f"Plex took it for {m['title']} ({m['year']}): " + (f"corrected to {name}" if name else "couldn't correct it"))
+            else:
+                _upd(j, plex_match=True)
             return
         time.sleep(5)
+    _upd(j, plex_match=False, msg="Plex hasn't listed the file yet; it shows up when Plex finishes scanning the folder")
 
 
 def _wait_for_film(j: dict) -> None:

@@ -86,9 +86,11 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60) as r:
                 total = int(r.headers.get("Content-Length") or 0)
-                if have and r.status != 206:      # server ignored the range: start again
-                    have = 0
+                if have and (r.status != 206 or _range_start(r.headers.get("Content-Range")) != have):
+                    have = 0                      # server ignored the range, or sent another part: start again
                     part.unlink(missing_ok=True)
+                    if r.status == 206:           # those bytes don't start at 0 either: ask again from the start
+                        raise ConnectionError("the server answered with the wrong part of the file")
                 total += have
                 with open(part, "ab" if have else "wb") as f:
                     done = have
@@ -107,9 +109,16 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
             os.replace(part, dest)
             return dest
         except urllib.error.HTTPError as e:
-            if e.code == 416 and part.exists():   # already complete
-                os.replace(part, dest)
-                return dest
+            if e.code == 416 and part.exists():
+                # "nothing left to send" only means complete when the server's size is exactly what we hold
+                m = re.match(r"bytes \*/(\d+)", (e.headers.get("Content-Range") if e.headers else "") or "")
+                if m and int(m.group(1)) == part.stat().st_size:
+                    os.replace(part, dest)
+                    return dest
+                part.unlink(missing_ok=True)      # bigger than the file, or of unknown size: start again
+                if attempt == 5:
+                    raise HTTPError(e.code, "download failed") from None
+                continue
             if attempt == 5 or e.code in (401, 403, 404):
                 raise HTTPError(e.code, "download failed") from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -117,6 +126,12 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
                 raise HTTPError(0, f"download failed: {e}") from None
         time.sleep(5 * (attempt + 1))
     return dest
+
+
+def _range_start(content_range: str | None) -> int | None:
+    """Where a 206 answer's bytes start ('bytes 100-199/1000' -> 100); None when the header is missing or odd."""
+    m = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", (content_range or "").strip())
+    return int(m.group(1)) if m else None
 
 
 # ------------------------------------------------------------------ fast downloads
@@ -220,6 +235,11 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
                 with urllib.request.urlopen(req, timeout=30) as r:
                     if r.status != 206:
                         raise ConnectionError("the server ignored the range")
+                    m = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", (r.headers.get("Content-Range") or "").strip())
+                    if m and (int(m.group(1)) != start or int(m.group(2)) != start + want - 1
+                              or m.group(3) != "*" and int(m.group(3)) != total):
+                        # another part, or a file of another size behind a refreshed link: never write it here
+                        raise ConnectionError("the server sent a different part of the file")
                     f.seek(start)
                     while got < want:
                         if bad or should_stop and should_stop():

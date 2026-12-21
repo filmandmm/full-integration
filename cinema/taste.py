@@ -13,17 +13,19 @@ Several rules on one film add up, capped at ``CAP`` stars either way. Rules are 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
 import uuid
 
 from .config import PATHS
-from .io_utils import write_json_atomic
+from .io_utils import backup_path, write_json_atomic
 
 STATE = PATHS.state / "taste_overrides.json"
 STEP, CAP = 0.3, 1.2
 _LOCK = threading.Lock()
+LOG = logging.getLogger(__name__)
 _C: dict = {"feat": {}, "adjc": {}}
 
 COUNTRIES = {
@@ -66,11 +68,49 @@ def _now() -> float:
     return time.time()
 
 
+def _read(p) -> dict:
+    """One file's rules. A file that's in use (Windows locks it briefly while it's swapped in) is asked again rather
+    than read as empty, because empty rules saved back would wipe every rule you set."""
+    for wait in (0.05, 0.2, 0.5, 1.0, None):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("not a JSON object")
+            return d
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def load() -> dict:
-    try:
-        d = json.loads(STATE.read_text(encoding="utf-8"))
-    except Exception:
-        d = {}
+    """Your rules. A file damaged by a crash mid-write falls back to its backup; if neither parses, the damaged one is
+    copied aside to ``taste_overrides.json.corrupt`` (once) before you start again from no rules, and it's logged."""
+    d = {}
+    if STATE.exists():
+        try:
+            d = _read(STATE)
+        except FileNotFoundError:
+            d = {}
+        except OSError as e:          # still locked or unreadable: lists go on without the rules this once, but
+            LOG.warning("couldn't read taste rules %s: %s", STATE.name, e)     # nothing may save over them
+            d = {"_unreadable": str(e)[:200]}
+        except ValueError as e:
+            bak = backup_path(STATE)
+            try:
+                d = _read(bak)
+                LOG.warning("taste rules %s are damaged (%s); using the backup %s", STATE.name, e, bak.name)
+            except (OSError, ValueError):
+                aside = STATE.with_name(STATE.name + ".corrupt")
+                if not aside.exists():
+                    try:
+                        aside.write_bytes(STATE.read_bytes())
+                    except OSError:
+                        pass
+                LOG.warning("taste rules %s are damaged (%s) and no usable backup exists; kept as %s, starting with "
+                            "no rules", STATE.name, e, aside.name)
+                d = {}
     d.setdefault("rules", [])
     d.setdefault("notes", [])
     d.setdefault("bad", [])
@@ -79,6 +119,8 @@ def load() -> dict:
 
 
 def save(d: dict) -> dict:
+    if d.get("_unreadable"):
+        raise RuntimeError(f"couldn't read your saved taste rules ({d['_unreadable']}); not saving over them, try again")
     d["updated"] = _now()
     write_json_atomic(STATE, d, indent=1, ensure_ascii=False, backup=True)   # your rules must survive a crash mid-write
     _C.get("adjc", {}).clear()

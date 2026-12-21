@@ -11,6 +11,8 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     from cinema.acquire import autopilot, jobs, notify, watching
     monkeypatch.setattr(jobs, "FILE", state / "plex_jobs.json")
     monkeypatch.setattr(jobs, "_JOBS", {})
+    monkeypatch.setattr(jobs, "_RUNNERS", [0])
+    monkeypatch.setattr(jobs, "_PENDING", [])
     monkeypatch.setattr(autopilot, "STATE", state / "autopilot.json")
     monkeypatch.setattr(watching, "FILE", state / "watching.json")
     monkeypatch.setattr(plexhealth, "INCIDENTS_FILE", state / "plex_incidents.jsonl")

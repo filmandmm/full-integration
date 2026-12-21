@@ -191,12 +191,8 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         v = P.get("seeders_weight", 3.0) * math.log2(1 + max(0, seeds)); s += v; why.append(f"{seeds} seeders {v:+.1f}")
     if c.get("cached"):
         v = P.get("cached_bonus", 25); s += v; why.append(f"instant on TorBox {v:+.0f}")
-    if c.get("private"):
-        v = P.get("private_bonus", 0); s += v
-    on = " ".join(str(x) for x in (c.get("tracker"), c.get("source"), *(c.get("also") or []))).lower()
-    for name, v in (P.get("tracker_points") or {}).items():       # Cedric: TorrentLeech first for the top releases
-        if name.lower() in on:
-            s += v; why.append(f"on {name} {v:+.0f}")
+    # Where a copy comes from earns nothing (2026-12-21: only the quality matters). private_bonus and tracker_points in
+    # an older personal release_prefs.json are ignored.
     return s, why
 
 
@@ -392,11 +388,94 @@ def _twin(a: dict, b: dict) -> bool:
     return not (sa and sb) or abs(sa - sb) <= 0.02 * max(sa, sb)
 
 
+_FORMAT_RANK = {"remux": 5, "bluray": 4, "web-dl": 3, "webrip": 2, "hdtv": 1, "dvd": 1}
+_LOSSLESS = {"truehd", "dts-hd", "lossless"}
+_OTHER_CUT = re.compile(r"(?i)\b(extended|unrated|uncut|final[ ._-]*cut|redux|imax|theatrical)\b")
+_FOREIGN = re.compile(r"(?i)\b(" + "|".join(_LANGS.values()) + r")\b")
+_HAS_ENGLISH = re.compile(r"(?i)\b(multi|eng|english|dual|original)\b")
+SHARED_WELL = 5   # a public copy needs this many people sharing it before it replaces one that must seed for days
+
+
+def _tier(c: dict) -> int:
+    """4 CiNEPHiLES, 3 FraMeSToR/EPSiLON, 2 top, 1 good, 0 a group we don't know, -1 avoid."""
+    has = {w.lower() for w in (c.get("group"), resolve_group(c.get("title", ""))) if w}
+    G = release_prefs()["groups"]
+    if has & {g.lower() for g in G.get("avoid", [])}:
+        return -1
+    return next((n for n, t in ((4, "best"), (3, "first"), (2, "top"), (1, "good")) if has & {g.lower() for g in G.get(t, [])}), 0)
+
+
+def _film(name: str) -> tuple[str, int | None]:
+    """The film a release name says it is: its title, squashed, and its year ("Blade Runner 2049 2017 2160p" is blade
+    runner 2049, 2017)."""
+    q = _QUALITY_TAG.search(name)
+    head = name[:q.start()] if q else name
+    ys = [m for m in _YEAR.finditer(head) if m.start()]
+    title = re.split(r"(?i)\baka\b", head[:ys[-1].start()] if ys else head)[0]
+    t = re.sub(r"^(the|an?) ", "", norm(title)).replace(" ", "")
+    return re.sub(rf"(?:{_EDITION.pattern})+$", "", t) or t, int(ys[-1].group(1)) if ys else None
+
+
+def as_good(b: dict, a: dict) -> bool:
+    """Is ``b`` at least as good to watch as ``a``? The owner (2026-12-21): where a film comes from doesn't matter, "i want the
+    highest quality always". So a copy that is easier to get only replaces another when it gives nothing up: the same
+    cut, no lower resolution, HDR and Dolby Vision kept, never a lesser type (remux > Blu-ray > web), no less trusted a
+    group, lossless sound kept, and no much smaller file. When a name leaves one of these out, the answer is no."""
+    if _twin(a, b):
+        return b.get("score") != -math.inf
+    ta, tb = a.get("title") or "", b.get("title") or ""
+    (fa, ya), (fb, yb) = _film(ta), _film(tb)
+    if fa != fb or (ya and yb and abs(ya - yb) > 1):        # "The Call of the Wild" is not The Call
+        return False
+    pa, pb = parse(ta), parse(tb)
+    ea, eb = set(pa["extras"]), set(pb["extras"])
+    sa, sb = a.get("size") or 0, b.get("size") or 0
+    ma, mb = fmt(a) or pa["format"], fmt(b) or pb["format"]
+    if b.get("score") == -math.inf or _POOR.search(tb) or _tier(b) < 0 or ("av1" in eb and "av1" not in ea):
+        return False
+    cuts = lambda t: {re.sub(r"[ ._-]", "", x.lower()) for x in _OTHER_CUT.findall(t)}
+    if bool(_CUT.search(ta)) != bool(_CUT.search(tb)) or cuts(ta) != cuts(tb):
+        return False
+    if _FOREIGN.search(tb) and not _HAS_ENGLISH.search(tb) and not _FOREIGN.search(ta):      # mostly dubbed copies
+        return False
+    if (pb["res"] or 0) < (pa["res"] or 0) or _FORMAT_RANK.get(mb, 0) < _FORMAT_RANK.get(ma, 0):
+        return False
+    if (is_hdr(a) and not is_hdr(b)) or ("dv" in ea and "dv" not in eb):
+        return False
+    ga, gb = _tier(a), _tier(b)
+    if ma == mb == "remux":     # both are the untouched disc: any group we trust will do, bar the ones he named
+        ga, gb = (x if x > 2 else min(x, 1) for x in (ga, gb))
+    elif ea & _LOSSLESS and not eb & _LOSSLESS and mb != "remux":
+        return False
+    if gb < ga or not sb or sb < 0.8 * sa:
+        return False
+    return sb <= max(sa, LEAN_GB * 1e9) or best_dv(b)         # nor does it bring in one of the big files he keeps rare
+
+
+def _ease(c: dict) -> int:
+    """How soon a copy can be here, lowest first: ready on TorBox and owing nobody, ready but private, a public one
+    that's well shared (holds one of TorBox's 3 places only while it downloads), then the rest."""
+    if c.get("cached"):
+        return 1 if c.get("private") and c.get("torrent_url") else 0
+    return 2 if not c.get("private") and (c.get("seeders") or 0) >= SHARED_WELL else 3
+
+
+def easier(ranked: list[dict], best: dict) -> dict | None:
+    """The easiest copy to get that is as good as ``best``, or None when nothing easier is."""
+    got = [(_ease(c), i) for i, c in enumerate(ranked) if c is not best and _ease(c) < _ease(best) and as_good(c, best)]
+    return ranked[min(got)[1]] if got else None
+
+
 def prefer_instant(ranked: list[dict]) -> list[dict]:
-    """When the release picked has to download (say from TorrentLeech) but TorBox already holds the very same release
-    under another hash, take the copy TorBox has: it's ready at once, needs none of TorBox's 3 download slots and owes
-    no tracker any seeding. Nothing else moves."""
+    """When the release picked has to download, or would hold one of TorBox's 3 places while it seeds to a private
+    tracker, take a copy that is just as good (as_good) and easier to get, if there is one. The copy it passes stays
+    right behind it. Further down the list only the very same release moves up."""
     out = list(ranked)
+    if out and out[0].get("score") != -math.inf:
+        c = easier(out, out[0])
+        if c is not None:
+            out.remove(c)
+            out.insert(0, c)
     i = 0
     while i < len(out):
         c = out[i]

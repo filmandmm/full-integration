@@ -89,15 +89,31 @@ The weights are in `config/release_prefs.json`. To customise them, copy that fil
 | Already cached on TorBox (instant) | +25 |
 | HDR / Dolby Vision / Atmos / TrueHD / DTS-HD / Criterion | small bonuses |
 
+Where a copy comes from earns no points. When the copy picked would have to download, or would hold one of TorBox's
+places while it seeds to a private tracker, a copy that is **just as good** and easier to get goes first: one TorBox
+already has, then a well-shared public one. "Just as good" (`release.as_good`) means nothing is given up: same cut,
+no lower resolution, HDR and Dolby Vision kept, never a lesser type (remux > Blu-ray > web), no less trusted a group,
+lossless sound kept, no much smaller file. A film stuck in TorBox's own queue looks for such a copy every 10 minutes
+and searches the sources again twice a day.
+
 Some releases are never picked: cams and telesyncs, 3D, samples and extras, TV episodes, anything above
 `ACQUIRE_MAX_RESOLUTION` or `ACQUIRE_MAX_SIZE_GB`, and anything under 300 MB.
+
+## Backups
+
+The server writes one zip a day (after 4 AM, or as soon as the PC is on) with the download queue, seeding records,
+autopilot, taste settings, prediction log and Letterboxd export. It goes to `BACKUP_DIR`, or `CinemaBackups` in your
+user folder, and the newest 14 are kept. Keys and films are not in it. By hand: `python -m cinema backup`. To restore,
+stop the app and unzip the file over the app's folder. If a backup fails, the app says so.
 
 ## Read before you turn on private trackers
 
 - **Check each tracker's rules on cloud clients.** Many private trackers ban debrid and cloud torrent
   clients. Neither TorrentLeech's nor seedpool's rules are public, so read them after you log in, or ask
   staff, before you send their torrents to TorBox.
-- **The app keeps private torrents seeding.** It adds them with TorBox's *always seed* setting.
+- **The app keeps private torrents seeding**, but TorBox may not: it adds them with TorBox's *always seed* setting, yet
+  finished ones were seen to stop about a day later (December 2026, plan without long-term seeding). So a private copy
+  is only taken when nothing as good is public or ready.
 - **TorBox restricts private torrents to some plans.** If TorBox refuses one, the job falls back to the next-best release.
 - **Keep the app private.** The server only listens on your own PC (`127.0.0.1`). Reach it from your
   phone through Tailscale (see README), never by opening a port to the internet. Download requests from

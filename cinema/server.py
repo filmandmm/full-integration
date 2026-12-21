@@ -223,7 +223,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(401, {"error": "token required"})
             try:
                 from . import plexhealth
-                return self._json(200, {**plexhealth.report(), "startup_problems": dict(STARTUP_PROBLEMS)})
+                return self._json(200, {**plexhealth.report(), "startup_problems": _problems()})
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path == "/api/search":
@@ -264,7 +264,7 @@ class Handler(SimpleHTTPRequestHandler):
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
                                     "plex_links": links, "unwatched": unwatched,
-                                    "startup_problems": dict(STARTUP_PROBLEMS)})
+                                    "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -457,7 +457,15 @@ PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # n
          ("private-tracker seed guard", "cinema.acquire.jobs", "start_seed_guard"),
          ("Add to Plex self-heal", "cinema.acquire.selfheal", "start"),     # failed films are tried again by themselves
          ("Plex health monitor", "cinema.plexhealth", "start"),             # watches Plex every 15 s
-         ("Plex autopilot", "cinema.acquire.autopilot", "start"))           # fills Plex from recommendations
+         ("Plex autopilot", "cinema.acquire.autopilot", "start"),           # fills Plex from recommendations
+         ("nightly backup", "cinema.backup", "start"))                      # a copy of the app's records on another drive
+
+
+def _problems() -> dict[str, str]:
+    """Parts that didn't start, plus a backup that keeps failing (it must never fail quietly)."""
+    from . import backup
+    bad = backup.problem()
+    return {**STARTUP_PROBLEMS, **({"nightly backup": bad} if bad else {})}
 
 
 def _log_to_file() -> None:

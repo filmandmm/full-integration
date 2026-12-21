@@ -44,6 +44,8 @@ _COPYING: set[str] = set()                      # films being written right now:
 RETRY_S = 30
 PLEX_TRIES, PLEX_RETRY_S = 3, 20                # "already in Plex?" is asked this often before Plex counts as away
 YIELD_AFTER = 20 * 60                           # a film stuck in TorBox's own queue this long lets another one go
+LOOK_EVERY = 10 * 60                             # a film stuck in TorBox's queue looks this often for a ready copy
+SEARCH_EVERY = 12 * 3600                         # and searches the sources again this often
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 LOG = logging.getLogger(__name__)
 _ACTIVE_RUN: dict[str, str] = {}               # job id -> token of the one _run() allowed to work on it
@@ -510,6 +512,8 @@ def _take_turn(j: dict, back: bool = False) -> None:
         return
     s = load()
     c0 = (j.get("candidates") or [{}])[0]
+    # TorBox already has the copy it will take: it downloads nothing there, so it never waits behind films that do
+    ready = j.get("status") == "adding" and bool(c0.get("cached")) and not back
     key = (bool(back), j.get("origin") == "autopilot", not c0.get("cached"), time.time() if back else j.get("created", 0), j["id"])
     with _TURN:
         if j["id"] in _HOLD:
@@ -520,7 +524,7 @@ def _take_turn(j: dict, back: bool = False) -> None:
             while True:
                 room = _room(s)        # films that don't fit step aside, so smaller ones can fill the space that's left
                 able = [i for i in _WAIT if i in _JOBS and _fits(_JOBS[i], room)]
-                if len(_HOLD) < TB_MAX and able and min(able, key=_WAIT.get) == j["id"]:
+                if j["id"] in able and (ready or (len(_HOLD) < TB_MAX and min(able, key=_WAIT.get) == j["id"])):
                     break
                 if _stopped(j):
                     raise InterruptedError
@@ -761,6 +765,8 @@ def _pipeline(j: dict) -> None:
             good = [c for c in good if release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9]
         j["candidates"] = good[:8]
         _upd(j, status="adding")
+    if j["status"] == "adding":
+        _easiest_first(j, tb)
     if j["status"] in ("adding", "torbox"):
         _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
         try:
@@ -857,6 +863,88 @@ def _add_to_torbox(tb, c: dict) -> dict:
         raise
 
 
+def _mark_ready(tb, cands: list[dict]) -> bool:
+    """Ask TorBox again which of these it already has: the answer from the search may be days old."""
+    hs = [c["hash"] for c in cands if c.get("hash")]
+    if not hs:
+        return False
+    try:
+        got = {str(h).lower() for h in tb.cached(hs)}
+    except Exception as e:
+        LOG.info("couldn't ask TorBox which copies it has: %s", e)
+        return False
+    for c in cands:
+        if c.get("hash"):
+            c["cached"] = c["hash"].lower() in got
+    return True
+
+
+def _same_release(a: dict, b: dict) -> bool:
+    ha, hb = (str(x.get("hash") or "").lower() for x in (a, b))
+    if ha or hb:                  # the same name under another hash is another place to get it, which is the point
+        return ha == hb
+    return release.norm(a.get("title") or "") == release.norm(b.get("title") or "")
+
+
+def _easiest_first(j: dict, tb) -> None:
+    """Just before a film goes to TorBox: if a copy as good as the one picked is easier to get, take that one. Never
+    for a release you picked yourself or an upgrade."""
+    if j.get("pick") or j.get("upgrade"):
+        return
+    bad, seen = _stalled_hashes(j), j.get("stalled_titles", [])
+    out = [c for c in j.get("candidates") or [] if (c.get("hash") or "").lower() in bad or c.get("title") in seen]
+    ok = [c for c in j.get("candidates") or [] if not any(c is x for x in out)]
+    if ok and _mark_ready(tb, ok):
+        j["candidates"] = release.prefer_instant(ok) + out
+
+
+def _switch(j: dict, s, tb, queued: dict | None, search: bool = False) -> bool:
+    """A film is stuck in TorBox's own queue. When a copy that is just as good (release.as_good) can be had sooner, take
+    it: the queued torrent, which never started, is taken out of the line and owes nobody anything. ``search``: look at
+    the sources again too, as a better placed copy may have turned up since."""
+    if j.get("pick") or j.get("upgrade") or not queued or not j.get("chosen"):
+        return False
+    want = str(j.get("torbox_hash") or j["chosen"].get("hash") or "").lower()
+    if not (want and str(queued.get("hash") or "").lower() == want) and queued.get("id") != j.get("torbox_queued"):
+        return False                                  # found by its name only: it could be another film's torrent
+    cands = list(j.get("candidates") or [])
+    cur = {**next((c for c in cands if _same_release(c, j["chosen"])), j["chosen"]), "cached": False}
+    tried = [cur, *({"hash": h} for h in _stalled_hashes(j)), *j.get("switched", [])]
+
+    def better(cs: list[dict]) -> dict | None:
+        cs = [c for c in cs if c.get("title") not in j.get("stalled_titles", []) and not any(_same_release(c, x) for x in tried)]
+        return release.easier(cs, cur) if cs and _mark_ready(tb, cs) else None
+    best = better(cands)
+    if best is None and search and time.time() - j.get("searched_again", 0) > SEARCH_EVERY:
+        j["searched_again"] = time.time()
+        film = film_info(j["tmdb"], j.get("title", ""), j.get("year"))
+        with _WORKERS:
+            if _stopped(j):
+                raise InterruptedError
+            found, _ = find_candidates(s, film, log=lambda m: None, max_gb=j.get("max_gb"), compact=bool(j.get("compact")))
+        best = better([c for c in found if c["score"] != float("-inf") and
+                       (j.get("big_ok") or release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9)])
+    if best is None or _stopped(j):
+        return False
+    try:
+        tb.delete_queued(queued["id"])
+    except Exception as e:                            # it may have started this minute: leave it alone
+        LOG.info("switch %s: TorBox kept the queued copy: %s", j.get("id"), e)
+        return False
+    _seed_update(j, freed_at=time.time(), freed_why="never started: a copy that's just as good was ready sooner")
+    j.setdefault("switched", []).append({k: cur.get(k) for k in ("hash", "title")})
+    j["candidates"] = [best] + [c for c in cands if c is not best]
+    for k in ("chosen", "seed_key"):
+        j.pop(k, None)
+    _upd(j, status="adding", torbox_id=None, torbox_hash=None, torbox_queued=None, torbox_state=None, progress=0.0,
+         msg=("TorBox already has a copy that's just as good: " if best.get("cached") else
+              "taking a copy that's just as good and easier to get: ") + str(best.get("title")))
+    with _TURN:
+        _SPACE.pop(j["id"], None)
+        _SPACE[j["id"]] = _need(j)
+    return True
+
+
 def _torbox(j: dict, s, tb) -> None:
     """Add the film to TorBox and wait for it there. A stalled or lost torrent goes round again with the next
     release (a loop, not recursion, so a long run of swaps can't exhaust the stack)."""
@@ -900,6 +988,7 @@ def _torbox(j: dict, s, tb) -> None:
         again = False
         if j["status"] == "torbox":
             t0 = time.time()
+            looked = 0.0
             while True:
                 if _stopped(j):
                     raise InterruptedError
@@ -943,6 +1032,16 @@ def _torbox(j: dict, s, tb) -> None:
                             _upd(j, status="adding", torbox_state=None, torbox_queued=None, msg="TorBox lost it; adding it again")
                             again = True
                             break
+                        if t and q and time.time() - looked > LOOK_EVERY:
+                            first, looked = not looked, time.time()
+                            try:
+                                again = _switch(j, s, tb, t, search=not first)
+                            except InterruptedError:
+                                raise
+                            except Exception as e:
+                                LOG.warning("couldn't look for a ready copy of %s: %s", j.get("id"), e)
+                            if again:
+                                break
                         if time.time() - t0 > YIELD_AFTER and _WAIT and not j.get("rush"):
                             _upd(j, msg="still waiting for a TorBox slot; letting the next film go first")
                             _end_turn(j)
@@ -1333,6 +1432,8 @@ def _finish(j: dict, s, tb, plex) -> None:
 # then release_seeds() stops them by itself. Nothing is ever deleted from TorBox here.
 _SEED_T: dict = {"thread": None, "last": None}
 SEED_EVERY = 30 * 60
+GONE_AFTER = 4                                  # missing from this many checks in a row (2 hours): it's really gone
+_MISSED: dict[str, int] = {}                    # torrent record -> checks in a row it was missing from TorBox's list
 
 
 def _track_seed(j: dict, c: dict, r: dict, s) -> None:
@@ -1413,9 +1514,14 @@ def _backfill_seeds(s) -> None:
         rows = store.torrents(_db())
         for r in rows:
             # repair (2026-12-21): before the fix in release_seeds, a private torrent still waiting in TorBox's own
-            # queue was recorded as gone, which dropped its protection. One that never finished was never gone.
-            if r.get("private") and r.get("freed_why") == "no longer on TorBox" and not r.get("finished_at"):
+            # queue was recorded as gone, which dropped its protection. One that never finished, or finished after it
+            # was "gone", was never gone.
+            if r.get("private") and r.get("freed_why") == "no longer on TorBox" and (
+                    not r.get("finished_at") or float(r["finished_at"]) > float(r.get("freed_at") or 0)):
                 store.update_torrent(_db(), r["key"], freed_at=None, freed_why=None)
+            # repair (2026-12-21): Pirate Bay copies found through Prowlarr were recorded as private
+            if r.get("private") and sources.public_tracker(r.get("tracker")):
+                store.update_torrent(_db(), r["key"], private=0, required_seed_hours=0)
         known = {r["job_id"] for r in rows}
         with _LOCK:
             js = [dict(j) for j in _JOBS.values()]
@@ -1448,6 +1554,9 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
         return []
     tb = tb or TorBox(s.torbox_key)
     mine = tb.mylist()
+    if not mine:                  # an empty answer is TorBox having a bad moment, not every torrent gone at once
+        LOG.info("TorBox listed no torrents at all; leaving the seeding records as they are")
+        return []
     by_id = {str(t.get("id")): t for t in mine}
     by_h = {str(h).lower(): t for t in mine for h in [t.get("hash"), *(t.get("alternative_hashes") or [])] if h}
     out = []
@@ -1456,8 +1565,12 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
         if not t:
             if not r.get("finished_at"):
                 continue          # TorBox lists torrents waiting in its own queue elsewhere: it hasn't started yet
-            store.update_torrent(_db(), r["key"], freed_at=now, freed_why="no longer on TorBox")
+            _MISSED[r["key"]] = _MISSED.get(r["key"], 0) + 1
+            if _MISSED[r["key"]] >= GONE_AFTER:       # one short answer must not end its protection for good
+                store.update_torrent(_db(), r["key"], freed_at=now, freed_why="no longer on TorBox")
+                _MISSED.pop(r["key"], None)
             continue
+        _MISSED.pop(r["key"], None)
         if not t.get("download_finished"):
             continue
         if not r.get("finished_at"):

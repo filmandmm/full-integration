@@ -326,7 +326,7 @@ def track_torrent(db: str | Path, *, job_id: str, tmdb=None, torbox_id=None, has
 
 
 def update_torrent(db: str | Path, key: str, **kw) -> None:
-    allowed = {"torbox_id", "finished_at", "freed_at", "freed_why"}
+    allowed = {"torbox_id", "finished_at", "freed_at", "freed_why", "private", "required_seed_hours"}
     kw = {k: (str(v) if k == "torbox_id" and v is not None else v) for k, v in kw.items() if k in allowed}
     if not kw:
         return

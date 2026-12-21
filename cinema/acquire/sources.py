@@ -14,7 +14,9 @@ Debrid Media Manager's own search needs a CAPTCHA-backed token, so it is reached
 """
 from __future__ import annotations
 
+import logging
 import re
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,6 +24,7 @@ from .http import request
 from .release import title_matches
 from .settings import AcquireSettings
 
+LOG = logging.getLogger(__name__)
 _SIZE = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
 
 
@@ -90,6 +93,37 @@ def seedpool(s: AcquireSettings, film: dict) -> list[dict]:
     return out
 
 
+# Public trackers by name, for when Prowlarr can't say which kind an indexer is.
+_PUBLIC = re.compile(r"(?i)pirate ?bay|\b(tpb|1337x|yts|limetorrents?|torrentgalaxy|eztv|nyaa|kickass(torrents)?|"
+                     r"rutor|torrentdownloads?|torlock|bitsearch|solidtorrents|knaben|internet archive|therarbg|magnetdl)\b")
+_PRIVACY: dict = {"t": 0.0, "url": None, "by_id": {}}
+
+
+def public_tracker(name: str | None) -> bool:
+    """A tracker known to be public by its name. Anything else is treated as private: seeding too long is harmless,
+    stopping early on a private tracker is a hit-and-run."""
+    return bool(_PUBLIC.search(name or ""))
+
+
+def _privacy(s: AcquireSettings) -> dict:
+    """Prowlarr's own word on each indexer (id -> public | semiPrivate | private), asked for once an hour. Its search
+    results leave this out, so Pirate Bay copies used to be seeded for 10 days like TorrentLeech ones (2026-12-21)."""
+    if _PRIVACY["url"] != s.prowlarr_url or time.time() - _PRIVACY["t"] > 3600:
+        by = _PRIVACY["by_id"] if _PRIVACY["url"] == s.prowlarr_url else {}
+        try:
+            rows = request("GET", f"{s.prowlarr_url}/api/v1/indexer", headers={"X-Api-Key": s.prowlarr_key}, timeout=30)
+            by = {r["id"]: r.get("privacy") for r in rows or [] if isinstance(r, dict) and "id" in r} or by
+        except Exception as e:
+            LOG.info("couldn't ask Prowlarr which trackers are private: %s", e)
+        _PRIVACY.update(t=time.time(), url=s.prowlarr_url, by_id=by)
+    return _PRIVACY["by_id"]
+
+
+def _is_private(r: dict, by_id: dict) -> bool:
+    kind = r.get("indexerPrivacy") or by_id.get(r.get("indexerId"))
+    return str(kind).lower() != "public" if kind else not public_tracker(r.get("indexer"))
+
+
 def prowlarr(s: AcquireSettings, film: dict) -> list[dict]:
     q = f"{film['title']} {film.get('year') or ''}".strip()
     params = {"query": q, "type": "search", "categories": [2000], "limit": 100}
@@ -97,6 +131,7 @@ def prowlarr(s: AcquireSettings, film: dict) -> list[dict]:
         params["indexerIds"] = [x.strip() for x in s.prowlarr_indexers.split(",") if x.strip()]
     rows = request("GET", f"{s.prowlarr_url}/api/v1/search", params=params, headers={"X-Api-Key": s.prowlarr_key},
                    timeout=90) or []
+    by_id = _privacy(s) if isinstance(rows, list) and any(not r.get("indexerPrivacy") for r in rows) else {}
     out = []
     for r in rows if isinstance(rows, list) else []:
         if r.get("protocol") not in (None, "torrent"):
@@ -107,7 +142,7 @@ def prowlarr(s: AcquireSettings, film: dict) -> list[dict]:
         mag = r.get("magnetUrl") if str(r.get("magnetUrl") or "").startswith("magnet:") else None
         out.append({"title": t, "size": r.get("size"), "seeders": r.get("seeders"),
                     "hash": (r.get("infoHash") or _hash_from_magnet(mag) or "").lower() or None, "magnet": mag,
-                    "torrent_url": r.get("downloadUrl"), "private": r.get("indexerPrivacy", "private") != "public",
+                    "torrent_url": r.get("downloadUrl"), "private": _is_private(r, by_id),
                     "tracker": r.get("indexer"), "source": f"Prowlarr · {r.get('indexer') or '?'}"})
     return out
 

@@ -19,6 +19,8 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("NTFY_TOPIC", raising=False)            # a real topic in .env must never get test alerts
     monkeypatch.setattr(notify, "_SENT", set())
     monkeypatch.setattr(notify, "_LAST", {})
+    monkeypatch.setattr(jobs, "_MISSED", {})
+    monkeypatch.setenv("BACKUP_DIR", str(state / "backups"))   # never the real backup folder
     yield
     from cinema.acquire import store
     store.close_all()

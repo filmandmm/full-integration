@@ -433,8 +433,20 @@ def test_a_finished_torrent_that_left_torbox_is_marked_freed(monkeypatch):
     monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
     monkeypatch.setenv("TORBOX_API_KEY", "test-key")
     jobs._JOBS["g"] = _privjob("g", 6, hours_ago=3)             # done: its record counts as finished
-    jobs.release_seeds(_TB([]))
-    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "g")
+    row = lambda: next(r for r in store.torrents(jobs._db()) if r["job_id"] == "g")
+    for _ in range(jobs.GONE_AFTER + 1):
+        jobs.release_seeds(_TB([]))                             # nothing listed at all: TorBox's answer is the problem
+    assert not row()["freed_at"]
+    other = {"id": 99, "hash": "zz", "download_finished": True}
+    for _ in range(jobs.GONE_AFTER - 1):
+        jobs.release_seeds(_TB([other]))
+    assert not row()["freed_at"]                                # a few short answers don't end its protection
+    jobs.release_seeds(_TB([other, {"id": 6, "hash": "aa", "download_finished": True, "ratio": 0.0}]))
+    for _ in range(jobs.GONE_AFTER - 1):
+        jobs.release_seeds(_TB([other]))
+    assert not row()["freed_at"]                                # seen again meanwhile: the count starts over
+    jobs.release_seeds(_TB([other]))
+    row = row()
     assert row["freed_why"] == "no longer on TorBox"
 
 

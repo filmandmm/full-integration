@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("enrich"); p.add_argument("--no-expand", action="store_true")
     p = sub.add_parser("train"); p.add_argument("--no-validate", action="store_true")
     sub.add_parser("nightly"); sub.add_parser("full"); sub.add_parser("report"); sub.add_parser("sync")
-    sub.add_parser("doctor")
+    sub.add_parser("doctor"); sub.add_parser("backup")
     p = sub.add_parser("feedback"); p.add_argument("file", type=Path)
     p = sub.add_parser("standalone"); p.add_argument("out", type=Path); p.add_argument("--fragment", action="store_true")
     p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
@@ -111,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
         r = audit.run(top=a.top)
         print(json.dumps(r, indent=1, default=str) if a.json else audit.format_report(r))
         return 0
+    elif a.cmd == "backup":
+        from .backup import run
+        print("backup written:", run())
     elif a.cmd == "doctor":
         from .doctor import run
         return run()

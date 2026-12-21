@@ -1,5 +1,5 @@
 {
-  "_comment": "How Add to Plex ranks releases. Higher total wins. Copy to data/state/release_prefs.json to customise without touching the repo. Group names are matched case-insensitively against the release group (the part after the last '-'). File size is never scored: a remux always wins; without one, the best quality from the most reputable group and tracker wins. Size only matters for the per-film cap.",
+  "_comment": "How Add to Plex ranks releases. Higher total wins. Copy to data/state/release_prefs.json to customise without touching the repo. Group names are matched case-insensitively against the release group (the part after the last '-'). File size is never scored: a remux always wins; without one, the best quality from the most reputable group wins, wherever it comes from. Size only matters for the per-film cap.",
   "resolution": {
     "2160": 40,
     "1080": 30,
@@ -175,10 +175,6 @@
   },
   "seeders_weight": 1.5,
   "cached_bonus": 5,
-  "private_bonus": 10,
-  "tracker_points": {
-    "torrentleech": 25
-  },
   "reject_words": [
     "sample",
     "trailer",

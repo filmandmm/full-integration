@@ -174,13 +174,14 @@ def test_plex_lookup_takes_the_year_as_text(monkeypatch):
     assert p.find("1", None, None, "Film", "2010") is None
 
 
-def test_torrentleech_copies_go_first_within_a_quality():
+def test_where_a_copy_comes_from_earns_nothing():
+    """2026-12-21: "it doesnt matter if fewer come from torrentleech ... i want the highest quality always"."""
     from cinema.acquire import release
     n = "Film.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-{}"
     r = release.rank([{"title": n.format("FLUX"), "size": 13 * GB, "seeders": 900, "source": "Torrentio"},
                       {"title": n.format("BYNDR"), "size": 13 * GB, "seeders": 300, "source": "Prowlarr · TorrentLeech", "tracker": "TorrentLeech"},
                       {"title": "Film.2026.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 30 * GB, "seeders": 5, "source": "Knaben"}])
-    assert [c["group"] for c in r] == ["FraMeSToR", "BYNDR", "FLUX"]      # a remux still beats any web copy
+    assert [c["group"] for c in r] == ["FraMeSToR", "FLUX", "BYNDR"]      # a remux still beats any web copy
 
 
 def test_hdr_always_beats_a_copy_without_it():

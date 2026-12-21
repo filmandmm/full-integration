@@ -1,7 +1,8 @@
 """One SQLite database (WAL mode) for the app's live state: ``data/state/cinema.db``.
 
 Tables: ``jobs`` (Add to Plex queue), ``autopilot_settings`` + ``autopilot_history``, ``watching`` (what Plex was
-last seen playing), ``plex_incidents`` (Plex health log) and ``torrents`` (seeding obligations on TorBox).
+last seen playing), ``plex_incidents`` (Plex health log), ``torrents`` (seeding obligations on TorBox) and ``shown``
+(every film each list put in front of you, with the rating expected: see cinema/shown.py).
 
 Why SQLite: the JSON files were rewritten whole on every progress tick, and a blue screen once left one full of
 blanks. A WAL database commits each change atomically, survives a crash mid-write, and lets the server read while a
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS torrents (
     key TEXT PRIMARY KEY, job_id TEXT, tmdb INTEGER, torbox_id TEXT, hash TEXT, name TEXT, tracker TEXT,
     private INTEGER NOT NULL DEFAULT 0, added_at REAL, finished_at REAL, required_seed_hours REAL NOT NULL DEFAULT 0,
     freed_at REAL, freed_why TEXT);
+CREATE TABLE IF NOT EXISTS shown (
+    day TEXT NOT NULL, tmdb INTEGER NOT NULL, list TEXT NOT NULL, pos INTEGER, mu REAL, avg REAL, t REAL,
+    PRIMARY KEY (day, tmdb, list)) WITHOUT ROWID;
 """
 
 

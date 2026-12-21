@@ -23,9 +23,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from .config import PATHS
+
+
+def _validation_old(days: float = 30) -> bool:
+    try:
+        return time.time() - (PATHS.out / "validation.json").stat().st_mtime > days * 86400
+    except OSError:
+        return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -79,7 +87,8 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 print(f"{datetime.now():%Y-%m-%d %H:%M} {n_new} new Letterboxd entries; retraining")
             enrich.run(expand=(a.cmd == "full"))
-            pipeline.run(validate_model=(a.cmd == "full"))
+            # the nightly run repeats the full accuracy test (and the choices made from it) once a month
+            pipeline.run(validate_model=(a.cmd == "full" or (a.cmd == "nightly" and _validation_old())))
     elif a.cmd == "serve":
         from .server import serve
         serve(a.host, a.port)

@@ -160,35 +160,44 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._auth():
                 return self._json(401, {"error": "token required"})
             try:
-                from . import nextup
-                return self._json(200, nextup.report(force=bool(parse_qs(u.query).get("refresh")), owned_only=owned))
+                from . import nextup, shown
+                r = nextup.report(force=bool(parse_qs(u.query).get("refresh")), owned_only=owned)
+                shown.page("next", r, owned)
+                return self._json(200, r)
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path in ("/api/genres", "/api/genre"):
             if not self._auth():
                 return self._json(401, {"error": "token required"})
-            from . import genres
+            from . import genres, shown
             try:
                 if u.path == "/api/genres":
                     return self._json(200, genres.summary())
-                return self._json(200, genres.one((parse_qs(u.query).get("g") or [""])[0], owned_only=owned))
+                r = genres.one((parse_qs(u.query).get("g") or [""])[0], owned_only=owned)
+                shown.page("genre", r, owned)
+                return self._json(200, r)
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path.startswith("/api/discover"):
             if not self._auth():
                 return self._json(401, {"error": "token required"})
-            from . import explore
+            from . import explore, shown
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             try:
                 if u.path == "/api/discover":
-                    return self._json(200, explore.lanes(q.get("seed", ""), owned_only=owned))
+                    r = explore.lanes(q.get("seed", ""), owned_only=owned)
+                    shown.page("discover", r, owned)
+                    return self._json(200, r)
                 if u.path == "/api/discover/rewatch":
                     return self._json(200, explore.rewatch_page(q.get("seed", "")))
                 if u.path == "/api/discover/find":
-                    return self._json(200, explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q},
-                                                        owned_only=owned))
+                    r = explore.find(**{k: q[k] for k in ("mood", "length", "era", "colour", "genre", "seed") if k in q}, owned_only=owned)
+                    shown.page("find", r, owned)
+                    return self._json(200, r)
                 if u.path == "/api/discover/surprise":
-                    return self._json(200, explore.surprise(q.get("seed", "")))
+                    r = explore.surprise(q.get("seed", ""))
+                    shown.page("find", r)
+                    return self._json(200, r)
                 if u.path == "/api/discover/duel":
                     return self._json(200, explore.duel(q.get("seed", "")))
             except Exception as e:

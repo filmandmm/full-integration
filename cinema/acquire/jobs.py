@@ -382,16 +382,10 @@ def _runner(job_id: str) -> None:
 
 
 # ------------------------------------------------------------------ the pipeline
-_CAT: dict = {}
-_CAT_LOCK = threading.Lock()
-
-
 def _catalog() -> dict:
-    with _CAT_LOCK:            # 20 films starting together each loaded it, which ran the app out of memory
-        if not _CAT:
-            from ..catalog import load_catalog
-            _CAT.update(load_catalog())
-    return _CAT
+    """The recommender's copy, so the app holds the catalogue in memory once."""
+    from ..nextup import _cat
+    return _cat()
 
 
 def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:

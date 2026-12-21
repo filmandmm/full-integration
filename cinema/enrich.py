@@ -76,6 +76,15 @@ def run(expand: bool = True, log=print) -> dict:
             cands |= {("movie", int(k[1:])) for k in pantheon.fetch_films(pantheon.resolve(log=log), log=log)}
         (PATHS.state / "candidates.json").write_text(json.dumps(sorted(cat_key(m, i) for m, i in cands)), encoding="utf-8")
 
+    # new films, tonight's votes, and details that have gone stale. Never blocks a retrain.
+    from . import fresh
+    try:
+        updated = fresh.update(api, cat, log=log)
+        save_catalog(cat)
+    except Exception as e:
+        log(f"catalogue update skipped: {e}")
+        updated = {"error": str(e)[:200]}
+
     # keep the recommendation graph current for every film we might score (cached edges are reused)
     from . import graph
     from .config import SETTINGS
@@ -86,7 +95,7 @@ def run(expand: bool = True, log=print) -> dict:
         "titles": len(titles), "matched": int(matches["tmdb_id"].notna().sum()),
         "conf_lt_0.8": int((matches["confidence"] < 0.8).sum()),
         "methods": matches["method"].value_counts().to_dict(), "rss_accuracy": acc,
-        "catalog": len(cat), "graph_nodes": len(g), "tmdb_calls": api.calls, "seconds": round(time.time() - t0),
+        "catalog": len(cat), "updated": updated, "graph_nodes": len(g), "tmdb_calls": api.calls, "seconds": round(time.time() - t0),
     }
     (PATHS.out / "enrich_stats.json").write_text(json.dumps(stats, indent=1, default=str), encoding="utf-8")
     return stats

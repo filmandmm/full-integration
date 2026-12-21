@@ -86,8 +86,8 @@ class TMDB:
         return data
 
     # ---- endpoints -------------------------------------------------------------------
-    def movie(self, mid: int) -> dict | None:
-        return self.get(f"/movie/{mid}", append_to_response="credits,keywords,release_dates")
+    def movie(self, mid: int, max_age_days: float | None = None) -> dict | None:
+        return self.get(f"/movie/{mid}", max_age_days=max_age_days, append_to_response="credits,keywords,release_dates")
 
     def tv(self, tid: int) -> dict | None:
         return self.get(f"/tv/{tid}", append_to_response="aggregate_credits,keywords")
@@ -112,8 +112,8 @@ class TMDB:
     def similar(self, mid: int) -> list[dict]:
         return (self.get(f"/movie/{mid}/similar", page=1) or {}).get("results", [])
 
-    def discover(self, **params) -> list[dict]:
-        d = self.get("/discover/movie", max_age_days=30, **params) or {}
+    def discover(self, max_age_days: float = 30, **params) -> list[dict]:
+        d = self.get("/discover/movie", max_age_days=max_age_days, **params) or {}
         return d.get("results", [])
 
     def search_person(self, name: str) -> list[dict]:

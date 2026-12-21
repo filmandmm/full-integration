@@ -24,6 +24,7 @@ from .features import FeatureSpace, block_slices, list_tiebreak_offsets, years_s
 from .models import Engine, GroupRidge, ShrunkGroupMean, causal_mean, clip, days, knn_predict, recency_weights
 
 HALF_LIFE_CANDIDATES = (None, 1095, 730, 365)
+HALF_LIFE_MARGIN = 0.002
 FEATURE_OPTS: dict = {}        # extra FeatureSpace options
 ENGINE_OPTS: dict = {}         # extra Engine options (set by the pipeline / experiments)
 GRAPH: dict | None = None      # set by the pipeline (TMDB rec graph); None disables the graph block
@@ -164,34 +165,41 @@ def run_fold(f: Fold, tune: bool = True, ablate: bool = False, seed: int = 7, ha
     return res
 
 
+def _inner_windows(d: np.ndarray, idx: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Three forward-in-time (train, test) pairs inside ``idx``. One split alone moves by about 0.01 from luck, more than
+    the differences being judged, so choices are made on the average of these."""
+    qs = np.r_[np.quantile(d[idx], [0.7, 0.8, 0.9]), d[idx].max() + 1]
+    pairs = [(idx[d[idx] < a], idx[(d[idx] >= a) & (d[idx] < b)]) for a, b in zip(qs[:-1], qs[1:])]
+    return [(a, b) for a, b in pairs if len(a) and len(b)]
+
+
 def select_half_life(films, y, d, th, E, idx, off=None, seed=7, log=print) -> tuple:
-    """Pick the recency half-life with an inner temporal split of the given (training) indices only:
-    fit on their first 80% by date, score on their last 20%. The outer test set is never touched."""
+    """Pick the recency half-life with inner temporal splits of the given (training) indices only: fit on the past, score
+    on what came next, averaged over three windows. The outer test set is never touched. Recent ratings only count for
+    more when that helps by more than noise (HALF_LIFE_MARGIN); otherwise every rating counts the same."""
     idx = np.asarray(idx)
-    cut = np.quantile(d[idx], 0.8)
-    a, b = idx[d[idx] < cut], idx[d[idx] >= cut]
+    wins = _inner_windows(d, idx)
     scores = {}
     for hl in HALF_LIFE_CANDIDATES:
-        r = run_fold(make_fold(films, y, d, th, E, a, b, off), tune=True, seed=seed, half_life=hl)
-        scores[str(hl)] = r["metrics"]["E ensemble (M1+M2+kNN)"]["mae"]
+        scores[str(hl)] = float(np.mean([run_fold(make_fold(films, y, d, th, E, a, b, off), tune=True, seed=seed, half_life=hl)
+                                         ["metrics"]["E ensemble (M1+M2+kNN)"]["mae"] for a, b in wins]))
         log(f"  inner temporal check: half-life {hl} -> MAE {scores[str(hl)]:.4f}")
-    best = min(HALF_LIFE_CANDIDATES, key=lambda hl: scores[str(hl)])
+    best = min(HALF_LIFE_CANDIDATES, key=lambda hl: scores[str(hl)] + (HALF_LIFE_MARGIN if hl else 0))
     return best, scores
 
 
 def inner_gate(name: str, films, y, d, th, E, idx, opts_on: dict, off=None, seed=7, log=print) -> dict:
-    """Decide whether an optional feature source helps, using only an inner temporal split of `idx`
-    (first 80% by date vs last 20%). Returns {'use': bool, 'mae_on', 'mae_off'}."""
+    """Decide whether an optional feature source helps, using only inner temporal splits of `idx`
+    (three forward windows, averaged). Returns {'use': bool, 'mae_on', 'mae_off'}."""
     global FEATURE_OPTS
     idx = np.asarray(idx)
-    cut = np.quantile(d[idx], 0.8)
-    a, b = idx[d[idx] < cut], idx[d[idx] >= cut]
+    wins = _inner_windows(d, idx)
     saved = dict(FEATURE_OPTS)
     res = {}
     for label, opts in (("off", saved), ("on", {**saved, **opts_on})):
         FEATURE_OPTS = opts
-        r = run_fold(make_fold(films, y, d, th, E, a, b, off), tune=True, seed=seed)
-        res[label] = r["metrics"]["E ensemble (M1+M2+kNN)"]["mae"]
+        res[label] = float(np.mean([run_fold(make_fold(films, y, d, th, E, a, b, off), tune=True, seed=seed)
+                                    ["metrics"]["E ensemble (M1+M2+kNN)"]["mae"] for a, b in wins]))
     FEATURE_OPTS = saved
     use = res["on"] < res["off"] - 0.002
     log(f"  inner check {name}: off {res['off']:.4f} / on {res['on']:.4f} -> {'use' if use else 'skip'}")

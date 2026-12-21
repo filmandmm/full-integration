@@ -11,6 +11,7 @@ that release), the release name, then the most-downloaded subtitle; hearing-impa
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import struct
@@ -19,6 +20,8 @@ from pathlib import Path
 
 from .http import request
 from .settings import AcquireSettings
+
+LOG = logging.getLogger(__name__)
 
 API = "https://api.opensubtitles.com/api/v1"
 UA = "cinema-intelligence v0.2"
@@ -48,8 +51,8 @@ def original_language(tmdb_id: int) -> str | None:
         lang = (_catalog().get(f"m{tmdb_id}") or {}).get("lang")
         if lang:
             return lang
-    except Exception:
-        pass
+    except Exception as e:
+        LOG.debug("catalog language lookup for %s failed: %s", tmdb_id, e)
     try:
         from ..tmdb import TMDB
         return (TMDB().get(f"/movie/{tmdb_id}") or {}).get("original_language")
@@ -77,8 +80,8 @@ class OpenSubtitles:
                     self.h["Authorization"] = f"Bearer {r['token']}"
                     if r.get("base_url"):
                         self.base = f"https://{r['base_url']}/api/v1"
-            except Exception:
-                pass   # anonymous still works, with a lower daily limit
+            except Exception as e:   # anonymous still works, with a lower daily limit
+                LOG.warning("OpenSubtitles login failed, searching anonymously (lower daily limit): %s", e)
 
     def search(self, imdb: str | None, tmdb: int | None, mhash: str | None) -> list[dict]:
         p = {"languages": "en", "type": "movie", "order_by": "download_count"}

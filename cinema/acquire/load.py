@@ -3,6 +3,7 @@
 more lanes only means more films on their way side by side."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -11,6 +12,7 @@ CPU, FREE_GB, DISK_MS = 85, 1.2, 250       # processor %, memory left, average w
 EVERY, CALM = 15, 5 * 60
 _S = {"lanes": MAX, "why": "", "ok_since": 0.0, "thread": None, "disk": None}
 _LOCK = threading.Lock()
+LOG = logging.getLogger(__name__)
 
 
 def measure() -> dict:
@@ -44,8 +46,11 @@ def _loop() -> None:
     while True:
         try:
             step(measure())
-        except Exception:
-            pass
+            _S["err"] = ""
+        except Exception as e:             # said once per new problem, not every 15 s; copies keep their lanes
+            if str(e) != _S.get("err"):
+                _S["err"] = str(e)
+                LOG.warning("PC load check failed (copy lanes stay at %s): %s", _S["lanes"], e)
         time.sleep(EVERY)
 
 

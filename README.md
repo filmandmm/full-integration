@@ -107,7 +107,7 @@ cache (`catalog/films.json.gz`) are committed.
 2. In GitHub Desktop: *Clone repository* → `filmandmm/cinema-intelligence-learning`, then switch to the
    branch `claude/cinematic-intelligence-system-ljlqdi`.
 3. Double-click `scripts\windows-setup.bat` and paste your TMDB key into the `.env` that opens.
-4. In a terminal in the repo folder: `py -m cinema import "C:\path\to\letterboxd-export.zip"`
+4. In a terminal in the repo folder: `python -m cinema import "C:\path\to\letterboxd-export.zip"`
 5. Double-click `scripts\windows-full.bat` (first run 30–90 min).
 6. Double-click `scripts\windows-serve.bat` and open <http://127.0.0.1:8765>.
 7. Optional: `scripts\windows-schedule.bat` retrains nightly and starts the server at logon.

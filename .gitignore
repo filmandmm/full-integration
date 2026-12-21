@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 .pytest_tmp/
 cinema_intelligence.egg-info/
+# the made-up sample viewer (scripts/make_sample.py) is test data, not anyone's personal data
+!tests/sample/data/
+!tests/sample/web/data/

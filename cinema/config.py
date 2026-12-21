@@ -20,19 +20,24 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
+# CINEMA_HOME points the personal files (data/ and the app bundle) at another folder, e.g. the made-up sample
+# under tests/sample, so a fresh clone can run every page without anyone's real data. Code, web/ and the shared
+# catalog/ stay in the repository. Unset (the normal case) changes nothing.
+HOME = Path(os.environ["CINEMA_HOME"]).resolve() if os.environ.get("CINEMA_HOME") else ROOT
+
 
 @dataclass(frozen=True)
 class Paths:
     root: Path = ROOT
-    data: Path = ROOT / "data"
-    raw: Path = ROOT / "data" / "raw"
-    export: Path = ROOT / "data" / "raw" / "export"
-    cache: Path = ROOT / "data" / "cache"
-    state: Path = ROOT / "data" / "state"          # personal, persistent (ledger, feedback, rss)
-    out: Path = ROOT / "data" / "out"              # model outputs / reports
+    data: Path = HOME / "data"
+    raw: Path = HOME / "data" / "raw"
+    export: Path = HOME / "data" / "raw" / "export"
+    cache: Path = HOME / "data" / "cache"
+    state: Path = HOME / "data" / "state"          # personal, persistent (ledger, feedback, rss)
+    out: Path = HOME / "data" / "out"              # model outputs / reports
     catalog: Path = ROOT / "catalog"               # non-personal TMDB/Wikidata metadata (committed)
     web: Path = ROOT / "web"
-    bundle: Path = ROOT / "web" / "data" / "bundle.json"   # personal; git-ignored
+    bundle: Path = HOME / "web" / "data" / "bundle.json"   # personal; git-ignored
 
     def ensure(self) -> "Paths":
         for p in (self.data, self.raw, self.cache, self.state, self.out, self.catalog, self.bundle.parent):

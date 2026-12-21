@@ -31,6 +31,7 @@ import json
 import re
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 
 import numpy as np
@@ -39,8 +40,9 @@ from .config import PATHS
 from .io_utils import write_json_atomic
 
 STATE = PATHS.state / "last_watch.json"
-_C = {"bundle_t": None, "emb": None, "rss": None, "rss_t": 0.0, "cat": None}
+_C = {"bundle_t": None, "emb": None, "rss": None, "rss_t": 0.0, "cat": None, "cat_t": None, "cat_look": 0.0}
 _LOCK = threading.Lock()
+_CAT_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------------------------------ data
@@ -71,9 +73,24 @@ def _embeddings():
 
 
 def _cat() -> dict:
-    if _C["cat"] is None:
-        from .catalog import load_catalog
-        _C["cat"] = load_catalog()
+    """The film catalogue, read again after a retrain has rewritten it (looked at once a minute)."""
+    if _C["cat"] is not None and time.time() - _C["cat_look"] < 60:
+        return _C["cat"]
+    with _CAT_LOCK:            # 20 films starting together each loaded it, which ran the app out of memory
+        if _C["cat"] is not None and time.time() - _C["cat_look"] < 60:
+            return _C["cat"]
+        from .catalog import CATALOG_FILE, load_catalog
+        try:
+            t = CATALOG_FILE.stat().st_mtime
+        except OSError:
+            t = None
+        if _C["cat"] is None or (t is not None and t != _C["cat_t"]):
+            try:
+                _C["cat"], _C["cat_t"] = load_catalog(), t
+            except (OSError, ValueError, EOFError):        # keep the copy in memory and look again in a minute
+                if _C["cat"] is None:
+                    raise
+        _C["cat_look"] = time.time()
     return _C["cat"]
 
 
@@ -699,9 +716,19 @@ _JUNK = re.compile(r"royal rumble|wrestlemania|summerslam|survivor series|\bwwe\
 SERIAL_KW = {"serial", "film serial", "movie serial", "cliffhanger", "chapter play", "chapterplay"}
 
 
+def _age_days(c: dict) -> float:
+    try:
+        return (datetime.now() - datetime.strptime(str(c.get("release_date") or "")[:10], "%Y-%m-%d")).days
+    except ValueError:
+        return 9999
+
+
 def findable(c: dict, floor: int = 150) -> bool:
     """Can you realistically find and want this: enough of an audience (TMDB votes track Letterboxd and torrent
-    availability closely) and not a 1930s-50s cliffhanger serial cut into a feature."""
+    availability closely) and not a 1930s-50s cliffhanger serial cut into a feature. Votes take time to come in, so a
+    film needs 40% of them in its first six months and 70% until it's a year and a half old."""
+    age = _age_days(c)
+    floor = floor * (0.4 if age < 183 else 0.7 if age < 548 else 1)
     kw = {str(k).lower() for k in _lit(c.get("keywords"), [])}
     if kw & SERIAL_KW:
         return False
@@ -769,7 +796,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None, owned_only: bool = F
     day = time.strftime("%Y%m%d")
     zc = zc - np.array([0.14 * min(len([k for k in shown.get(str(i), []) if k != str(last["id"])]), 5)
                         + (0.12 if int(i) in lib else 0.0)
-                        + 0.10 * ((hash((day, int(i))) % 1000) / 1000 - 0.5) for i in P["ids"]])
+                        + 0.10 * ((zlib.crc32(f"{day}:{int(i)}".encode()) % 1000) / 1000 - 0.5) for i in P["ids"]])
     X = details(last["id"])
     pids = [int(i) for i in P["ids"]]
     K = np.nan_to_num(_registers(), nan=0.0)
@@ -934,6 +961,9 @@ def picks(last: dict, n: int = 10, lang: str | None = None, owned_only: bool = F
     order = ORDER[mode]
     if rut_state()["rut"] and mode not in ("loved", "liked"):   # rough patch: lead with the clear change of pace, keep close matches last
         order = ["flip", "inspired", "similar"]
+    elif mode in ("loved", "liked", "unrated"):
+        from . import shown as shown_mod
+        order = shown_mod.best_first(order)
     items = [x for tier in order for x in out[tier]]
     if not owned_only:
         _shown_add(last["id"], [x["id"] for x in items])

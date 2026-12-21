@@ -137,8 +137,8 @@ non-commercial use and may not be redistributed, so it is never committed.
 ## Keeping it learning
 
 - **Automatic:** schedule `python -m cinema nightly` (cron / systemd timer / Task Scheduler). It pulls your
-  latest diary entries from the Letterboxd RSS feed, fetches metadata for any new films, retrains, scores
-  the ledger and rebuilds the app data. Example cron line: `17 4 * * * cd ~/cinema-intelligence-learning && python3 -m cinema nightly`
+  latest diary entries from the Letterboxd RSS feed, brings in new releases and refreshes votes and
+  details (`cinema/fresh.py`), retrains, scores the ledger and the lists you use, and rebuilds the app data. Example cron line: `17 4 * * * cd ~/cinema-intelligence-learning && python3 -m cinema nightly`
 - **From the phone:** ratings, *not interested* (with a reason), *already seen* and *want* are saved on the
   phone and sent to your server. Ratings also update nearby predictions instantly on the phone.
   *Lab → Sync & retrain* triggers a retrain from the phone.

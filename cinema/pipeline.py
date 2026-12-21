@@ -324,6 +324,14 @@ def run(validate_model: bool = True, log=print) -> dict:
     b_now = float(causal_mean(d, y, np.array([days(np.array([np.datetime64(today)]))[0]]))[0])
     feed = recommend(eng, fs, cols, X, E, y, films, pool, b_now, crowd_model, boot, hyps, wl_ids, curated_ids, version, log)
     outcomes = ledger_outcomes(films_df)
+    from . import shown as shown_mod
+    try:                                   # how each list you actually use has done, from what you rated afterwards
+        lists_an = shown_mod.outcomes(films_df)
+        shown_mod.save(lists_an)
+        log(f"picks the app showed and you rated: {(lists_an.get('all') or {}).get('rated', 0)}")
+    except Exception as e:
+        log(f"list scores skipped: {e}")
+        lists_an = {"lists": []}
 
     # recent watches: forecasts made from what you'd seen before each film, explanations, what's next
     from . import recent as recent_mod
@@ -493,7 +501,7 @@ def run(validate_model: bool = True, log=print) -> dict:
         "validation": report, "fingerprint": fp, "lenses": lens, "people": people,
         "drift": drift, "negative": neg, "ambition": amb, "reviews": rev, "hypotheses": hyps,
         "feed": {k: feed[k] for k in ("best", "safe", "discovery", "experiments", "your_watchlist", "auto_watchlist")},
-        "films": referenced, "rated": rated_out, "ledger": outcomes, "device": device, "recent": recent_an,
+        "films": referenced, "rated": rated_out, "ledger": outcomes, "shown": lists_an, "device": device, "recent": recent_an,
         "classics": classics_an, "profile": profile_an, "traits": traits_an, "pantheon": pantheon_an,
         "favorites": favorites_an,
         "match_review": [{"t": r.name, "y": r.year, "r": None if pd.isna(r.rating) else float(r.rating),

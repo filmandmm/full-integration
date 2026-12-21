@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 import pandas as pd
 
@@ -176,14 +177,14 @@ def expand_candidates(api: TMDB, films: pd.DataFrame, cat: dict, workers: int = 
     # the big non-English film industries, so well-known studio, action, thriller and comedy films can enter the pool.
     G = {"action": 28, "thriller": 53, "crime": 80, "scifi": 878, "horror": 27, "comedy": 35, "adventure": 12, "mystery": 9648, "war": 10752}
     jobs = [dict(with_genres=g, sort_by="vote_count.desc", page=p, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"})
-            for g in list(G.values()) + [10749] for y in range(1960, 2030, 5) for p in (1, 2, 3)]
+            for g in list(G.values()) + [10749] for y in range(1960, date.today().year + 1, 5) for p in (1, 2, 3)]
     # bulk sweep (5x database): every year's most-watched films, deep, so the pool covers the whole of film history
     # that has a following (40+ votes), not only what your history points at; filters still apply downstream
     jobs += [dict(sort_by="vote_count.desc", page=p, **{"primary_release_year": y, "vote_count.gte": 8})
-             for y in range(1915, 2027) for p in range(1, (250 if y >= 1990 else 100 if y >= 1960 else 50) + 1)]
+             for y in range(1915, date.today().year + 1) for p in range(1, (250 if y >= 1990 else 100 if y >= 1960 else 50) + 1)]
     # go deeper for the genre-driven heart of your taste (action, thriller, sci-fi): mid-budget films live on pages 4-8
     jobs += [dict(with_genres=g, **{"primary_release_date.gte": f"{y}-01-01", "primary_release_date.lte": f"{y + 4}-12-31"},
-                  sort_by="vote_count.desc", page=p) for g in (28, 53, 878) for y in range(1975, 2030, 5) for p in (4, 5, 6, 7, 8)]
+                  sort_by="vote_count.desc", page=p) for g in (28, 53, 878) for y in range(1975, date.today().year + 1, 5) for p in (4, 5, 6, 7, 8)]
     # blind spots named in your directive: Black cinema, working-class stories, hip-hop and music, sports, heists
     kws = []
     for q in ("african american", "hood film", "blaxploitation", "working class", "hip-hop", "musician", "boxing",

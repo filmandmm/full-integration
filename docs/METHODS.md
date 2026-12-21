@@ -87,7 +87,7 @@ viewing dates), test on the next window, and average.
 | IMDb ratings, added or replacing TMDB's | 0.690 → 0.691 / 0.691 | off |
 | Time-varying taste (genre/concept × date) | 0.690 → 0.697 | off |
 | Bigger/smaller boosting, kNN k = 60 | within ±0.001 | unchanged |
-| Recency-weighted training | not chosen by the nested check | off |
+| Recency-weighted training | chosen by a nested check averaged over three windows, and only when it gains more than 0.002 | per run |
 | **Forward-chained interval calibration** | rolling coverage of 80% ranges 74.7% → 78.2%, error unchanged | **on** |
 | **List tie-breaks recomputed per fold** (closes a small leak) | rolling 0.7486 → 0.7472 | **on** |
 
@@ -116,6 +116,13 @@ their held-out error is reported per label.
 4. **Ablations**: each lens removed in turn, and each lens alone (plus drift).
 5. **Live ledger**: every surfaced recommendation is frozen with its baselines *before* you watch it,
    then scored when the rating arrives. This is the only fully out-of-sample measure.
+
+6. **List scores**: Next, Discover, Genres and autopilot rank with rules set by hand on top of the model. Every film
+   they put in front of you is written down with its forecast (`cinema/shown.py`), and each retrain scores every list
+   with the ratings you gave afterwards, next to the films you found yourself. A Next row moves ahead of another only
+   when both have 8 rated films and it is clearly better (0.25★ after shrinking).
+
+The nightly run repeats the full test once a month.
 
 Disclosed leakage: TMDB crowd ratings are current values and can include votes cast after your viewing.
 

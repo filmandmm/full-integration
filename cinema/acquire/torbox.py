@@ -40,8 +40,9 @@ class TorBox:
         if magnet:
             fields["magnet"] = magnet
         body, ct = multipart(fields, {"file": ("release.torrent", torrent)} if torrent else None)
+        # never sent twice by itself: a lost answer may hide an accepted torrent (jobs._add_to_torbox looks it up)
         return self._ok(request("POST", f"{BASE}/torrents/createtorrent", headers={**self.h, "Content-Type": ct},
-                                data=body, timeout=120))
+                                data=body, timeout=120, retries=0))
 
     def info(self, torrent_id: int) -> dict:
         d = self._ok(request("GET", f"{BASE}/torrents/mylist", params={"id": torrent_id, "bypass_cache": "true"},

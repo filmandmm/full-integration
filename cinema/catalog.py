@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 
 from .config import PATHS, SETTINGS
+from .io_utils import write_gzip_atomic
 from .tmdb import TMDB, match_title
 
 CREW_JOBS = {
@@ -94,8 +95,9 @@ def load_catalog() -> dict[str, dict]:
 
 
 def save_catalog(cat: dict[str, dict]) -> None:
-    with gzip.open(CATALOG_FILE, "wt", encoding="utf-8") as f:
-        json.dump(cat, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    """Written whole beside the old file, then swapped in: a crash mid-write used to leave a broken catalogue."""
+    blob = json.dumps(cat, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    write_gzip_atomic(CATALOG_FILE, blob)
 
 
 def cat_key(media: str, tid: int) -> str:

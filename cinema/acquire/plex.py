@@ -50,6 +50,10 @@ class Plex:
             if want & {g.get("id") for g in m.get("Guid", [])}:
                 return {"title": m.get("title"), "year": m.get("year"), "key": m.get("ratingKey")}
         for m in items:
+            # an item Plex has matched to another film's TMDB/IMDb id is that film, whatever its title: only an
+            # unmatched item (no such ids) can be this film by title and year alone
+            if want and any(str(g.get("id") or "").startswith(("tmdb://", "imdb://")) for g in m.get("Guid", [])):
+                continue
             if (m.get("title") or "").lower() == (title or "").lower() and (not year or abs((m.get("year") or 0) - year) <= 1):
                 return {"title": m.get("title"), "year": m.get("year"), "key": m.get("ratingKey")}
         return None

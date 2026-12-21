@@ -246,10 +246,13 @@
       if (r.ok) {
         const d = await r.json(); S.plex.cfg = d.config;
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
-        const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = d.jobs;
-        const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
+        // a status answer that left before a live update arrived must not put the older state back
+        const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
+        const jobs = d.jobs.map(fresher);
+        const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
+        const sig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
-        const n = d.jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
+        const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
     } catch { /* PC unreachable: try again later */ }
     const active = [...S.plex.by.values()].some((j) => PLEX_ACTIVE.has(j.status));

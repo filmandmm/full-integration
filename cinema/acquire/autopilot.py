@@ -463,8 +463,9 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     try:
         from .. import nextup
         skip |= nextup._seen()               # never fetch something you've already watched, even after you delete it
-    except Exception:
-        pass
+    except Exception as e:                   # unknown = maybe seen: fetch nothing this round rather than a film you've seen
+        LOG.warning("autopilot: couldn't read the films you've seen (%s); adding nothing this round", e)
+        return []
     src = _pages() or _pool()
     cands = [f for f in src if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
@@ -476,8 +477,9 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
         blocked = set(T["blocked"])
         cands = [{**f, "mu": f["mu"] + (0 if f.get("ready") else T["adj"].get(f["id"], [0.0])[0]), "rules": T["adj"].get(f["id"], [0, []])[1]}
                  for f in cands if f["id"] not in blocked]
-    except Exception:
-        pass
+    except Exception as e:                   # your Profile rules block films: without them, add nothing rather than guess
+        LOG.warning("autopilot: couldn't apply your Profile rules (%s); adding nothing this round", e)
+        return []
     cands = [f for f in cands if f.get("ready") or f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
     cands.sort(key=lambda f: -f.get("page", f["mu"]))
     if not cands:

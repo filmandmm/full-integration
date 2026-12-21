@@ -306,13 +306,20 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(401, {"error": "token required"})
         if not self._same_origin():      # every POST changes something: refuse other websites' requests outright
             return self._json(403, {"error": "cross-site request refused"})
-        n = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad Content-Length"})
+        if n < 0:
+            return self._json(400, {"error": "bad Content-Length"})
         if n > 1_000_000:
             return self._json(413, {"error": "too large"})
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
-        except json.JSONDecodeError:
+        except ValueError:                  # not JSON, or not UTF-8
             return self._json(400, {"error": "bad json"})
+        if not isinstance(body, dict):      # every endpoint reads named fields: a list or a number used to crash it
+            return self._json(400, {"error": "the body must be a JSON object"})
         if self.path == "/api/feedback":
             evs = body.get("events", [])
             return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
@@ -392,13 +399,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, jobs.reveal(str(body.get("id") or "")))
         if self.path == "/api/plex/retry":
             from .acquire import jobs
-            j = jobs.get(str(body.get("id") or ""))
-            if not j:
+            # a failed film carries on as the same job; anything else is the same request again, keeping the
+            # release you picked, the size cap, who asked and why
+            n = jobs.retry(str(body.get("id") or ""))
+            if not n:
                 return self._json(404, {"error": "no such job"})
-            # a retry is the same request again: keep the release you picked, the size cap, who asked and why
-            n = jobs.submit(j["tmdb"], j.get("title", ""), j.get("year"), pick_hash=j.get("pick"),
-                            max_gb=j.get("max_gb"), origin=j.get("origin") or "button", why=j.get("why") or "",
-                            upgrade=j.get("upgrade"), compact=bool(j.get("compact")))
             return self._json(202, {k: v for k, v in n.items() if k != "candidates"})
         if self.path == "/api/plex/cancel":
             from .acquire import jobs

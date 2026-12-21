@@ -478,9 +478,10 @@ def test_retry_keeps_the_original_requests_choices(srv, monkeypatch):
     monkeypatch.delenv("CINEMA_TOKEN", raising=False)
     from cinema.acquire import jobs
     old = {"id": "o", "tmdb": 9, "title": "Film", "year": 1990, "pick": "abc", "max_gb": 35.0, "origin": "autopilot",
-           "why": "variety", "compact": True, "upgrade": None, "status": "failed"}
+           "why": "variety", "compact": True, "upgrade": None, "status": "cancelled"}     # (a failed one carries on in place)
     got = {}
-    monkeypatch.setattr(jobs, "get", lambda i: old if i == "o" else None)
+    monkeypatch.setattr(jobs, "_JOBS", {"o": old})
+    monkeypatch.setattr(jobs, "_load", lambda: None)
     monkeypatch.setattr(jobs, "submit", lambda *a, **k: got.update(a=a, k=k) or {"id": "n", "status": "queued"})
     code, _ = _call(url, "/api/plex/retry", '{"id": "o"}', {"Content-Type": "application/json"})
     assert code == 202

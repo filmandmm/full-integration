@@ -46,6 +46,14 @@ def _write_bytes_atomic(path: Path, blob: bytes) -> None:
         raise
 
 
+def write_gzip_atomic(path: str | os.PathLike, raw: bytes) -> None:
+    """Gzip ``raw`` into ``path`` atomically: a reader sees the old file or the new one, never half of it."""
+    import gzip
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _write_bytes_atomic(p, gzip.compress(raw, compresslevel=9, mtime=0))
+
+
 def write_json_atomic(path: str | os.PathLike, data, indent=None, ensure_ascii: bool = False, separators=None,
                       allow_nan: bool = True, backup: bool = False, default=None) -> None:
     """Write ``data`` as JSON to ``path`` atomically (temp file + fsync + os.replace).

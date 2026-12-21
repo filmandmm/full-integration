@@ -267,7 +267,7 @@ def resume_unfinished() -> int:
     """Called at server start: continue jobs that were running when the server stopped."""
     with _LOCK:
         _load()
-        todo = [j["id"] for j in _JOBS.values() if j["status"] in ACTIVE]
+        todo = sorted((j["id"] for j in _JOBS.values() if j["status"] in ACTIVE), key=_pending_key)
     for jid in todo:
         start(jid)
     return len(todo)
@@ -283,8 +283,12 @@ _PENDING: list[str] = []                        # job ids waiting for a runner
 
 
 def _pending_key(job_id: str) -> tuple:
+    """Films you rushed, then the ones closest to done. By age alone, films that only wait for a TorBox place took
+    every runner after a restart, and films TorBox had already finished stopped copying."""
     j = _JOBS.get(job_id) or {}
-    return (not j.get("rush"), j.get("origin") == "autopilot", j.get("created", 0), job_id)
+    stage = (0 if j.get("status") in ("scanning", "downloading") else
+             1 if j.get("status") == "torbox" and j.get("torbox_id") else 2)
+    return (not j.get("rush"), stage, j.get("origin") == "autopilot", j.get("created", 0), job_id)
 
 
 def start(job_id: str, now: bool = False) -> bool:

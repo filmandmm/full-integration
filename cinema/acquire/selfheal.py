@@ -80,7 +80,7 @@ def heal(now: float | None = None) -> list[str]:
     for j in js:
         idle = now - (j.get("updated") or 0)
         if j.get("status") in jobs.ACTIVE:
-            if j["id"] not in jobs._ACTIVE_RUN and idle > ORPHAN_AFTER:
+            if j["id"] not in jobs._ACTIVE_RUN and j["id"] not in jobs._PENDING and idle > ORPHAN_AFTER:
                 orphans.append(j)
         elif j.get("status") == "failed" and not _dealt_with(j, js):
             pc = _on_pc(j)

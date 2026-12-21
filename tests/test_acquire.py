@@ -239,3 +239,12 @@ def test_the_same_release_torbox_already_has_beats_the_copy_that_must_download()
     # a different release (or a size that doesn't match) isn't the same copy, so nothing moves
     assert [c["hash"] for c in release.prefer_instant([tl, other])] == ["a1", "b2"]
     assert [c["hash"] for c in release.prefer_instant([tl, {**twin, "size": 12e9}])] == ["a1", "c3"]
+
+
+def test_an_upscale_tagged_hdr_doesnt_beat_a_real_remux():
+    """The Wild Bunch (2026-12-21): "Upscaled 4K HDR10" went ahead of the FraMeSToR 1080p Blu-ray remux."""
+    from cinema.acquire import release
+    up = {"title": "The Wild Bunch 1969 Upscaled 2160p HDR10 x265-E", "size": 29.5e9, "seeders": 10, "cached": True, "hash": "u"}
+    rx = {"title": "The Wild Bunch 1969 1080p BluRay REMUX AVC DTS-HD MA 5.1-FraMeSToR", "size": 20.8e9, "seeders": 58, "hash": "r"}
+    out = release.disc_first(release.hdr_first(release.rank([up, rx])))
+    assert out[0]["hash"] == "r"

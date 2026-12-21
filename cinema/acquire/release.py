@@ -244,12 +244,13 @@ def his_group(c: dict) -> int:
 
 def hdr_first(ranked: list[dict]) -> list[dict]:
     """Cedric's rule (2026-12-15): never pick a copy without HDR/DV when one with it exists. Copies nobody is sharing,
-    from groups on the avoid list, or squeezed to under 10 GB don't count as existing."""
+    from groups on the avoid list, squeezed to under 10 GB, or upscaled/AI/dubbed (_POOR) don't count as existing: an
+    upscale tagged HDR beat real Blu-ray remuxes of The Wild Bunch and The Getaway (2026-12-21)."""
     avoid = {g.lower() for g in release_prefs()["groups"].get("avoid", [])}
 
     def usable(c):
         return (c.get("score") != -math.inf and is_hdr(c) and (c.get("res") or 0) >= 1080
-                and not 0 < (c.get("size") or 0) < 10e9 and (c.get("group") or "").lower() not in avoid
+                and not 0 < (c.get("size") or 0) < 10e9 and not _POOR.search(c.get("title") or "") and (c.get("group") or "").lower() not in avoid
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}

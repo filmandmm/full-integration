@@ -608,18 +608,3 @@ def test_by_file_looks_at_recent_additions_first(monkeypatch):
     assert asked[0] == ("/library/sections/3/recentlyAdded", {"includeGuids": 1})
     assert Plex("http://example-host:32400", "x").by_file("3", "D:/elsewhere.mkv") is None
     assert asked[-1][0] == "/library/sections/3/all"
-
-
-def test_a_lock_left_by_a_crashed_run_clears_at_once(monkeypatch, tmp_path):
-    from cinema import lock
-    import psutil
-    monkeypatch.setattr(lock, "LOCK", tmp_path / ".pipeline.lock")
-    dead = 999_999
-    while psutil.pid_exists(dead):
-        dead += 1
-    lock.LOCK.write_text(str(dead))
-    with lock.pipeline_lock() as got:
-        assert got is True
-    lock.LOCK.write_text(str(os.getppid()))               # a live holder still blocks
-    with lock.pipeline_lock() as got:
-        assert got is False

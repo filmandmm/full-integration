@@ -33,13 +33,16 @@ from pathlib import Path
 from ..config import PATHS
 from ..io_utils import backup_path
 from . import jobs, store
+from . import load as pc
 from .settings import load
 
 STATE = PATHS.state / "autopilot.json"
 POOL = PATHS.out / "autopilot_pool.json"
 DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 2,
             "variety": 0.6, "min_stars": 3.0, "include_watchlist": True,
-            "target_tb": 0.0}                # stop once the movies drive holds this much (0 = only min_free_gb decides)
+            "target_tb": 0.0,                # stop once the movies drive holds this much (0 = only min_free_gb decides)
+            "night_from": 0, "night_to": 8,  # overnight on the PC's clock, 12am to 8am (equal hours = no overnight)
+            "night_max_active": 4}           # downloads at once overnight, for autopilot and for copies to the PC
 FILL = PATHS.state / "fill_list.json"        # films to load first, in this order (you've seen this list)
 OLD = PATHS.state / "old_drive.json"         # films kept on a drive that's put away: never fetched again
 CHECK_EVERY = 5 * 60
@@ -121,6 +124,7 @@ def _read_json() -> dict:
 def state() -> dict:
     s = _read()
     out = {"settings": {**DEFAULTS, **(s.get("settings") or {})}, "history": s.get("history") or []}
+    _night(out["settings"])
     if s.get("_corrupt"):
         out["_corrupt"] = True
         out["settings"]["enabled"] = False      # nothing runs on made-up defaults
@@ -166,8 +170,25 @@ def update_settings(new: dict) -> dict:
         cur["shelf"] = max(0, min(1000, int(cur["shelf"])))   # free space (min_free_gb) is the real limit
         cur["variety"] = max(0.0, min(1.0, float(cur["variety"])))
         cur["max_active"] = max(1, min(8, int(cur["max_active"])))
+        cur["night_max_active"] = max(1, min(8, int(cur["night_max_active"])))
+        for k in ("night_from", "night_to"):
+            cur[k] = int(cur[k]) % 24
+        _night(cur)
         _write(st)
         return st
+
+
+def _night(S: dict) -> None:
+    """Hand the overnight window to the copy lanes, which read it many times a minute."""
+    try:
+        pc.set_night(S["night_from"], S["night_to"], S["night_max_active"])
+    except (KeyError, TypeError, ValueError):
+        pass
+
+
+def max_active(S: dict, now: float | None = None) -> int:
+    """Autopilot downloads allowed on their way at once: the usual number, or the overnight one when it's higher."""
+    return max(S["max_active"], S["night_max_active"]) if pc.is_night(now) else S["max_active"]
 
 
 # ---------------------------------------------------------------------------------------------- inputs
@@ -580,7 +601,7 @@ def step(force: bool = False) -> str:
             return _msg(f"shelf full: {len(sh['waiting'])} unwatched in Plex + {len(sh['coming'])} on the way "
                         f"(target {S['shelf']}); watch or delete one to make room")
         act = sh["coming"]
-        if len(act) >= S["max_active"]:
+        if len(act) >= max_active(S):
             return _msg(f"waiting: {len(act)} autopilot download(s) still running")
         free = _free_gb()
         if free is not None and free - S["max_gb"] < S["min_free_gb"]:

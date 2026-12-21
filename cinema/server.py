@@ -6,7 +6,9 @@ Optional shared token: set CINEMA_TOKEN in .env; the app then sends it as ``X-Ci
 """
 from __future__ import annotations
 
+import importlib
 import json
+import logging
 import os
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,7 @@ from .dataset import append_feedback
 STATE = {"running": False, "last": None, "log": []}
 _STATE_LOCK = threading.Lock()       # one retrain/sync at a time, even when two taps arrive together
 _API_LOCK = threading.Lock()
+LOG = logging.getLogger(__name__)
 
 
 def _job(kind: str):
@@ -220,7 +223,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(401, {"error": "token required"})
             try:
                 from . import plexhealth
-                return self._json(200, plexhealth.report())
+                return self._json(200, {**plexhealth.report(), "startup_problems": dict(STARTUP_PROBLEMS)})
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if u.path == "/api/search":
@@ -260,7 +263,8 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
-                                    "plex_links": links, "unwatched": unwatched})
+                                    "plex_links": links, "unwatched": unwatched,
+                                    "startup_problems": dict(STARTUP_PROBLEMS)})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -414,32 +418,65 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
 
+# Background parts that failed to start: shown in /api/plex/status and /api/plex/health and in the app's log, so a
+# part that isn't running is never mistaken for one that's running quietly.
+STARTUP_PROBLEMS: dict[str, str] = {}
+
+
+def _start_part(name: str, module: str, func: str) -> bool:
+    """Start one background part on its own: a failure (even failing to import) is logged in full and recorded, and
+    the other parts still start."""
+    try:
+        getattr(importlib.import_module(module), func)()
+        STARTUP_PROBLEMS.pop(name, None)
+        return True
+    except Exception as e:
+        LOG.exception("%s didn't start", name)
+        STARTUP_PROBLEMS[name] = f"{type(e).__name__}: {e}"[:300]
+        print(f"{name} didn't start: {e}")
+        return False
+
+
+def _resume_jobs() -> None:
+    from .acquire import jobs
+    n = jobs.resume_unfinished()
+    if n:
+        print(f"Resuming {n} unfinished Add to Plex job(s)")
+
+
+# Started in this order, each on its own, so one failing never keeps the next from starting.
+PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # no copying while a film plays in Plex
+         ("Add to Plex resume", "cinema.server", "_resume_jobs"),
+         ("private-tracker seed guard", "cinema.acquire.jobs", "start_seed_guard"),
+         ("Add to Plex self-heal", "cinema.acquire.selfheal", "start"),     # failed films are tried again by themselves
+         ("Plex health monitor", "cinema.plexhealth", "start"),             # watches Plex every 15 s
+         ("Plex autopilot", "cinema.acquire.autopilot", "start"))           # fills Plex from recommendations
+
+
+def _log_to_file() -> None:
+    """Warnings from the download queue and its helpers go to data/logs/app.log (kept to 5 x 2 MB). The app starts
+    at logon without a console window, so without this they went nowhere. Leaves any logging already set up alone."""
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    from logging.handlers import RotatingFileHandler
+    try:
+        d = PATHS.data / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        h = RotatingFileHandler(d / "app.log", maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    except OSError as e:
+        print("couldn't open the app log:", e)
+        return
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root.addHandler(h)
+    root.setLevel(logging.INFO)
+
+
 def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     srv = _Server((host, port), Handler)
-    try:
-        from .acquire import jobs, watching
-        watching.start()        # no copying while a big film plays in Plex
-        n = jobs.resume_unfinished()
-        if n:
-            print(f"Resuming {n} unfinished Add to Plex job(s)")
-        jobs.start_seed_guard()  # private torrents seed until their tracker's window clears, then stop by themselves
-    except Exception as e:  # never stop the app from starting
-        print("Add to Plex resume skipped:", e)
-    try:
-        from .acquire import selfheal
-        selfheal.start()        # failed films are tried again by themselves
-    except Exception as e:
-        print("Add to Plex self-heal skipped:", e)
-    try:
-        from . import plexhealth
-        plexhealth.start()      # watches Plex every 15 s; explains lag and buffering
-    except Exception as e:
-        print("Plex health monitor skipped:", e)
-    try:                        # separate: a health-monitor failure must not keep autopilot from starting
-        from .acquire import autopilot
-        autopilot.start()       # fills Plex from recommendations when switched on
-    except Exception as e:
-        print("Plex autopilot skipped:", e)
+    _log_to_file()
+    for name, module, func in PARTS:
+        _start_part(name, module, func)
     return srv
 
 

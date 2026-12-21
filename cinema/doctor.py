@@ -3,13 +3,57 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 
+from pathlib import Path
+
 from .config import PATHS, ROOT, SETTINGS
 
 OK, BAD, WARN = "[ok]  ", "[FIX] ", "[note]"
+
+TASKS = {"Cinema nightly retrain": "windows-nightly.bat", "Cinema Letterboxd sync": "windows-sync.bat",
+         "Cinema watchdog": "windows-hidden.vbs"}
+LAUNCHER = "Cinema app server.bat"
+
+
+def _task_command(name: str) -> str | None:
+    """What Task Scheduler runs for this task, or None when there is no such task."""
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"], capture_output=True, text=True,
+                           errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode:
+        return None
+    return " ".join(re.findall(r"<(?:Command|Arguments)>(.*?)</", r.stdout, re.S)).replace("&quot;", '"').replace("&amp;", "&")
+
+
+def _path_problem(command: str | None, script: str, root: Path) -> str | None:
+    """Why this command would not start ``script`` from this folder, or None when it's fine."""
+    if command is None:
+        return "is not set up"
+    want = root / "scripts" / script
+    if str(want).lower() not in command.lower():
+        return f"points somewhere else: {command.strip()}"
+    return None if want.is_file() else f"points to a file that doesn't exist: {want}"
+
+
+def autostart_problems(root: Path = ROOT) -> list[str]:
+    """Windows only: scheduled tasks or the logon launcher that are missing or point at another folder, as they do
+    after the app's folder moves (they then fail without anyone noticing)."""
+    out = [f'Scheduled task "{n}" {p}' for n, s in TASKS.items() if (p := _path_problem(_task_command(n), s, root))]
+    f = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup" / LAUNCHER
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = None
+    if p := _path_problem(text, "windows-serve.bat", root):
+        out.append(f"The logon launcher {p}")
+    return out
 
 
 def run() -> int:
@@ -74,12 +118,18 @@ def run() -> int:
         print(OK, "Letterboxd export imported")
     else:
         problems += 1
-        print(BAD, 'No Letterboxd export yet. Run:  py -m cinema import "C:\\path\\to\\letterboxd-export.zip"')
+        print(BAD, 'No Letterboxd export yet. Run:  python -m cinema import "C:\\path\\to\\letterboxd-export.zip"')
 
     print(OK if (PATHS.catalog / "films.json.gz").exists() else WARN, "film catalogue",
           "present" if (PATHS.catalog / "films.json.gz").exists() else "missing (will be fetched; slower first run)")
     print(OK if (PATHS.out / "validation.json").exists() else WARN, "trained model",
-          "present" if (PATHS.out / "validation.json").exists() else "not yet: run `py -m cinema full` once the above is fixed")
+          "present" if (PATHS.out / "validation.json").exists() else "not yet: run `python -m cinema full` once the above is fixed")
+    if os.name == "nt":                      # optional extras, so a note and not something that must be fixed
+        late = autostart_problems()
+        for p in late:
+            print(WARN, p)
+        print(*((WARN, "Run scripts\\windows-schedule.bat once from this folder to set these up again.") if late
+                else (OK, "scheduled tasks and logon launcher point to this folder")))
     print()
     print("All good." if not problems else f"{problems} thing(s) to fix above.")
     return 1 if problems else 0

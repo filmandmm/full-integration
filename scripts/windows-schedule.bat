@@ -12,7 +12,7 @@ schtasks /Create /F /SC MINUTE /MO 5 /TN "\Cinema watchdog" /TR "wscript.exe //B
 rem Also on battery or UPS power, catch up after a missed run, give up on a stuck pass, and start programs at normal priority.
 powershell -NoProfile -Command "$t=Get-ScheduledTask -TaskName 'Cinema watchdog'; $s=$t.Settings; $s.DisallowStartIfOnBatteries=$false; $s.StopIfGoingOnBatteries=$false; $s.StartWhenAvailable=$true; $s.ExecutionTimeLimit='PT15M'; $s.Priority=5; Set-ScheduledTask -TaskName 'Cinema watchdog' -Settings $s | Out-Null"
 set "STARTUP=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
-> "%STARTUP%\Cinema app server.bat" echo @start "Cinema app server" /min "%CD%\scripts\windows-serve.bat"
+> "%STARTUP%\Cinema app server.bat" echo @if exist "%CD%\scripts\windows-serve.bat" ^(start "Cinema app server" /min "%CD%\scripts\windows-serve.bat"^) else ^(echo The Cinema app is no longer in "%CD%". Run scripts\windows-schedule.bat from its new folder. ^& pause^)
 echo App server will start (minimised) each time you log in: "%STARTUP%\Cinema app server.bat"
 echo Done. Task Scheduler now has "\Cinema nightly retrain" (04:17 daily) and "\Cinema Letterboxd sync" (every 30 minutes),
 echo both running from %CD%\scripts.

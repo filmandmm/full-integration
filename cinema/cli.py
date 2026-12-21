@@ -54,7 +54,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(enrich.run(expand=not a.no_expand), indent=1, default=str))
     elif a.cmd == "train":
         from . import pipeline
-        pipeline.run(validate_model=not a.no_validate)
+        from .lock import pipeline_lock
+        with pipeline_lock() as got:
+            if not got:
+                print("Another run is in progress; skipping.")
+                return 0
+            pipeline.run(validate_model=not a.no_validate)
     elif a.cmd in ("nightly", "full", "sync"):
         from . import enrich, pipeline, rss
         from .lock import pipeline_lock

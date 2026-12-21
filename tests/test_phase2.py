@@ -452,3 +452,27 @@ def test_cancelling_a_film_in_torboxs_waiting_line_takes_it_out_of_that_line(mon
     jobs._JOBS["cs"] = {"id": "cs", "tmdb": 2, "title": "S", "status": "torbox", "torbox_id": 55, "torbox_queued": 7, "log": []}
     assert jobs.cancel("cq") and jobs.cancel("cs")
     assert gone == [6288613]                    # a torrent TorBox already started is left for free_slots
+
+
+def test_add_can_name_the_exact_release_to_upgrade_to(monkeypatch):
+    """The Raid 2 (2026-12-21): the FraMeSToR uncut remux had no hash in the listings, so only its name can pick it."""
+    monkeypatch.delenv("CINEMA_TOKEN", raising=False)
+    got = {}
+
+    def submit(tid, title="", year=None, pick_hash=None, **kw):
+        got.update(tid=tid, hash=pick_hash, **kw)
+        return {"id": "x", "tmdb": tid, "status": "queued"}
+    monkeypatch.setattr(jobs, "submit", submit)
+    srv, base = _serve()
+    try:
+        name = "The Raid 2 2014 Uncut BluRay 1080p DTS-HD MA 5 1 AVC REMUX-FraMeSToR"
+        req = urllib.request.Request(base + "/api/plex/add", method="POST", headers={"Content-Type": "application/json"},
+                                     data=json.dumps({"tmdb_id": 180299, "title": "The Raid 2", "year": 2014,
+                                                      "upgrade": [name, "  "]}).encode())
+        assert urllib.request.urlopen(req, timeout=10).status == 202
+        assert got["tid"] == 180299 and got["upgrade"] == [name] and got["hash"] is None
+        req.data = json.dumps({"tmdb_id": 5, "upgrade": "not a list"}).encode()
+        urllib.request.urlopen(req, timeout=10)
+        assert got["upgrade"] is None                       # anything but a list of names is ignored
+    finally:
+        srv.shutdown()

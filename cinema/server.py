@@ -358,8 +358,10 @@ class Handler(SimpleHTTPRequestHandler):
             except (TypeError, ValueError):
                 return self._json(400, {"error": "tmdb_id required"})
             y = body.get("year")
+            up = body.get("upgrade")      # release names, best first: fetch exactly these in place of the copy in Plex
+            up = [str(x) for x in up if str(x).strip()] if isinstance(up, list) else None
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
-                            body.get("hash") or None)
+                            body.get("hash") or None, upgrade=up or None)
             return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
         if self.path in ("/api/plex/pause", "/api/plex/resume"):
             from .acquire import jobs

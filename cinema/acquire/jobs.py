@@ -33,7 +33,7 @@ _STOP: set[str] = set()
 _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
 _LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
-BIG_GB = 30                                     # with a film this size copying, two run side by side instead of three
+BIG_GB = 30                                     # with a film this size copying, one fewer runs side by side
 SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
 TB_MAX = 3                                      # films downloading at TorBox at once (the plan allows 3)
 _TURN = threading.Condition()                   # guards the two sets below
@@ -1076,13 +1076,14 @@ def _my_lane(j: dict) -> bool:
 
 
 def _side_by_side() -> int:
-    """Three copies at once, or two when one of them is big. Fewer still while the PC is struggling."""
+    """Three copies at once (four overnight), or one fewer when one of them is big. Fewer still while the PC is
+    struggling."""
     def gb(i):
         j = _JOBS.get(i) or {}
         return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
-    most = pc.lanes()
+    top, most = pc.top(), pc.lanes()
     with _LOCK:
-        return min(most, 2 if any(gb(i) >= BIG_GB for i in _LANES[:3]) else 3)
+        return min(most, top - 1 if top > 1 and any(gb(i) >= BIG_GB for i in _LANES[:top]) else top)
 
 
 def _step_aside(j: dict) -> None:

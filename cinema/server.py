@@ -286,7 +286,20 @@ class Handler(SimpleHTTPRequestHandler):
                                     "log": STATE["log"][-30:]})
         if self.path.startswith("/data/") and not self._auth():
             return self._json(401, {"error": "token required"})
+        if u.path == "/data/bundle.json" and PATHS.bundle != PATHS.web / "data" / "bundle.json":
+            return self._bundle()            # CINEMA_HOME moved the bundle out of web/ (e.g. the test sample)
         return super().do_GET()
+
+    def _bundle(self) -> None:
+        try:
+            b = PATHS.bundle.read_bytes()
+        except OSError:
+            return self._json(404, {"error": "no bundle"})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
 
     def do_POST(self):
         if not self._auth():

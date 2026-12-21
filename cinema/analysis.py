@@ -415,7 +415,7 @@ def fingerprint(effects, people, drift, ambition, crowd, reviews, y) -> list[dic
                "text": f"Your ratings correlate {crowd['corr_with_crowd']:.2f} with the TMDB crowd (calibrated).",
                "detail": "Below 1.0 means a meaningful part of your taste is not explained by consensus.",
                "films": crowd["you_rate_above_crowd"][:3]})
-    if reviews["aspects"]:
+    if reviews["aspects"] and reviews["aspects"][0]["corr_sentiment_rating"] is not None:   # None: no spread to correlate
         a = reviews["aspects"][0]
         st.append({"kind": "words", "lens": "reviews", "tier": "T0",
                    "text": f"In your own reviews, how you feel about {a['aspect']} tracks your rating most closely "

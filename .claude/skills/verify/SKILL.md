@@ -34,11 +34,39 @@ What you can and can't check here:
 
 | Changed | How to check it |
 |---|---|
-| `web/` | `node --check web/app.js`, then a headless screenshot of the page (Playwright: `chromium.launch()`, `page.goto("http://127.0.0.1:8799/")`). Recommender tabs show an error without a bundle; that is expected here. |
+| `web/` | `node --check web/app.js`, then a headless screenshot of the page (Playwright: `chromium.launch()`, `page.goto("http://127.0.0.1:8799/")`). Recommender tabs show an error without a bundle; start the server on the sample (below) to see them filled. |
 | `cinema/acquire/release.py`, `config/release_prefs.json` | Rank real release names offline and print the order: `python -c "from cinema.acquire import release; print([r['title'] for r in release.rank([{'title': '...', 'size': 7e10, 'seeders': 20}, ...])])"`. Include the owner's reference releases from `tests/test_acquire.py`. |
 | `cinema/server.py` | Hit the endpoint with curl. Should fail: a POST to `/api/plex/add` with a foreign `Origin` or no JSON content type must answer 403. |
-| Recommender (`nextup.py`, `explore.py`, `genres.py`, `taste.py`, models) | Needs `web/data/bundle.json`, which is built from the owner's private Letterboxd export and is not in git. Rely on the offline tests (they monkeypatch the data); say in your report that the live pages were not checked. |
+| Recommender (`nextup.py`, `explore.py`, `genres.py`, `taste.py`, `pipeline.py`, models) | Use the made-up sample viewer (section below): run the server on it and open Next, Discover, Genres and Profile. `tests/test_sample.py` already runs every page on it offline. |
 | Anything needing TMDB, TorBox, Plex or indexers | Not reachable from a fresh clone. Say so; don't fake keys to get past it. |
+
+### The sample viewer (recommender pages without anyone's real data)
+
+`tests/sample/` is a complete app home for an invented Letterboxd user, `sample-viewer`: a small export
+(330 rated films, diary, reviews, watchlist; all ratings, dates and reviews made up from a fixed seed), its
+TMDB matches, and the bundle and `pool_all.npz` the real training pipeline built from them. The films are
+public entries from `catalog/films.json.gz`. `CINEMA_HOME` points the app's personal files (`data/` and the
+bundle) at it; code, `web/` and `catalog/` still come from the repo. Always use a copy, because the pages
+write state beside the bundle:
+
+```
+rm -rf /tmp/cinema-sample && cp -r tests/sample /tmp/cinema-sample
+CINEMA_HOME=/tmp/cinema-sample python -m cinema serve --port 8799 > /tmp/serve.log 2>&1 &
+sleep 5
+curl -s http://127.0.0.1:8799/api/next | head -c 300      # last watch + picks
+curl -s http://127.0.0.1:8799/api/discover | head -c 300
+curl -s http://127.0.0.1:8799/api/genres | head -c 300
+curl -s http://127.0.0.1:8799/api/taste | head -c 300     # Profile
+```
+
+Then screenshot the tabs headlessly (Playwright, `page.goto("http://127.0.0.1:8799/")`, click Next,
+Discover, Genres, Profile). Posters load from TMDB's image host, so they may be blank where that host is
+blocked; the lists and text are what to check. The first `/api/next` and `/api/discover` take a few seconds.
+
+When a change alters the bundle format or the training pipeline, rebuild the sample and commit it with the
+change: `python scripts/make_sample.py` (about two minutes, offline). `--check` builds into a temp folder
+instead, to see whether training still runs. Its picks reflect the invented viewer, not the owner's taste,
+so judge that pages work and rules hold (no seen films, one genre per film), not whether the picks are good.
 
 Stop the server when done (`kill %1`, or the PID you started) and delete `data/` if you created it.
 

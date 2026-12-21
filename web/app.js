@@ -244,7 +244,8 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
+        const d = await r.json(); S.plex.cfg = d.config;
+        const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         const by = new Map(); for (const j of d.jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = d.jobs;
         const sig = JSON.stringify(d.jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }

@@ -3,6 +3,7 @@ themselves once nothing has played for 15 minutes."""
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 
@@ -16,6 +17,7 @@ IDLE = 15 * 60                     # pausing the film counts as stopped; pressin
 EVERY = 5
 _S: dict = {"t": 0.0, "title": "", "read": False, "thread": None}
 _LOCK = threading.Lock()
+LOG = logging.getLogger(__name__)
 
 
 def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
@@ -26,11 +28,14 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
             db = store.db_for(FILE)
             store.ensure_imported(db, "watching", FILE, store.import_watching_json)
             _S.update({k: v for k, v in (store.get_kv(db, "watching", "last") or {}).items() if k in ("t", "title")})
-        except Exception:
+        except Exception as e:
+            LOG.warning("couldn't read the last playback from the state database (%s); trying %s", e, FILE.name)
             try:
                 _S.update({k: v for k, v in json.loads(FILE.read_text(encoding="utf-8")).items() if k in ("t", "title")})
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 pass
+            except (OSError, ValueError) as e2:
+                LOG.warning("couldn't read %s either: %s", FILE.name, e2)
     if sessions is None:
         s = load()
         sessions = ((Plex(s.plex_url, s.plex_token)._get("/status/sessions") or {}).get("MediaContainer") or {}).get("Metadata") or []
@@ -42,18 +47,26 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
                 try:                               # every 30 s is plenty: holding() counts 15 minutes from it
                     store.set_kv(store.db_for(FILE), "watching", "last", {"t": now, "title": _S["title"]})
                     _S.update(saved=now, saved_title=_S["title"])
-                except Exception:
-                    pass
+                except Exception as e:             # the hold still works from memory; only a restart would forget it
+                    LOG.warning("couldn't save what Plex is playing: %s", e)
             return
 
 
 def _loop() -> None:
     while True:
-        try:
-            check()
-        except Exception:
-            pass
+        _check_logged()
         time.sleep(EVERY)
+
+
+def _check_logged() -> None:
+    """check(), with a failure said once per new problem (Plex away, a bad token), not every 5 seconds."""
+    try:
+        check()
+        _S["err"] = ""
+    except Exception as e:
+        if str(e) != _S.get("err"):
+            _S["err"] = str(e)
+            LOG.warning("couldn't ask Plex what's playing (the last answer stands for up to 15 min): %s", e)
 
 
 def start() -> None:
@@ -61,10 +74,7 @@ def start() -> None:
     with _LOCK:
         if _S["thread"]:
             return
-        try:
-            check()
-        except Exception:
-            pass
+        _check_logged()
         _S["thread"] = threading.Thread(target=_loop, name="plex-watching", daemon=True)
         _S["thread"].start()
 

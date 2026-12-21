@@ -42,6 +42,7 @@ _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> so
 _SPACE: dict[str, float] = {}                   # bytes each running film still has to write to your drive
 _COPYING: set[str] = set()                      # films being written right now: their space is spoken for
 RETRY_S = 30
+PLEX_TRIES, PLEX_RETRY_S = 3, 20                # "already in Plex?" is asked this often before Plex counts as away
 YIELD_AFTER = 20 * 60                           # a film stuck in TorBox's own queue this long lets another one go
 ACTIVE = {"queued", "looking", "adding", "torbox", "downloading", "scanning"}
 LOG = logging.getLogger(__name__)
@@ -203,7 +204,7 @@ def resume(job_id: str) -> bool:
             TorBox(load().torbox_key).control(j["torbox_id"], "resume")
         except Exception as e:
             LOG.warning("resume %s: couldn't restart torrent %s on TorBox: %s", job_id, j.get("torbox_id"), e)
-    threading.Thread(target=_run, args=(job_id,), daemon=True).start()     # _run waits for any older run to stop
+    start(job_id, now=True)          # you pressed it: never waits behind the cap. _run waits for any older run to stop
     return True
 
 
@@ -230,7 +231,7 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
             j.update(compact=True)
         _JOBS[j["id"]] = j
         _save()
-    threading.Thread(target=_run, args=(j["id"],), daemon=True).start()
+    start(j["id"], now=origin != "autopilot")     # a click starts at once; autopilot's films take a runner when one is free
     return j
 
 
@@ -246,7 +247,7 @@ def answer_size(job_id: str, big: bool) -> bool:
             j["candidates"] = j["small"]
         j.pop("small", None); j.pop("ask", None)
         _upd(j, status="adding", hdr_checked=True, msg="you chose the " + ("big" if big else "smaller") + " copy")
-    threading.Thread(target=_run, args=(job_id,), daemon=True).start()
+    start(job_id, now=True)
     return True
 
 
@@ -268,8 +269,61 @@ def resume_unfinished() -> int:
         _load()
         todo = [j["id"] for j in _JOBS.values() if j["status"] in ACTIVE]
     for jid in todo:
-        threading.Thread(target=_run, args=(jid,), daemon=True).start()
+        start(jid)
     return len(todo)
+
+
+# ------------------------------------------------------------------ runner threads
+# Each running film has its own thread. Hundreds of films resumed at start-up, or retried by self-heal, would otherwise
+# each get one at once (most of them only waiting their turn). At most MAX_RUNNERS run; the rest wait here, unstarted,
+# and take the next free runner in the queue's own order. Films you press a button for never wait here.
+MAX_RUNNERS = 16
+_RUNNERS = [0]                                  # threads running _run() now (guarded by _LOCK)
+_PENDING: list[str] = []                        # job ids waiting for a runner
+
+
+def _pending_key(job_id: str) -> tuple:
+    j = _JOBS.get(job_id) or {}
+    return (not j.get("rush"), j.get("origin") == "autopilot", j.get("created", 0), job_id)
+
+
+def start(job_id: str, now: bool = False) -> bool:
+    """Run this job in its own thread, or line it up for the next free runner. ``now``: start even past the cap
+    (something you pressed). True when a thread was started."""
+    with _LOCK:
+        if not now and _RUNNERS[0] >= MAX_RUNNERS:
+            if job_id not in _PENDING:
+                _PENDING.append(job_id)
+            return False
+        if job_id in _PENDING:
+            _PENDING.remove(job_id)
+        _RUNNERS[0] += 1
+    try:
+        threading.Thread(target=_runner, args=(job_id,), name=f"job-{job_id}", daemon=True).start()
+    except BaseException:
+        with _LOCK:
+            _RUNNERS[0] -= 1
+        raise
+    return True
+
+
+def _runner(job_id: str) -> None:
+    try:
+        _run(job_id)
+    except Exception:
+        LOG.exception("job %s: runner stopped unexpectedly", job_id)
+    finally:
+        nxt = None
+        with _LOCK:
+            _RUNNERS[0] -= 1
+            for jid in sorted(_PENDING, key=_pending_key):
+                if (_JOBS.get(jid) or {}).get("status") in ACTIVE:
+                    nxt = jid
+                    break
+            for jid in [i for i in _PENDING if (_JOBS.get(i) or {}).get("status") not in ACTIVE]:
+                _PENDING.remove(jid)              # cancelled or paused while it waited: nothing to run
+        if nxt:
+            start(nxt)
 
 
 # ------------------------------------------------------------------ the pipeline
@@ -612,19 +666,27 @@ def _pipeline(j: dict) -> None:
         _upd(j, status="looking", msg="looking up the film")
         film = film_info(j["tmdb"], j.get("title", ""), j.get("year"))
         _upd(j, title=film["title"], year=film["year"], imdb=film["imdb"])
-        try:
-            sec = plex.section_for(s.movies_dir, s.plex_section)
-            if sec:
-                j["section"] = sec["id"]
-                hit = plex.find(sec["id"], film["tmdb"], film["imdb"], film["title"], film["year"])
+        for n in range(PLEX_TRIES):       # Plex may be restarting: ask again before deciding it's away
+            try:
+                sec = plex.section_for(s.movies_dir, s.plex_section)
+                hit = None
+                if sec:
+                    j["section"] = sec["id"]
+                    hit = plex.find(sec["id"], film["tmdb"], film["imdb"], film["title"], film["year"])
                 if hit and not j.get("upgrade"):
                     return _upd(j, status="in_plex", progress=1.0, msg=f"already in Plex: {hit['title']} ({hit.get('year')})")
-        except Exception as e:
-            _upd(j, msg=f"Plex check skipped: {e}")
-            have = None if j.get("upgrade") else _on_disk(s, film["title"], film["year"])
-            if have:                   # Plex is away, but the film is already in its folder: don't fetch it twice
-                return _upd(j, status="in_plex", progress=1.0, folder=str(have.parent),
-                            msg=f"already on your drive: {have.name}")
+                break
+            except Exception as e:
+                if n + 1 < PLEX_TRIES:
+                    if n == 0:
+                        _upd(j, msg=f"Plex didn't answer ({e}); asking again")
+                    _sleep_unless_stopped(j, PLEX_RETRY_S)
+                    continue
+                _upd(j, msg=f"Plex check skipped: {e}; looking on your drive instead")
+                have = None if j.get("upgrade") else _on_disk(s, film["title"], film["year"], j["tmdb"])
+                if have:               # Plex is away, but the film is already on the drive: don't fetch it twice
+                    return _upd(j, status="in_plex", progress=1.0, folder=str(have.parent),
+                                msg=f"already on your drive: {have.name}")
         _upd(j, msg="searching " + ", ".join(s.sources()))
         with _WORKERS:
             if _stopped(j):
@@ -660,16 +722,54 @@ def _pipeline(j: dict) -> None:
     _finish(j, s, tb, plex)
 
 
-def _on_disk(s, title: str, year) -> Path | None:
-    """A non-empty video already in the film's folder (not a partial or an upgrade in progress)."""
+def _sleep_unless_stopped(j: dict, secs: float) -> None:
+    end = time.time() + secs
+    while time.time() < end:
+        if _stopped(j):
+            raise InterruptedError
+        time.sleep(min(1.0, max(0.0, end - time.time())))
+
+
+def _video_in(folder: Path) -> Path | None:
+    """A non-empty video in this folder (not a partial or an upgrade in progress)."""
     try:
-        folder = Path(s.movies_dir) / folder_name(title or "", year)
         if not folder.is_dir():
             return None
         for f in folder.iterdir():
             if (f.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in f.name and f.is_file()
                     and f.stat().st_size > 0):
                 return f
+    except OSError:
+        pass
+    return None
+
+
+def _on_disk(s, title: str, year, tmdb_id=None) -> Path | None:
+    """The film already on the drive, found without Plex: its own folder, a folder an earlier job of the same film
+    filled, or any folder in the movies folder named for the same title and year ("Klute (1971) [1080p]")."""
+    root = Path(s.movies_dir)
+    hit = _video_in(root / folder_name(title or "", year))
+    if hit:
+        return hit
+    if tmdb_id is not None:
+        with _LOCK:
+            folders = [o.get("folder") for o in _JOBS.values()
+                       if o.get("tmdb") == tmdb_id and o.get("status") in ("done", "in_plex") and o.get("folder")]
+        for f in folders:
+            hit = _video_in(Path(f))
+            if hit:
+                return hit
+    want, yr = release.norm(title or ""), str(year or "")
+    if not want:
+        return None
+    try:
+        for d in root.iterdir():
+            n = release.norm(d.name)
+            same = n == want if not yr else (n.startswith(want + " ") and yr in n[len(want):].split())
+            if same and d.is_dir():
+                hit = _video_in(d)
+                if hit:
+                    return hit
     except OSError:
         pass
     return None

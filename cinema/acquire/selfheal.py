@@ -116,7 +116,7 @@ def heal(now: float | None = None) -> list[str]:
 
 
 def _start(job_id: str) -> None:
-    threading.Thread(target=jobs._run, args=(job_id,), daemon=True).start()
+    jobs.start(job_id)                            # takes a runner when one is free (jobs.MAX_RUNNERS)
 
 
 def _loop() -> None:

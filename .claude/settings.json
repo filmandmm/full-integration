@@ -22,9 +22,7 @@
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(git push * --force*)",
-      "Bash(git push * -f*)",
-      "Bash(gh pr merge *)",
-      "Bash(gh api *merge*)"
+      "Bash(git push * -f*)"
     ]
   },
   "hooks": {

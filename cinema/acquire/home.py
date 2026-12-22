@@ -277,12 +277,16 @@ class Qbit:
     def no_share_limit(self, h: str) -> None:
         """This torrent ignores qBittorrent's own "stop at ratio / after so long" settings: its share is the app's
         to judge. Set on the torrent itself, so your other torrents keep your settings."""
-        try:
-            self._post("torrents/setShareLimits", hashes=h, ratioLimit=-1, seedingTimeLimit=-1, inactiveSeedingTimeLimit=-1)
-        except HTTPError as e:
-            if e.code != 400:
-                raise
-            self._post("torrents/setShareLimits", hashes=h, ratioLimit=-1, seedingTimeLimit=-1)   # before 4.6
+        limits = {"ratioLimit": -1, "seedingTimeLimit": -1, "inactiveSeedingTimeLimit": -1,
+                  "shareLimitAction": "Default", "shareLimitsMode": "Default"}   # 5.x builds refuse the call without these
+        for drop in ((), ("shareLimitAction", "shareLimitsMode"),                 # before 5.x
+                     ("shareLimitAction", "shareLimitsMode", "inactiveSeedingTimeLimit")):   # before 4.6
+            try:
+                return self._post("torrents/setShareLimits", hashes=h,
+                                  **{k: v for k, v in limits.items() if k not in drop})
+            except HTTPError as e:
+                if e.code != 400 or "inactiveSeedingTimeLimit" in drop:
+                    raise
 
     def force_start(self, h: str) -> None:
         """Seed even when qBittorrent's queue would hold it back (queueing is your setting, left as it is)."""

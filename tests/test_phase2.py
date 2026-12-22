@@ -483,7 +483,7 @@ def test_add_can_name_the_exact_release_to_upgrade_to(monkeypatch):
                                                       "upgrade": [name, "  "]}).encode())
         assert urllib.request.urlopen(req, timeout=10).status == 202
         assert got["tid"] == 180299 and got["upgrade"] == [name] and got["hash"] is None
-        req.data = json.dumps({"tmdb_id": 5, "upgrade": "not a list"}).encode()
+        req.data = json.dumps({"tmdb_id": 5, "upgrade": "not a list", "seen_ok": True}).encode()
         urllib.request.urlopen(req, timeout=10)
         assert got["upgrade"] is None                       # anything but a list of names is ignored
     finally:
@@ -506,3 +506,99 @@ def test_torrents_wrongly_marked_gone_while_queued_get_their_protection_back(mon
     rows = {r["job_id"]: r for r in store.torrents(db)}
     assert not rows["q1"]["freed_at"] and rows["q1"]["finished_at"]
     assert rows["q2"]["freed_why"] == "no longer on TorBox"   # it had finished and then left TorBox: really gone
+
+
+def _post(base, body):
+    req = urllib.request.Request(base + "/api/plex/add", method="POST", headers={"Content-Type": "application/json"},
+                                 data=json.dumps(body).encode())
+    try:
+        r = urllib.request.urlopen(req, timeout=10)
+        return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_add_refuses_a_film_you_have_seen_unless_told_to(monkeypatch):
+    """Cedric (2026-12-22): "you have downloads queued for shit I have already seen, do not do that unless instructed".
+    Bone Tomahawk and Jesse James got in because Add never checked."""
+    monkeypatch.delenv("CINEMA_TOKEN", raising=False)
+    added = []
+    monkeypatch.setattr(jobs, "submit", lambda tid, *a, **k: added.append(tid) or {"id": "x", "tmdb": tid, "status": "queued"})
+    monkeypatch.setattr(jobs, "seen_already", lambda tid, title="", year=None: tid == 1)
+    srv, base = _serve()
+    try:
+        code, d = _post(base, {"tmdb_id": 1, "title": "Bone Tomahawk", "year": 2015})
+        assert code == 409 and d["seen"] and added == []
+        assert _post(base, {"tmdb_id": 1, "title": "Bone Tomahawk", "seen_ok": True})[0] == 202       # a click in the app
+        assert _post(base, {"tmdb_id": 1, "upgrade": ["Better.Copy-GRP"]})[0] == 202                  # a better copy of one he has
+        assert _post(base, {"tmdb_id": 2, "title": "Unseen"})[0] == 202
+        assert added == [1, 1, 2]
+
+        def unknown(*a, **k):
+            raise RuntimeError("export unreadable")
+        monkeypatch.setattr(jobs, "seen_already", unknown)
+        assert _post(base, {"tmdb_id": 3})[0] == 503 and added == [1, 1, 2]     # can't tell: don't guess
+    finally:
+        srv.shutdown()
+
+
+def test_the_app_button_says_a_click_is_an_instruction():
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "web" / "app.js").read_text(encoding="utf-8")
+    assert "seen_ok: true" in js.split("async function plexAdd", 1)[1].split("\n  }\n", 1)[0]
+
+
+def test_seen_counts_plex_history_and_titles_of_deleted_films(monkeypatch):
+    from cinema import nextup
+    from cinema.acquire import autopilot
+    monkeypatch.setattr(nextup, "seen_strict", lambda: {10})
+    monkeypatch.setattr(autopilot, "library", lambda force=False: {"watched": {20}, "watched_keys": {("ravenous", 1999)}})
+    assert jobs.seen_already(10) and jobs.seen_already(20)
+    assert jobs.seen_already(99, "Ravenous", 1999) and jobs.seen_already(99, "ravenous", 2000)    # deleted from Plex: by title
+    assert not jobs.seen_already(99, "Ravenous", 2010) and not jobs.seen_already(98, "Hard Target", 1993)
+
+
+def test_library_reads_plex_play_history(monkeypatch):
+    """Plays by another Plex user leave a film's own viewCount at 0 (all 133 films showed 0 on 2026-12-22)."""
+    from cinema.acquire import autopilot, plex as plexmod
+    monkeypatch.setenv("PLEX_TOKEN", "test-token")
+
+    class P:
+        def __init__(self, *a):
+            pass
+
+        def sections(self):
+            return [{"id": "1", "type": "movie"}]
+
+        def _get(self, path, **kw):
+            if path.startswith("/library/sections/"):
+                return {"MediaContainer": {"Metadata": [
+                    {"ratingKey": "500", "title": "The Proposition", "year": 2005, "viewCount": 0,
+                     "Guid": [{"id": "tmdb://16608"}]}]}}
+            if path == "/status/sessions/history/all":
+                return {"MediaContainer": {"Metadata": [
+                    {"type": "movie", "ratingKey": "500", "title": "The Proposition", "originallyAvailableAt": "2005-10-06"},
+                    {"type": "movie", "ratingKey": "9", "title": "Ravenous", "year": 1999}]}}
+            return {}
+    monkeypatch.setattr(plexmod, "Plex", P)
+    lib = autopilot.library(force=True)
+    autopilot.invalidate_library()
+    assert 16608 in lib["watched"] and ("ravenous", 1999) in lib["watched_keys"] and ("the proposition", 2005) in lib["watched_keys"]
+
+
+def test_an_unreadable_letterboxd_export_stops_strict_callers(monkeypatch):
+    from cinema import nextup
+    nextup._C.pop("_wids", None)
+    monkeypatch.setattr(nextup, "_embeddings", lambda: {"rated": []})
+    monkeypatch.setattr(nextup, "live_seen", lambda: set())
+    monkeypatch.setattr(nextup, "feedback_ids", lambda t: set())
+    import cinema.catalog as cat
+    monkeypatch.setattr(cat, "load_matches", lambda: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(nextup, "_cat", lambda: (_ for _ in ()).throw(RuntimeError("catalogue unreadable")))
+    try:
+        assert nextup._seen() == set()                      # pages still work
+        with pytest.raises(RuntimeError):
+            nextup.seen_strict()                            # fetching doesn't guess
+    finally:
+        nextup._C.pop("_wids_err", None)
+        nextup._C.pop("_wids", None)

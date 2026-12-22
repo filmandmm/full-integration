@@ -262,7 +262,7 @@ def _next_listed(st: dict) -> dict | None:
         return None
     from .. import nextup
     skip = ({h["tmdb"] for h in st["history"]} | {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("cancelled", "failed")}
-            | library()["tmdb"] | nextup._seen() | _excluded_ids() | _old_drive())
+            | library()["tmdb"] | nextup.seen_strict() | _excluded_ids() | _old_drive())
     return next((f for f in films if f["id"] not in skip), None)
 
 
@@ -337,12 +337,28 @@ def library(force: bool = False) -> dict:
                 genres[g.get("tag")] += 1
             if m.get("year"):
                 decades[m["year"] // 10 * 10] += 1
+    # Plex's play history: a film's own play count stays 0 when you watch as another Plex user, and a deleted
+    # film has none, but every play is in the history (2026-12-22: The Proposition and Ravenous were missed).
+    by_key = {v: k for k, v in rkeys.items()}
+    seen_keys: set[tuple] = set()
+    try:
+        h = plex._get("/status/sessions/history/all", type=1, sort="viewedAt:desc") or {}
+        for e in (h.get("MediaContainer") or {}).get("Metadata", []):
+            if e.get("type") not in (None, "movie"):
+                continue
+            k = str(e.get("ratingKey") or "")
+            if k in by_key:
+                watched.add(by_key[k])
+            y = e.get("year") or str(e.get("originallyAvailableAt") or "")[:4]
+            seen_keys.add(((e.get("title") or "").lower(), int(y) if str(y).isdigit() else None))
+    except Exception as e:
+        LOG.warning("autopilot: couldn't read Plex's watch history: %s", e)
     try:                       # the server's id, for "Play in Plex" links
         machine = ((plex._get("/identity") or {}).get("MediaContainer") or {}).get("machineIdentifier")
     except Exception:
         machine = None
     lib = {"n": n, "tmdb": tm, "keys": keys, "countries": countries, "decades": decades, "genres": genres,
-           "watched": watched, "rating_keys": rkeys, "machine": machine}
+           "watched": watched, "watched_keys": seen_keys, "rating_keys": rkeys, "machine": machine}
     _T.update(lib=lib, lib_t=time.time())
     return lib
 
@@ -462,7 +478,7 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     skip = tried | active | _excluded_ids() | lib["tmdb"] | _old_drive()
     try:
         from .. import nextup
-        skip |= nextup._seen()               # never fetch something you've already watched, even after you delete it
+        skip |= nextup.seen_strict()    # never fetch something you've already watched, even after you delete it
     except Exception as e:                   # unknown = maybe seen: fetch nothing this round rather than a film you've seen
         LOG.warning("autopilot: couldn't read the films you've seen (%s); adding nothing this round", e)
         return []
@@ -613,7 +629,10 @@ def step(force: bool = False) -> str:
         full = f"done: the movies drive holds {used or 0:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit"
         if room < TYPICAL_TB:
             return _msg(full)
-        f = _next_listed(st)
+        try:
+            f = _next_listed(st)
+        except RuntimeError as e:          # can't tell which films you've seen: add nothing rather than guess
+            return _msg(f"waiting: {e}")
         listed = f is not None
         big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
         if big and room < BIG_TB:

@@ -13,7 +13,7 @@
   standalone <out.html> build a single self-contained HTML file (app + data)
   app [--port --host]   desktop app: the app in its own window, server + Add to Plex running inside it
   plex-check            test the Add to Plex settings: TorBox, Plex, folder, and every release source
-  plex-add <tmdb id|title> [--dry-run]  find the best release and add it to Plex (dry run: only show the ranking)
+  plex-add <tmdb id|title> [--dry-run] [--seen-ok]  find the best release and add it to Plex (dry run: only show the ranking)
   plex-subs [title] [--dry-run]  fetch English subtitles for foreign-language films in Plex that have none
   plex-audit [--json]   read-only report: duplicate copies, leftover partial files, missing English subtitles,
                         and the biggest files per hour of film
@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("app"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
     sub.add_parser("plex-check")
     p = sub.add_parser("plex-add"); p.add_argument("film", nargs="+"); p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--seen-ok", action="store_true")
     p = sub.add_parser("plex-subs"); p.add_argument("title", nargs="*"); p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("plex-audit"); p.add_argument("--json", action="store_true"); p.add_argument("--top", type=int, default=20)
     a = ap.parse_args(argv)
@@ -107,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         return run()
     elif a.cmd == "plex-add":
         from .acquire.check import add
-        return add(" ".join(a.film), dry_run=a.dry_run)
+        return add(" ".join(a.film), dry_run=a.dry_run, seen_ok=a.seen_ok)
     elif a.cmd == "plex-subs":
         from .acquire.settings import load
         from .acquire.subtitles import sweep

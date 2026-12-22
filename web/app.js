@@ -298,7 +298,7 @@
     if (j && PLEX_ACTIVE.has(j.status)) return toast("Already on its way");
     if (j && j.status === "asking" && !hash) return go("downloads");
     try {
-      const r = await fetch("api/plex/add", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: id, title: t, year: y, hash }) });
+      const r = await fetch("api/plex/add", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: id, title: t, year: y, hash, seen_ok: true }) });
       const d = await r.json();
       if (!r.ok) return toast(d.error || "Couldn't start");
       S.plex.by.set(id, d); paintPlex(); toast(`Adding ${t} to Plex`); refreshPlex();

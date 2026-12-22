@@ -287,6 +287,21 @@ def retry(job_id: str) -> dict | None:
                   upgrade=old.get("upgrade"), compact=bool(old.get("compact")))
 
 
+def seen_already(tmdb_id: int, title: str = "", year: int | None = None) -> bool:
+    """Has Cedric seen this film (Letterboxd, the app, or a play in Plex's history)? Raises if that can't be told,
+    so a caller fetching films can refuse rather than guess "no"."""
+    from .. import nextup
+    if tmdb_id in nextup.seen_strict():
+        return True
+    from . import autopilot
+    lib = autopilot.library()
+    if tmdb_id in (lib.get("watched") or ()):
+        return True
+    t = (title or "").lower()
+    keys = lib.get("watched_keys") or set()
+    return bool(t) and any(k[0] == t and (not year or not k[1] or abs(k[1] - year) <= 1) for k in keys)
+
+
 def answer_size(job_id: str, big: bool) -> bool:
     """Your answer to "this one is over 50 GB, do you want it?": the big copy, or the best smaller one."""
     with _LOCK:

@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import logging
 import re
 import threading
 import time
@@ -291,8 +292,13 @@ def _watched_ids() -> set[int]:
             for yy, i in idx.get(str(r["Name"]).lower(), []):
                 if not y or abs(yy - y) <= 1:
                     out.add(i)
-    except Exception:
-        pass
+    except Exception as e:
+        # an unreadable export would look like "seen nothing": remember that it failed, so anything that fetches films
+        # (autopilot, Add) can refuse to guess. The pages still show, just without that filter.
+        logging.getLogger(__name__).warning("couldn't read your Letterboxd films: %s", e)
+        _C["_wids_err"] = time.time()
+        return out
+    _C.pop("_wids_err", None)
     _C["_wids"] = (time.time(), out)
     return out
 
@@ -338,6 +344,15 @@ def live_seen() -> set[int]:
         out |= {int(i) for i in (autopilot.library().get("watched") or ())}
     except Exception:
         pass
+    return out
+
+
+def seen_strict() -> set[int]:
+    """Every film you've seen, or an error when your Letterboxd films couldn't be read: for callers that would
+    otherwise download a film you've seen (autopilot, Add)."""
+    out = _seen()
+    if "_wids_err" in _C:
+        raise RuntimeError("your Letterboxd films couldn't be read")
     return out
 
 

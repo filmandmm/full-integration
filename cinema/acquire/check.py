@@ -80,7 +80,7 @@ def _resolve(q: str) -> tuple[int, str, int | None]:
     return r["id"], r.get("title", ""), int((r.get("release_date") or "0")[:4]) or None
 
 
-def add(q: str, dry_run: bool = False) -> int:
+def add(q: str, dry_run: bool = False, seen_ok: bool = False) -> int:
     s = load()
     tid, title, year = _resolve(q)
     film = jobs.film_info(tid, title, year)
@@ -93,6 +93,9 @@ def add(q: str, dry_run: bool = False) -> int:
         print(f"{'>' if i == 0 else ' '} {sc}  {gb}  {str(c.get('seeders') or '-'):>4} seeds  {'C' if c.get('cached') else ' '}  {c['title'][:90]}  [{c['source']}]")
     if dry_run:
         return 0
+    if not seen_ok and jobs.seen_already(tid, film["title"], film["year"]):
+        print("you've already seen this film, so it wasn't added; run again with --seen-ok to fetch it anyway")
+        return 1
     j = jobs.submit(tid, film["title"], film["year"])
     print(f"started job {j['id']}; follow it in the app, or wait here (Ctrl+C leaves it running only while this window is open)")
     last = None

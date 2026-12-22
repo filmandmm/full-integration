@@ -391,6 +391,18 @@ class Handler(SimpleHTTPRequestHandler):
             except (TypeError, ValueError):
                 return self._json(400, {"error": "tmdb_id required"})
             y = body.get("year")
+            yr = int(y) if str(y or "").isdigit() else None
+            # Cedric (2026-12-22): never fetch a film he's seen "unless instructed". A click in the app is his
+            # instruction (seen_ok); so is asking for a better copy of a film he has (upgrade). Anything else is checked.
+            if not body.get("seen_ok") and not body.get("upgrade"):
+                try:
+                    seen = jobs.seen_already(tid, str(body.get("title") or ""), yr)
+                except Exception as e:
+                    return self._json(503, {"error": f"couldn't check whether you've seen it ({str(e)[:120]}); "
+                                                     "send seen_ok to add it anyway"})
+                if seen:
+                    return self._json(409, {"error": "you've already seen this film; send seen_ok to add it anyway",
+                                             "seen": True})
             up = body.get("upgrade")      # release names, best first: fetch exactly these in place of the copy in Plex
             up = [str(x) for x in up if str(x).strip()] if isinstance(up, list) else None
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,

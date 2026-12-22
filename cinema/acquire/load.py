@@ -1,22 +1,64 @@
-"""How many films may copy to the PC at once. Starts at MAX and steps down one at a time while the PC is struggling
-(busy processor, little free memory, slow drive), then back up after a few calm minutes. The line is full either way;
-more lanes only means more films on their way side by side.
+"""How many films may copy to the PC at once. Starts at the top number and steps down one at a time while the PC is
+struggling (busy processor, little free memory, slow drive), then back up after a few calm minutes.
 
-Overnight (NIGHT, the PC's own clock: 12am to 8am unless changed in Autopilot's settings) the top is NIGHT["most"]
-instead of MAX, so more films copy side by side while nobody is using the PC. The strain checks still apply."""
+By day the top is DAY["most"], overnight (NIGHT, the PC's own clock: 12am to 8am unless changed) NIGHT["most"]. Both
+follow Autopilot's "downloads at once" settings. The strain checks always apply.
+
+Your internet line is shared by every copy. Once it's full, one more film side by side only slows each of the others,
+so each finishes later. So a step up is a trial: when every lane was busy before it, the total speed is measured for
+TRY_FOR with the extra film. Unless the total rose by GAIN, the lanes go back down and stay there for HOLD before
+trying again. A step up only happens when every lane is busy (no film needs a new lane otherwise), so every step up
+is such a trial. After a restart the lanes start at START and climb by trials. Copies report their bytes through
+copied() and their start and end through copying()."""
 from __future__ import annotations
 
 import logging
 import threading
 import time
+from contextlib import contextmanager
 
-MAX = 3
+DAY = {"most": 4}                          # films copying side by side by day, at most
 NIGHT = {"from": 0, "to": 8, "most": 4}    # hours on the PC's clock, [from, to); from == to turns it off
 CPU, FREE_GB, DISK_MS = 85, 1.2, 250       # processor %, memory left, average wait for one read or write
 EVERY, CALM = 15, 5 * 60
-_S = {"lanes": MAX, "why": "", "ok_since": 0.0, "thread": None, "disk": None}
+GAIN, TRY_FOR, HOLD = 0.15, 2 * 60, 60 * 60   # a film more must add 15% to the total, judged over 2 minutes; else 1 h
+LINE_FULL = "your internet line is full: another film at once would only slow the others"
+START = 2
+_S = {"lanes": START, "why": "", "ok_since": 0.0, "thread": None, "disk": None,
+      "bytes": 0, "busy": 0, "t": 0.0, "base": None, "trial": None, "enough": None}
 _LOCK = threading.Lock()
 LOG = logging.getLogger(__name__)
+
+
+def copied(n: int) -> None:
+    """A copy wrote ``n`` more bytes to the PC."""
+    if n > 0:
+        with _LOCK:
+            _S["bytes"] = _S.get("bytes", 0) + n
+
+
+@contextmanager
+def copying():
+    """Around one copy's transfer, so the speed is only judged while every lane is really in use."""
+    with _LOCK:
+        _S["busy"] = _S.get("busy", 0) + 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _S["busy"] -= 1
+
+
+def _speed(now: float) -> tuple[float, float] | None:
+    """(bytes, seconds) copied since the last check, or None when some lane stood empty (that says nothing about the
+    line) or there is no last check to measure from."""
+    with _LOCK:
+        n, _S["bytes"] = _S.get("bytes", 0), 0
+        busy = _S.get("busy", 0)
+    last, _S["t"] = _S.get("t") or 0.0, now
+    if not last or now <= last or busy < _S["lanes"]:
+        return None
+    return float(n), now - last
 
 
 def measure() -> dict:
@@ -37,6 +79,10 @@ def set_night(start: int, end: int, most: int) -> None:
     NIGHT.update({"from": int(start) % 24, "to": int(end) % 24, "most": max(1, int(most))})
 
 
+def set_day(most: int) -> None:
+    DAY["most"] = max(1, int(most))
+
+
 def _hour(now: float) -> int:
     return time.localtime(now).tm_hour
 
@@ -49,23 +95,69 @@ def is_night(now: float | None = None) -> bool:
 
 def top(now: float | None = None) -> int:
     """The most films that may copy at once right now, before any easing off for strain."""
-    return NIGHT["most"] if is_night(now) else MAX
+    return NIGHT["most"] if is_night(now) else DAY["most"]
 
 
 def step(m: dict, now: float | None = None) -> int:
     now = now or time.time()
     most = top(now)
+    got = _speed(now)
     why = ("the processor is busy" if m["cpu"] >= CPU else "memory is low" if m["free_gb"] <= FREE_GB
            else "the drive is busy" if m["disk_ms"] >= DISK_MS else "")
+    enough = _S.get("enough")
+    if enough and now >= enough["until"]:
+        enough = _S["enough"] = None
+        if _S["why"] == LINE_FULL:
+            _S["why"] = ""
     if why:
-        _S.update(lanes=max(1, _S["lanes"] - 1), why=why, ok_since=now)
+        _set(max(1, _S["lanes"] - 1), now, why=why)
     elif _S["lanes"] > most:                   # morning: back down to the daytime number straight away
-        _S.update(lanes=most, ok_since=now)
-    elif _S["lanes"] < most and now - _S["ok_since"] >= CALM:
-        _S.update(lanes=_S["lanes"] + 1, ok_since=now)
+        _set(most, now)
+    elif _S.get("trial"):
+        _judge(got, now)
+    elif got is not None:                      # every lane busy: what the line gives with this many films
+        rate, b = got[0] / got[1], _S.get("base")
+        _S["base"] = (_S["lanes"], rate if not b or b[0] != _S["lanes"] else 0.7 * b[1] + 0.3 * rate)
+        held = enough and _S["lanes"] >= enough["lanes"]
+        if _S["lanes"] < most and now - _S["ok_since"] >= CALM and not held:
+            _set(_S["lanes"] + 1, now, trial={"base": _S["base"][1], "bytes": 0.0, "secs": 0.0, "since": now})
     if _S["lanes"] >= most:
         _S["why"] = ""
+    elif not why and _S.get("enough") and _S["lanes"] >= _S["enough"]["lanes"]:
+        _S["why"] = LINE_FULL
     return _S["lanes"]
+
+
+def _set(lanes: int, now: float, why: str = "", trial: dict | None = None) -> None:
+    """A new number of lanes. What was measured with the old number no longer applies."""
+    if lanes != _S["lanes"]:
+        _S["base"] = None
+    _S.update(lanes=lanes, ok_since=now, trial=trial)
+    if why:
+        _S["why"] = why
+
+
+def _judge(got: tuple[float, float] | None, now: float) -> None:
+    """During a trial: add up what the line gave with the extra film, then keep it or go back."""
+    t = _S["trial"]
+    if got is None:                            # a lane stood empty: this stretch says nothing
+        if now - t["since"] > 3 * TRY_FOR:     # never enough films to fill the lanes: no verdict, keep the number
+            _S["trial"] = None
+        return
+    t["bytes"] += got[0]
+    t["secs"] += got[1]
+    if t["secs"] < TRY_FOR:
+        return
+    rate = t["bytes"] / t["secs"]
+    if rate < t["base"] * (1 + GAIN):
+        _set(_S["lanes"] - 1, now)
+        _S["base"] = (_S["lanes"], t["base"])
+        _S["enough"] = {"lanes": _S["lanes"], "until": now + HOLD}
+        _S["why"] = LINE_FULL
+        LOG.info("copy lanes: %d films at once gave %.1f MB/s against %.1f MB/s with one fewer; back to %d for an hour",
+                 _S["lanes"] + 1, rate / 1e6, t["base"] / 1e6, _S["lanes"])
+    else:                                      # worth it; the trial was calm too, so the next one may follow at once
+        _S.update(trial=None, base=(_S["lanes"], rate), ok_since=now - CALM)
 
 
 def _loop() -> None:

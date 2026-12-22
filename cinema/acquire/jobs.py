@@ -151,7 +151,7 @@ def cancel(job_id: str) -> bool:
         _upd(j, status="cancelled", msg="cancelled from the app")
         queued = j.get("torbox_queued") if not j.get("torbox_id") else None
     if queued:
-        # still in TorBox's own waiting line: take it out, or it starts later and holds one of the 3 slots for a
+        # still in TorBox's own waiting line: take it out, or it starts later and holds one of TorBox's slots for a
         # film nobody wants (the old Pocahontas and Great Silence copies, 2026-12-21). Never started, so nothing is lost.
         try:
             TorBox(load().torbox_key).delete_queued(queued)
@@ -556,7 +556,8 @@ def _end_turn(j: dict) -> None:
 
 
 def free_slots(tb) -> list[str]:
-    """TorBox runs 3 torrents at a time and its queue only moves when one ends. Called when a film is waiting there:
+    """TorBox runs as many torrents at a time as the plan has slots (3 on Essential, 10 on Pro), and its queue only
+    moves when one ends. Called when a film is waiting there:
     stop torrents that hold a place for nothing. Nothing is deleted. Only touches torrents this app added:
       * unfinished ones no running job wants any more (stalled and swapped out, cancelled, or the film is done)
       * finished ones seeding to nobody, whose film is already on the PC or was cancelled."""
@@ -864,7 +865,7 @@ def _stalled_hashes(j: dict) -> set[str]:
 def _add_to_torbox(tb, c: dict) -> dict:
     """Add one release to TorBox, once. When the answer is lost (a timeout, a 5xx), TorBox may still have taken it, so
     look it up by its hash before trying anything else: asking again, or moving to the next release, would take a
-    second of the plan's 3 slots for the same film."""
+    second of the plan's slots for the same film."""
     try:
         if home.owns(c, load()) and c.get("cached") and c.get("hash"):     # TorBox has it: the tracker isn't involved
             return tb.add(magnet=sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
@@ -1479,8 +1480,8 @@ def _my_lane(j: dict) -> bool:
 
 
 def _side_by_side() -> int:
-    """Three copies at once (four overnight), or one fewer when one of them is big. Fewer still while the PC is
-    struggling."""
+    """As many copies at once as the lanes allow (Autopilot's "downloads at once", by day or overnight, and only as
+    many as make the total faster), or one fewer when one of them is big. Fewer still while the PC is struggling."""
     def gb(i):
         j = _JOBS.get(i) or {}
         return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
@@ -1553,6 +1554,8 @@ def _copy_files(j: dict, s, tb) -> None:
             def prog(done, tot, base=base, mark=mark):
                 if not mark[1]:
                     mark[1] = done
+                elif done > mark[2]:
+                    pc.copied(done - mark[2])      # what the line gives, so the lanes only grow when it helps
                 mark[2] = done
                 if time.time() - last_save[0] > 2:
                     last_save[0] = time.time()
@@ -1569,9 +1572,10 @@ def _copy_files(j: dict, s, tb) -> None:
                 mark[:] = [time.time(), 0, 0]
                 tok = getattr(_TLS, "token", None)     # fetch asks from its own threads: carry this run's token
                 try:
-                    fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                          should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
-                          connections=8)
+                    with pc.copying():
+                        fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
+                              should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
+                              connections=8)
                     break
                 except InterruptedError:
                     if _stopped(j):
@@ -1642,7 +1646,7 @@ def _plex_up(j: dict, plex, tries: int = 240) -> None:
 
 def _finish(j: dict, s, tb, plex) -> None:
     # the film is safely on the PC: stop seeding public torrents so a finished film stops holding one of TorBox's
-    # 3 active slots (they sat "uploading (no peers)" and blocked every new download). Private ones keep seeding.
+    # active slots (they sat "uploading (no peers)" and blocked every new download). Private ones keep seeding.
     if j.get("torbox_id") and not (j.get("chosen") or {}).get("private"):
         try:
             tb.control(j["torbox_id"], "stop_seeding")

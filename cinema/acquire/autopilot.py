@@ -40,7 +40,7 @@ from .settings import load
 
 STATE = PATHS.state / "autopilot.json"
 POOL = PATHS.out / "autopilot_pool.json"
-DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 2,
+DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, "max_active": 4,
             "variety": 0.6, "min_stars": 3.0, "include_watchlist": True,
             "target_tb": 0.0,                # stop once the movies drive holds this much (0 = only min_free_gb decides)
             "night_from": 0, "night_to": 8,  # overnight on the PC's clock, 12am to 8am (equal hours = no overnight)
@@ -48,6 +48,7 @@ DEFAULTS = {"enabled": False, "shelf": 10, "max_gb": 35.0, "min_free_gb": 50.0, 
 FILL = PATHS.state / "fill_list.json"        # films to load first, in this order (you've seen this list)
 OLD = PATHS.state / "old_drive.json"         # films kept on a drive that's put away: never fetched again
 CHECK_EVERY = 5 * 60
+MOST = 10                                    # downloads at once, at most: TorBox Pro's slots
 _LOCK = threading.RLock()
 _T = {"thread": None, "last_run": None, "last_msg": "", "lib": None, "lib_t": 0.0}
 LOG = logging.getLogger(__name__)
@@ -171,8 +172,8 @@ def update_settings(new: dict) -> dict:
         cur.pop("per_day", None)
         cur["shelf"] = max(0, min(1000, int(cur["shelf"])))   # free space (min_free_gb) is the real limit
         cur["variety"] = max(0.0, min(1.0, float(cur["variety"])))
-        cur["max_active"] = max(1, min(8, int(cur["max_active"])))
-        cur["night_max_active"] = max(1, min(8, int(cur["night_max_active"])))
+        cur["max_active"] = max(1, min(MOST, int(cur["max_active"])))         # TorBox Pro has 10 download slots
+        cur["night_max_active"] = max(1, min(MOST, int(cur["night_max_active"])))
         for k in ("max_gb", "min_free_gb", "target_tb"):
             cur[k] = max(0.0, float(cur[k]))
         for k in ("night_from", "night_to"):
@@ -183,9 +184,10 @@ def update_settings(new: dict) -> dict:
 
 
 def _night(S: dict) -> None:
-    """Hand the overnight window to the copy lanes, which read it many times a minute."""
+    """Hand the daytime number and the overnight window to the copy lanes, which read them many times a minute."""
     try:
         pc.set_night(S["night_from"], S["night_to"], S["night_max_active"])
+        pc.set_day(S["max_active"])
     except (KeyError, TypeError, ValueError):
         pass
 

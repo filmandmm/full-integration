@@ -36,6 +36,7 @@ and the edit hook; the preflight scan catches the rest.
 
 ## Working
 
-- Commit as you go and open a PR; leave the merge to the owner.
+- Commit as you go and open a PR. Merge only when the owner says so in chat, and only once the `preflight` check
+  on the PR's current head is green.
 - Every behavior change gets a test in `tests/`. Tests stay offline: no network, no `.env`.
 - `REVIEW.md` says what counts as a serious bug here.

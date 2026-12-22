@@ -725,7 +725,8 @@ def step(force: bool = False) -> str:
                         f"(target {S['shelf']}); watch or delete one to make room")
         act = sh["coming"]
         if len(act) >= max_active(S):
-            return _msg(f"waiting: {len(act)} autopilot download(s) still running")
+            full = jobs.slots_why()      # more would only wait in the same line: say what really holds it up
+            return _msg(f"waiting: {len(act)} autopilot download(s) on the way" + (f"; {full}" if full else " still running"))
         free, used = _free_gb(), _used_tb()
         if free is None or used is None:
             return _msg("waiting: the movies drive can't be read (unplugged?)")

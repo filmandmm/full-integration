@@ -50,7 +50,7 @@ RECOVER_TRIES, RECOVER_WITHIN = 3, 6 * 3600   # a seed that keeps stopping is st
 def _fresh() -> dict:
     return {"thread": None, "repay": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {},
             "skip": {}, "kicked": {}, "q": None, "last_ok": 0.0, "error": "", "auth": "", "beat": 0.0, "restarted": False,
-            "limited": set(), "running": None, "recover": {}, "recoveries": 0, "queueing": False, "kv": {}, "said_gone": set()}
+            "limited": set(), "running": None, "recover": {}, "recoveries": 0, "queueing": False, "kv": {}, "said_gone": set(), "verified": {}}
 
 
 _S: dict = _fresh()
@@ -447,8 +447,10 @@ def _note(h: str, why: str, name: str) -> None:
 
 
 def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
-    """Private films TorBox finished and stopped seeding before the ratio was met, smallest first (those are checked
-    soonest). [{hash, name, size, tracker, files}]. Ones that TorBox had ready never touched the tracker, so owe nothing."""
+    """Private films TorBox finished whose ratio isn't met: ones it still seeds (each holds one of its download slots,
+    so those go first) and ones it stopped seeding too early; then smallest first.
+    [{hash, name, size, tracker, files, held}]. Ones that TorBox had ready never touched the tracker, so owe nothing.
+    This PC seeds each one for the whole obligation again, from zero: what TorBox did is never counted twice."""
     from . import jobs
     try:
         rows = {str(r["hash"]).lower(): r for r in store.torrents(jobs._db()) if r.get("hash") and r.get("private")}
@@ -457,7 +459,7 @@ def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
     out = []
     for t in tb.mylist():
         h = str(t.get("hash") or "").lower()
-        if not h or h in have or not t.get("private") or not t.get("download_finished") or t.get("active") or not t.get("files"):
+        if not h or h in have or not t.get("private") or not t.get("download_finished") or not t.get("files"):
             continue
         r = rows.get(h) or {}
         if str(t.get("download_state") or "").startswith("cached") or float(t.get("ratio") or 0) >= s.private_min_ratio:
@@ -465,8 +467,18 @@ def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
         if r and not _listed(r.get("tracker"), s):
             continue
         out.append({"hash": h, "name": str(t.get("name") or r.get("name") or ""), "size": t.get("size") or 0,
-                    "tracker": r.get("tracker"), "files": t["files"]})
-    return sorted(out, key=lambda x: x["size"])
+                    "tracker": r.get("tracker"), "files": t["files"], "held": bool(t.get("active"))})
+    return sorted(out, key=lambda x: (not x["held"], x["size"]))
+
+
+VERIFIED_FOR = 3 * TEND_EVERY             # a seed counts as confirmed while it was last seen confirmed this recently
+
+
+def verified(h: str | None) -> bool:
+    """Is this film seeding from this PC, checked: qBittorrent has every piece (hash-checked when it was added),
+    it's running, and its tracker answered at the last look. Only then may TorBox stop seeding the same torrent."""
+    at = _S["verified"].get(str(h or "").lower())
+    return bool(at) and on() and time.time() - at < VERIFIED_FOR
 
 
 def on_drive(s) -> dict[int, Path]:
@@ -798,7 +810,12 @@ def tend(q: Qbit, s) -> None:
         tr = tracker(q, h)
         if tr[0] in ("failing", "waiting") and dt:
             lost[h] = lost.get(h, 0.0) + dt          # seeding the tracker didn't hear about doesn't count
+        if tr[0] == "working":
+            _S["verified"][h] = now
+        else:
+            _S["verified"].pop(h, None)
         row(t, "seeding" if int(t.get("upspeed") or 0) or int(t.get("num_leechs") or 0) else "idle", tr)
+    _S["verified"] = {h: at for h, at in _S["verified"].items() if h in running}   # stopped or gone: not confirmed
     for name, value in (("home_paused", paused), ("home_running", sorted(running)), ("home_lost", lost), ("home_done", finished)):
         _save(name, value)
     if running != (_S["running"] or set()):

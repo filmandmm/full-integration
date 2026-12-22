@@ -26,6 +26,7 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(notify, "_SENT", set())
     monkeypatch.setattr(notify, "_LAST", {})
     monkeypatch.setattr(jobs, "_MISSED", {})
+    monkeypatch.setattr(jobs, "_SLOTS", {})
     monkeypatch.setenv("BACKUP_DIR", str(state / "backups"))   # never the real backup folder
     yield
     store.close_all()

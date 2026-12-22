@@ -265,13 +265,13 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null;
+        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null; S.plex.slots = d.torbox_slots || "";
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         // a status answer that left before a live update arrived must not put the older state back
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify([S.plex.pausedAll, S.plex.home && [S.plex.home.up, S.plex.home.seeding, S.plex.home.owed, S.plex.home.broken, S.plex.home.unpaid], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
+        const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -1195,15 +1195,22 @@
     const pts = v.map((x, i) => `${(i / Math.max(1, v.length - 1)) * W},${H - (x / m) * (H - 4) - 2}`).join(" ");
     return `<div class="hspark"><span class="small muted">${h(label)}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>`;
   }
-  function seedLine(m) {   // films a private tracker wants shared, seeded from this PC (cinema/acquire/home.py)
+  function seedLine(m) {   // films a private tracker wants shared, seeded from this PC (cinema/acquire/home.py); only what was seen
     if (!m) return "";
     const films = (n) => `${n} film${n === 1 ? "" : "s"}`;
-    if (!m.up) return `<p class="small bad" role="status">qBittorrent isn't running on your PC, so private-tracker films aren't being seeded.</p>`;
-    const say = m.seeding ? `Seeding ${films(m.seeding)} from your PC${m.owed ? ` · ${m.owed} to go` : ""}` : m.owed ? `${films(m.owed)} still to seed from your PC` : "";
+    const size = (b) => b >= 1e12 ? `${(b / 1e12).toFixed(2)} TB` : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.round(b / 1e3)} kB`;
+    const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`; };
     const names = (xs) => xs.slice(0, 3).map(h).join(", ") + (xs.length > 3 ? ` and ${xs.length - 3} more` : "");
-    const broken = (m.broken || []).length ? `<p class="small bad" role="status">qBittorrent stopped seeding ${films(m.broken.length)} with a disk error or missing files, so ${m.broken.length === 1 ? "it isn't" : "they aren't"} earning their share: ${names(m.broken)}. Open qBittorrent on your PC to fix ${m.broken.length === 1 ? "it" : "them"}.</p>` : "";
+    if (!m.up) return `<p class="small bad" role="status">${m.checked ? `qBittorrent last answered ${ago(m.checked)}` : "qBittorrent hasn't answered yet"}${m.error ? `: ${h(m.error)}` : ""}. Private-tracker films aren't being seeded from your PC.</p>`;
+    const worker = m.workers !== "ok" ? `<p class="small bad" role="status">The seeding worker has ${h(m.workers)}; the app starts it again within 5 minutes.</p>` : "";
+    const head = `<p class="small muted">qBittorrent answered ${ago(m.checked)} (${h(m.auth)}) · seeding ${films(m.seeding || 0)} · ${size(m.upspeed || 0)}/s up · ${size(m.uploaded || 0)} shared${m.owed ? ` · ${m.owed} still to take over` : ""}${m.done ? ` · ${m.done} done` : ""}${m.recoveries ? ` · ${m.recoveries} recover${m.recoveries === 1 ? "y" : "ies"}` : ""}${m.tended ? ` · checked ${ago(m.tended)}` : ""}</p>`;
+    const word = { seeding: "seeding", idle: "seeding, nobody downloading", queued: "held by qBittorrent's queue", paused: "paused by you", resuming: "starting again", broken: "stopped" };
+    const rows = (m.torrents || []).map((t) => `<li><b>${h(t.name)}</b> · ${h(word[t.state] || t.state)}${t.tracker ? ` · tracker ${h(t.tracker)}${t.tracker_msg ? ` (${h(t.tracker_msg)})` : ""}` : ""} · ${t.seeded_h} of ${t.need_h} h confirmed · ratio ${t.ratio} of ${t.need_ratio}</li>`).join("");
+    const list = rows ? `<details class="small"><summary>Each film seeding from your PC</summary><ul>${rows}</ul></details>` : "";
+    const paused = (m.paused || []).length ? `<p class="small muted">Paused by you in qBittorrent, left alone: ${names(m.paused)}.</p>` : "";
+    const broken = (m.broken || []).length ? `<p class="small bad" role="status">qBittorrent stopped seeding ${films(m.broken.length)}, so ${m.broken.length === 1 ? "it isn't" : "they aren't"} earning their share: ${names(m.broken)}. Open qBittorrent on your PC to fix ${m.broken.length === 1 ? "it" : "them"}.</p>` : "";
     const unpaid = (m.unpaid || []).length ? `<p class="small bad" role="status">${films(m.unpaid.length)} still ${m.unpaid.length === 1 ? "owes" : "owe"} seeding but couldn't be seeded from your PC: ${m.unpaid.slice(0, 3).map((u) => `${h(u.name)} (${h(u.why)})`).join(", ")}${m.unpaid.length > 3 ? ` and ${m.unpaid.length - 3} more` : ""}. The app tries again weekly.</p>` : "";
-    return (say && `<p class="small muted">${say}</p>`) + broken + unpaid;
+    return head + worker + broken + unpaid + paused + list;
   }
   V.downloads = () => {
     const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
@@ -1211,7 +1218,7 @@
     const js = [...(S.plex.all || [])], one = js.filter((j) => j.status === "paused").length;
     const head = title + (S.plex.pausedAll
       ? `<div class="panel dl-all on" role="status"><div><b>All downloads are paused</b><p class="small muted">Nothing copies to your PC and no new film starts. Partly copied films keep what they have, and TorBox finishes what it already started on its own servers.${one ? ` ${one === 1 ? "The film you paused by itself stays paused." : `The ${one} films you paused one by one stay paused.`}` : ""}</p></div><button class="btn primary" data-pauseall="0">Resume all downloads</button></div>`
-      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + seedLine(S.plex.home);
+      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + (S.plex.slots ? `<p class="small bad" role="status">${h(S.plex.slots[0].toUpperCase() + S.plex.slots.slice(1))}.</p>` : "") + seedLine(S.plex.home);
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
     const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
     const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = (j.log || []).at(-1) || "";

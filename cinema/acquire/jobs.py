@@ -560,6 +560,26 @@ def _end_turn(j: dict) -> None:
         _TURN.notify_all()
 
 
+_SLOTS: dict = {}            # what TorBox's active torrents were at the last look (free_slots), shared by every waiting film
+SLOTS_LOOK = 60              # waiting films share one look at TorBox's list this often, not one each every 30 seconds
+
+
+def slots_why(now: float | None = None) -> str:
+    """When every TorBox slot is taken and none could be freed: what holds them, in one line. Empty otherwise."""
+    m = _SLOTS
+    if not m or (now or time.time()) - m["t"] > 10 * 60 or m["freed"] or m["active"] < m["slots"]:
+        return ""
+    parts = [f"{n} {what}" for n, what in ((m["owed"], "finished private films still owed seeding"),
+                                           (m["downloading"], "downloading"), (m["copying"], "copying to this PC"),
+                                           (m["busy"], "seeding to someone right now"),
+                                           (m["foreign"], "not added by this app")) if n]
+    why = f"all {m['slots']} TorBox slots are taken: " + ", ".join(parts)
+    if m["owed"]:
+        why += ("; this PC is taking those over through qBittorrent, which frees each slot once its tracker confirms it"
+                if home.on() else "; set QBIT_URL so this PC can seed them and free their slots")
+    return why
+
+
 def free_slots(tb) -> list[str]:
     """TorBox runs as many torrents at a time as the plan has slots (3 on Essential, 10 on Pro), and its queue only
     moves when one ends. Called when a film is waiting there:
@@ -578,23 +598,38 @@ def free_slots(tb) -> list[str]:
         (live_h if on else old_h).update(h)
         old_ids.update(j.get("stalled_ids") or [])
         old_h.update(str(x).lower() for x in j.get("stalled") or [] if x)
+    now = time.time()
+    if _SLOTS and now - _SLOTS["t"] < SLOTS_LOOK and not _SLOTS["freed"]:
+        return []                                     # another waiting film just looked, and nothing could go
     out = []
+    n = dict.fromkeys(("active", "downloading", "copying", "busy", "owed", "foreign"), 0)
     owed, seen = _owed_seeding(js), _torbox_seen()
     for t in tb.mylist():
         h = {str(x).lower() for x in [t.get("hash"), *(t.get("alternative_hashes") or [])] if x}
-        if not t.get("active") or t.get("id") in live_ids or h & live_h:
+        if not t.get("active"):
+            continue
+        n["active"] += 1
+        if not t.get("download_finished"):
+            n["downloading"] += 1
+        if t.get("id") in live_ids or h & live_h:
+            n["copying"] += bool(t.get("download_finished"))
             continue
         if t.get("id") not in old_ids and not h & old_h:
+            n["foreign"] += bool(t.get("download_finished"))
             continue                                  # not ours: leave it alone
         if t.get("download_finished") and (t.get("peers") or t.get("upload_speed")):
+            n["busy"] += 1
             continue                                  # someone is downloading from it
         if t.get("download_finished") and _still_owed(t, h, owed, seen):
+            n["owed"] += 1
             continue                                  # private tracker: stopping now would be a hit-and-run
         try:
             tb.control(t["id"], "stop_seeding")
             out.append(str(t.get("name")))
         except Exception as e:
             LOG.warning("free_slots: couldn't stop torrent %s on TorBox: %s", t.get("id"), e)
+    _SLOTS.clear()
+    _SLOTS.update(n, t=now, freed=len(out), slots=_slots(load()))
     return out
 
 
@@ -1280,7 +1315,11 @@ def _torbox(j: dict, s, tb) -> None:
                             _take_turn(j, back=True)
                             t0 = time.time()
                             continue
-                        if q and t and t.get("id"):
+                        full = slots_why()
+                        if full:      # nudging would only be refused again: say what really holds the slots
+                            if j.get("msg") != "waiting in TorBox's queue: " + full:
+                                _upd(j, msg="waiting in TorBox's queue: " + full)
+                        elif q and t and t.get("id"):
                             try:   # nudge it: TorBox starts it if a slot is free, and refuses harmlessly if not
                                 tb.start_queued(t["id"])
                             except Exception as e:
@@ -1765,16 +1804,18 @@ def _torbox_seen() -> dict:
         return {}
 
 
-def _pc_takes_over(row: dict, s) -> bool:
-    """qBittorrent on this PC seeds what's still owed once TorBox stops (home.repay), so TorBox's slot may go."""
-    return home.on(s) and home._listed(row.get("tracker"), s)
+def _on_pc(row: dict, t: dict | None) -> bool:
+    """The same torrent is seeding from this PC, checked (every piece, running, tracker answering): home.verified."""
+    hs = {row.get("hash"), *((t or {}).get("hash"), *((t or {}).get("alternative_hashes") or []))}
+    return any(home.verified(h) for h in hs if h)
 
 
 def _protected(row: dict, t: dict | None, s, seen: dict, now: float | None = None) -> bool:
-    if not row:
+    """Must TorBox keep seeding this one? Until its ratio is met, it was seen seeding there for its window, or this
+    PC is seeding the same torrent with the tracker confirming it (which then serves the whole window again)."""
+    if not row or _on_pc(row, t):
         return False
-    return seed_protected(row, t, now, float(getattr(s, "private_min_ratio", 1.0)),
-                          None if _pc_takes_over(row, s) else float(seen.get(row.get("key"), 0.0)))
+    return seed_protected(row, t, now, float(getattr(s, "private_min_ratio", 1.0)), float(seen.get(row.get("key"), 0.0)))
 
 
 def _owed_seeding(js: list[dict] | None = None) -> dict:
@@ -1902,8 +1943,8 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
         ratio = float(t.get("ratio") or 0)
         if ratio >= float(getattr(s, "private_min_ratio", 1.0)):
             why = f"ratio {ratio:.2f}"
-        elif _pc_takes_over(r, s):      # not done: TorBox's part is, and home.repay seeds the rest from this PC
-            why = f"TorBox's window is over at ratio {ratio:.2f}; the rest is seeded from this PC"
+        elif _on_pc(r, t):              # not done: this PC carries the whole obligation from here
+            why = f"seeding from this PC instead (tracker confirmed), at ratio {ratio:.2f} on TorBox"
         else:
             why = f"seen seeding {seen.get(r['key'], 0.0) / 3600:.0f} h on TorBox"
         store.update_torrent(_db(), r["key"], freed_at=now, freed_why=why)

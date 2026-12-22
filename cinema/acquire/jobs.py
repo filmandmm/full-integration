@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..config import PATHS
 from . import load as pc
-from . import hold, release, sources, store, watching
+from . import hold, home, release, sources, store, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
@@ -778,12 +778,24 @@ def _pipeline(j: dict) -> None:
     if j["status"] == "adding":
         _wait_for_resume(j)
         _easiest_first(j, tb)
-    if j["status"] in ("adding", "torbox"):
-        _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
-        try:
-            _torbox(j, s, tb)
-        finally:
-            _end_turn(j)
+    if j["status"] == "torbox":
+        _bring_home(j, s, tb)
+    while j["status"] in ("adding", "torbox"):
+        c = _next_home(j, s)
+        if c:
+            _start_home(j, s, c)
+        else:
+            _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
+            try:
+                _torbox(j, s, tb)
+            finally:
+                _end_turn(j)
+        if j["status"] == "downloading" and j.get("home_hash"):
+            _copy_home(j, s)              # back to "adding" when nobody shares it
+    if j["status"] == "downloading" and j.get("home_hash"):
+        _copy_home(j, s)
+        if j["status"] == "adding":
+            return _pipeline(j)
     if j["status"] == "downloading":
         if not j.get("files"):
             j["files"] = tb.info(j["torbox_id"]).get("files") or []
@@ -854,6 +866,8 @@ def _add_to_torbox(tb, c: dict) -> dict:
     look it up by its hash before trying anything else: asking again, or moving to the next release, would take a
     second of the plan's 3 slots for the same film."""
     try:
+        if home.owns(c, load()) and c.get("cached") and c.get("hash"):     # TorBox has it: the tracker isn't involved
+            return tb.add(magnet=sources.magnet_for(c["hash"], c["title"]), name=c["title"], seed=3)
         if c.get("private") and c.get("torrent_url"):
             blob = request("GET", c["torrent_url"], raw=True, timeout=60)
             return tb.add(torrent=blob, name=c["title"], seed=2)      # private: keep seeding for ratio
@@ -926,12 +940,14 @@ def _waiting(j: dict) -> bool:
         j.get("status") == "adding" or (j.get("status") == "torbox" and not j.get("torbox_id") and bool(j.get("chosen"))))
 
 
-def _ready_now(j: dict, finished: set[str]) -> bool:
+def _ready_now(j: dict, finished: set[str], s) -> bool:
     """Would this waiting film go straight to the PC? TorBox has its copy, or one just as good, ready (_mark_ready), or
     has finished it without anyone here noticing (``finished``: hashes of its finished torrents)."""
     ok, _ = _still_good(j)
     if j["status"] == "adding":
-        return bool(ok and ok[0].get("cached"))
+        return bool(ok and (ok[0].get("cached") or home.wanted(ok[0], s)))
+    if home.owns(j["chosen"], s):
+        return True                                   # _bring_home takes it out of TorBox's queue
     if str(j.get("torbox_hash") or j["chosen"].get("hash") or "").lower() in finished:
         return True
     if j.get("pick") or j.get("upgrade"):             # exactly this release: never swapped for another
@@ -962,7 +978,7 @@ def start_ready() -> list[str]:
         if _waiting(j):                                # it may have moved on while TorBox answered
             if j["status"] == "adding":
                 _put_easiest_first(j)
-            if _ready_now(j, finished):
+            if _ready_now(j, finished, s):
                 ready.append(j)
     with _TURN:
         _READY.clear()
@@ -1026,6 +1042,128 @@ def _switch(j: dict, s, tb, queued: dict | None, search: bool = False) -> bool:
     return True
 
 
+def _chosen(c: dict) -> dict:
+    keep = ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "private", "tracker")
+    return {**{k: c.get(k) for k in keep}, "format": release.fmt(c)}      # source = where it was found, format = release type
+
+
+def _next_home(j: dict, s) -> dict | None:
+    """The release to take next, when it's one that has to come straight to the PC (home.py)."""
+    ok = _still_good(j)[0] if j["status"] == "adding" else []
+    return ok[0] if ok and home.wanted(ok[0], s) else None
+
+
+def _bring_home(j: dict, s, tb) -> None:
+    """A film waiting in TorBox's own queue with a release its tracker doesn't want there: take it out of that queue, so
+    it comes to the PC instead. One that TorBox already started is left alone."""
+    if j.get("torbox_id") or not home.owns(j.get("chosen") or {}, s) or not any(home.owns(c, s) for c in j.get("candidates") or []):
+        return
+    h = j.get("torbox_hash") or j["chosen"].get("hash")
+    try:
+        t, queued = tb.find(h) if h else (None, False)
+        if t and not queued:
+            return                                     # it started a moment ago
+        qid = t["id"] if t else j.get("torbox_queued")
+        if not qid:
+            return
+        tb.delete_queued(qid)
+    except Exception as e:
+        LOG.info("%s: TorBox kept the queued copy: %s", j.get("id"), e)
+        return
+    _seed_update(j, freed_at=time.time(), freed_why="never started: it downloads on the PC instead")
+    for k in ("chosen", "seed_key"):
+        j.pop(k, None)
+    _upd(j, status="adding", torbox_hash=None, torbox_queued=None, torbox_state=None, progress=0.0,
+         msg="taken out of TorBox's queue: this one downloads straight to your PC")
+
+
+def _start_home(j: dict, s, c: dict) -> None:
+    """Hand a release to qBittorrent on this PC. It starts when it's this film's turn (_copy_home)."""
+    _upd(j, msg=f"getting it straight from {c.get('tracker') or 'the tracker'}: {c['title']}")
+    q = home.client(s)                         # not running: _run tries again in a few minutes
+    try:
+        blob = request("GET", c["torrent_url"], raw=True, timeout=60)
+        t = home.parse_torrent(blob)
+    except (ValueError, HTTPError) as e:       # refused, or not a torrent (a login page, say): the next release
+        if isinstance(e, HTTPError) and (not 400 <= (e.code or 0) < 500 or e.code in (408, 429)):
+            raise
+        j.setdefault("stalled_titles", []).append(c.get("title"))
+        _upd(j, msg=f"{c['title']}: {e}; trying the next release")
+        return
+    q.add(blob, home.seed_folder(Path(s.movies_dir), s))
+    _upd(j, status="downloading", home_hash=t["hash"], files=t["files"], chosen={**_chosen(c), "hash": t["hash"]}, torbox_id=None,
+         torbox_hash=None, torbox_queued=None, torbox_state=None, progress=0.0, msg="ready to download to your PC")
+    _track_seed(j, c, {"torrent_id": home_id, "hash": t["hash"]}, s)
+
+
+def _copy_home(j: dict, s) -> None:
+    """Download with qBittorrent, in the same lanes and under the same pauses as every other copy to the PC, then give
+    the film its place in the Plex folder. qBittorrent keeps seeding it (home.tend)."""
+    pc.start()
+    q, h = home.client(s), j["home_hash"]
+    t = q.one(h)
+    if not t:
+        raise RuntimeError("its torrent isn't in qBittorrent any more; press retry")
+    total = sum(f.get("size") or 0 for f in j["files"]) or 1
+    if not home.complete(t):
+        _claim_room(j, s, float(t.get("amount_left") or total))
+    with _LOCK:
+        _LANES.append(j["id"])
+    best, since, told = -1.0, time.time(), None
+    try:
+        while not home.complete(t):
+            if _stopped(j):
+                q.stop(h)
+                if float(t.get("progress") or 0) < home.EARLY and j["id"] in _STOP:
+                    q.delete(h, files=True)            # its own partial file; too little of it to owe anything
+                raise InterruptedError
+            go = not _held() and _my_lane(j)
+            p = float(t.get("progress") or 0)
+            if go and home.stopped(t):
+                q.start(h)
+                since = time.time()
+            elif not go:
+                since = time.time()
+                if not home.stopped(t):
+                    q.stop(h)
+            if p >= best + 0.005:
+                best, since = p, time.time()
+            why = ("downloading to your PC" if go else hold.MSG if hold.on() else
+                   "on hold while a film plays in Plex" if _held() else "waiting its turn to download to your PC")
+            if go and time.time() - since > SLOW_FOR:
+                _step_aside(j)
+                why = "hardly anyone is sharing it right now; it keeps trying"
+            if go and p < home.EARLY and time.time() - since > s.stall_hours * 3600 and not j.get("pick"):
+                q.delete(h, files=True)
+                j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
+                for k in ("home_hash", "files", "chosen", "seed_key"):
+                    j.pop(k, None)
+                _upd(j, status="adding", progress=0.0, msg="nobody shares it; trying the next-best release")
+                return
+            _upd(j, progress=round(0.98 * p, 3), bytes=int(p * total), total_bytes=total, speed=t.get("dlspeed"), eta=t.get("eta"),
+                 **({"msg": why} if why != told else {}))
+            told = why
+            with _TURN:
+                if j["id"] in _SPACE:
+                    _SPACE[j["id"]] = float(t.get("amount_left") or 0)
+            time.sleep(2)
+            t = q.one(h) or t
+    finally:
+        with _LOCK:
+            if j["id"] in _LANES:
+                _LANES.remove(j["id"])
+    q.start(h)                                         # seed straight away
+    _seed_update(j, finished_at=time.time())
+    files = release.pick_files(j["files"], s.download_subtitles)
+    if not files:
+        raise RuntimeError("the torrent has no video file")
+    at = dict(zip([f["name"] for f in j["files"]], home.paths(q, h)))
+    folder = _replaces(j, s, files[0])
+    for i, f in enumerate(files):
+        home.link(at[f["name"]], _file_dest(j, s, files, i))
+    _saved(j, s, files, folder)
+
+
 def _torbox(j: dict, s, tb) -> None:
     """Add the film to TorBox and wait for it there. A stalled or lost torrent goes round again with the next
     release (a loop, not recursion, so a long run of swaps can't exhaust the stack)."""
@@ -1039,6 +1177,11 @@ def _torbox(j: dict, s, tb) -> None:
                     raise InterruptedError
                 if (c.get("hash") or "").lower() in _stalled_hashes(j) or c.get("title") in j.get("stalled_titles", []):
                     continue
+                if home.wanted(c, s):      # its tracker forbids TorBox: this one comes straight to the PC
+                    j["candidates"] = [c] + [x for x in j["candidates"] if x is not c]
+                    return
+                if home.owns(c, s) and not c.get("cached"):
+                    continue
                 try:
                     _upd(j, msg=f"adding to TorBox: {c['title']}  [{', '.join(c.get('why', [])[:4])}]")
                     r = _add_to_torbox(tb, c) or {}
@@ -1051,9 +1194,10 @@ def _torbox(j: dict, s, tb) -> None:
                         except Exception as e:
                             LOG.warning("cancel %s: couldn't take it back off TorBox: %s", j.get("id"), e)
                         raise InterruptedError
-                    chosen = {k: c.get(k) for k in
-                              ("title", "size", "seeders", "source", "res", "group", "cached", "why", "hash", "private", "tracker")}
-                    chosen["format"] = release.fmt(c)         # source = where it was found, format = release type
+                    chosen = _chosen(c)
+                    if home.owns(c, s):
+                        chosen["private"] = False              # taken from TorBox's own copy: nothing is owed
+                        c = {**c, "private": False}
                     _track_seed(j, c, r, s)
                     _upd(j, status="torbox", torbox_id=r.get("torrent_id"), torbox_hash=r.get("hash") or c.get("hash"),
                          torbox_queued=r.get("queued_id"), chosen=chosen,
@@ -1381,21 +1525,11 @@ def _copy_files(j: dict, s, tb) -> None:
         files = release.pick_files(j.get("files") or tb.info(j["torbox_id"]).get("files") or [], s.download_subtitles)
         if not files:
             raise RuntimeError("the torrent has no video file")
-        name = _name(j, files[0])
-        folder = _dest(j, s, files[0]).parent
-        if j.get("upgrade") and "replaces" not in j and folder.is_dir():
-            j["replaces"] = [x.name for x in folder.iterdir() if x.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in x.name]
+        folder = _replaces(j, s, files[0])
         total = sum(f.get("size") or 0 for f in files) or 1
         done_before = 0
-        main_ext = os.path.splitext(files[0]["name"])[1].lower()
         for i, f in enumerate(files):
-            ext = os.path.splitext(f["name"])[1].lower()
-            if i == 0:
-                dest = _dest(j, s, f)
-            else:   # keep subtitle language hints: 'Movie.2014.1080p-GROUP.en.srt'
-                stem = os.path.splitext(os.path.basename(f.get("short_name") or f["name"]))[0]
-                lang = stem.rsplit(".", 1)[-1] if "." in stem and len(stem.rsplit(".", 1)[-1]) <= 12 else safe_name(stem)[:30]
-                dest = folder / f"{name}.{lang}{ext}"
+            dest = _file_dest(j, s, files, i)
             if dest.exists() and dest.stat().st_size == (f.get("size") or -1):
                 done_before += f.get("size") or 0
                 continue
@@ -1451,15 +1585,40 @@ def _copy_files(j: dict, s, tb) -> None:
                             raise InterruptedError
                         time.sleep(1)
             done_before += f.get("size") or 0
-        with _TURN:
-            _SPACE.pop(j["id"], None)
-        try:
-            _inspect(j, _dest(j, s, files[0]))
-        except Exception as e:                     # an inspection problem never fails a film
-            LOG.warning("ffprobe of %s failed: %s", j.get("id"), e)
-        if j.get("upgrade"):
-            _swap_in(j, _dest(j, s, files[0]), files[0].get("size"))
-        _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, video=name + main_ext, msg=f"saved to {folder}")
+        _saved(j, s, files, folder)
+
+
+def _replaces(j: dict, s, f: dict) -> Path:
+    """The film's folder. For an upgrade, first note which copies the new one will replace."""
+    folder = _dest(j, s, f).parent
+    if j.get("upgrade") and "replaces" not in j and folder.is_dir():
+        j["replaces"] = [x.name for x in folder.iterdir() if x.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in x.name]
+    return folder
+
+
+def _file_dest(j: dict, s, files: list[dict], i: int) -> Path:
+    """Where file ``i`` goes: the film itself first, then its subtitles, keeping their language hints
+    ('Movie.2014.1080p-GROUP.en.srt')."""
+    f = files[i]
+    if i == 0:
+        return _dest(j, s, f)
+    stem, ext = os.path.splitext(os.path.basename(f.get("short_name") or f["name"]))
+    lang = stem.rsplit(".", 1)[-1] if "." in stem and len(stem.rsplit(".", 1)[-1]) <= 12 else safe_name(stem)[:30]
+    return _dest(j, s, files[0]).parent / f"{_name(j, files[0])}.{lang}{ext.lower()}"
+
+
+def _saved(j: dict, s, files: list[dict], folder: Path) -> None:
+    """The film is complete on the drive: look inside it, swap an upgrade in, and hand it to Plex."""
+    with _TURN:
+        _SPACE.pop(j["id"], None)
+    try:
+        _inspect(j, _dest(j, s, files[0]))
+    except Exception as e:                         # an inspection problem never fails a film
+        LOG.warning("ffprobe of %s failed: %s", j.get("id"), e)
+    if j.get("upgrade"):
+        _swap_in(j, _dest(j, s, files[0]), files[0].get("size"))
+    main_ext = os.path.splitext(files[0]["name"])[1].lower()
+    _upd(j, status="scanning", folder=str(folder), main_ext=main_ext, video=_name(j, files[0]) + main_ext, msg=f"saved to {folder}")
 
 
 def _plex_up(j: dict, plex, tries: int = 240) -> None:
@@ -1532,6 +1691,7 @@ def _finish(j: dict, s, tb, plex) -> None:
 # seedpool) counts a torrent you stop early as a hit-and-run, so those keep seeding until the window in
 # PRIVATE_SEED_HOURS has passed since TorBox finished it (240 h by default) or the ratio reaches PRIVATE_MIN_RATIO,
 # then release_seeds() stops them by itself. Nothing is ever deleted from TorBox here.
+home_id = "home"                                # a seeding record's TorBox id when qBittorrent on this PC has it instead
 _SEED_T: dict = {"thread": None, "last": None}
 SEED_EVERY = 30 * 60
 GONE_AFTER = 4                                  # missing from this many checks in a row (2 hours): it's really gone
@@ -1663,6 +1823,8 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
     by_h = {str(h).lower(): t for t in mine for h in [t.get("hash"), *(t.get("alternative_hashes") or [])] if h}
     out = []
     for r in rows:
+        if r.get("torbox_id") == home_id:
+            continue              # seeded from this PC: home.tend looks after it
         t = by_id.get(str(r.get("torbox_id"))) or by_h.get(str(r.get("hash") or "").lower())
         if not t:
             if not r.get("finished_at"):

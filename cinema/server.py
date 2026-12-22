@@ -261,7 +261,7 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/plex/status":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
-            from .acquire import hold, jobs
+            from .acquire import hold, home, jobs
             from .acquire.settings import load
             try:
                 from .acquire import autopilot
@@ -272,7 +272,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
-                                    "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(),
+                                    "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(), "home": home.status(),
                                     "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
@@ -479,6 +479,7 @@ def _resume_jobs() -> None:
 PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # no copying while a film plays in Plex
          ("Add to Plex resume", "cinema.server", "_resume_jobs"),
          ("private-tracker seed guard", "cinema.acquire.jobs", "start_seed_guard"),
+         ("seeding from this PC", "cinema.acquire.home", "start"),          # private trackers through qBittorrent
          ("Add to Plex self-heal", "cinema.acquire.selfheal", "start"),     # failed films are tried again by themselves
          ("Plex health monitor", "cinema.plexhealth", "start"),             # watches Plex every 15 s
          ("Plex autopilot", "cinema.acquire.autopilot", "start"),           # fills Plex from recommendations
@@ -486,10 +487,11 @@ PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # n
 
 
 def _problems() -> dict[str, str]:
-    """Parts that didn't start, plus a backup that keeps failing (it must never fail quietly)."""
+    """Parts that didn't start, plus a backup or seeding that keeps failing (they must never fail quietly)."""
     from . import backup
-    bad = backup.problem()
-    return {**STARTUP_PROBLEMS, **({"nightly backup": bad} if bad else {})}
+    from .acquire import home
+    bad = {"nightly backup": backup.problem(), "seeding from this PC": home.problem()}
+    return {**STARTUP_PROBLEMS, **{k: v for k, v in bad.items() if v}}
 
 
 def _log_to_file() -> None:

@@ -60,9 +60,9 @@ def _restart_from(j: dict) -> tuple[str, str]:
     """(status to continue from, message). Clears what a fresh search must not inherit."""
     if _on_pc(j):
         return "scanning", "trying again by itself: the film is on your PC, so only Plex needs to pick it up"
-    if j.get("failed_from") == "downloading" and j.get("torbox_id") and not j.get("heals"):
+    if j.get("failed_from") == "downloading" and (j.get("torbox_id") or j.get("home_hash")) and not j.get("heals"):
         return "downloading", "trying again by itself: carrying on with the copy to your PC"
-    for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates", "folder",
+    for k in ("torbox_id", "torbox_hash", "torbox_state", "torbox_queued", "files", "chosen", "candidates", "folder", "home_hash",
               "video", "stalled", "stalled_titles", "_best_p", "_best_t", "_nudged", "bytes", "total_bytes"):
         j.pop(k, None)                 # stalled_ids stays: free_slots needs it to know those torrents are ours
     j["progress"] = 0.0

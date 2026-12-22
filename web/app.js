@@ -247,13 +247,13 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0;
+        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null;
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         // a status answer that left before a live update arrived must not put the older state back
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify([S.plex.pausedAll, jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
+        const sig = JSON.stringify([S.plex.pausedAll, S.plex.home && [S.plex.home.up, S.plex.home.seeding, S.plex.home.owed], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -1177,13 +1177,20 @@
     const pts = v.map((x, i) => `${(i / Math.max(1, v.length - 1)) * W},${H - (x / m) * (H - 4) - 2}`).join(" ");
     return `<div class="hspark"><span class="small muted">${h(label)}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>`;
   }
+  function seedLine(m) {   // films a private tracker wants shared, seeded from this PC (cinema/acquire/home.py)
+    if (!m) return "";
+    const films = (n) => `${n} film${n === 1 ? "" : "s"}`;
+    if (!m.up) return `<p class="small bad" role="status">qBittorrent isn't running on your PC, so private-tracker films aren't being seeded.</p>`;
+    const say = m.seeding ? `Seeding ${films(m.seeding)} from your PC${m.owed ? ` · ${m.owed} to go` : ""}` : m.owed ? `${films(m.owed)} still to seed from your PC` : "";
+    return say && `<p class="small muted">${say}</p>`;
+  }
   V.downloads = () => {
     const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
     if (!S.server) return title + `<div class="empty">Open the app from your PC or over Tailscale to see downloads.</div>`;
     const js = [...(S.plex.all || [])], one = js.filter((j) => j.status === "paused").length;
     const head = title + (S.plex.pausedAll
       ? `<div class="panel dl-all on" role="status"><div><b>All downloads are paused</b><p class="small muted">Nothing copies to your PC and no new film starts. Partly copied films keep what they have, and TorBox finishes what it already started on its own servers.${one ? ` ${one === 1 ? "The film you paused by itself stays paused." : `The ${one} films you paused one by one stay paused.`}` : ""}</p></div><button class="btn primary" data-pauseall="0">Resume all downloads</button></div>`
-      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`);
+      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + seedLine(S.plex.home);
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
     const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
     const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = (j.log || []).at(-1) || "";

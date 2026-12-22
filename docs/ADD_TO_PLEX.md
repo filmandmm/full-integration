@@ -112,8 +112,8 @@ stop the app and unzip the file over the app's folder. If a backup fails, the ap
 ## Read before you turn on private trackers
 
 - **Check each tracker's rules on cloud clients.** Many private trackers ban debrid and cloud torrent
-  clients. Neither TorrentLeech's nor seedpool's rules are public, so read them after you log in, or ask
-  staff, before you send their torrents to TorBox.
+  clients. TorrentLeech's wiki says any debrid service "will eventually lead to your account being disabled" (checked
+  December 2026), so use it from your own PC (next section). seedpool's rules aren't public: read them after you log in.
 - **The app keeps private torrents seeding**, but TorBox may not: it adds them with TorBox's *always seed* setting, yet
   finished ones were seen to stop about a day later (December 2026, plan without long-term seeding). So a private copy
   is only taken when nothing as good is public or ready.
@@ -121,6 +121,29 @@ stop the app and unzip the file over the app's folder. If a backup fails, the ap
 - **Keep the app private.** The server only listens on your own PC (`127.0.0.1`). Reach it from your
   phone through Tailscale (see README), never by opening a port to the internet. Download requests from
   other websites are refused.
+
+## Private trackers from your own PC
+
+With `QBIT_URL` set, films from the trackers in `HOME_TRACKERS` (TorrentLeech by default) skip TorBox. qBittorrent, which
+is free, downloads and seeds them on this PC (`cinema/acquire/home.py`).
+
+1. In qBittorrent, open Tools > Options > Web UI. Turn it on, set the address to `127.0.0.1`, and tick *Bypass
+   authentication for clients on localhost*.
+2. Put `QBIT_URL=http://127.0.0.1:8080` (your port) in `.env` and restart the app.
+
+What happens then:
+
+- **New films** download into `CinemaSeeding` at the top of the film's drive. The Plex folder gets a hard link: a second
+  name for the same file, so it takes no extra space.
+- **Films TorBox stopped seeding too early** are checked against their torrent and seeded from the copy you have, one at a
+  time. A copy that differs anywhere is left alone. `python -m cinema seed-plan` lists them and changes nothing.
+- **Seeding stops** after `PRIVATE_SEED_HOURS` or at `PRIVATE_MIN_RATIO`, plus 5%. The second name goes a month later.
+- **Uploads** stay under `HOME_UPLOAD_KBPS`, and drop to 30 KB/s while a film plays in Plex or downloads are paused.
+- A release TorBox already holds still comes from TorBox, because the tracker isn't involved.
+
+Other members of the tracker can see your home internet address, as with any torrent program. The PC has to stay on, and
+a film that's still seeding shouldn't be moved. The app turns off DHT, PeX, local discovery and queueing in qBittorrent,
+because private trackers require it; this applies to every torrent in it.
 
 ## API references (checked 2026-12-13)
 

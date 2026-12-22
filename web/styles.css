@@ -595,7 +595,7 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dl-all { margin: 14px 0 4px; }
 .dl-all.on { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center; justify-content: space-between; border-left: 3px solid var(--accent); }
 .dl-all.on > div { flex: 1 1 260px; } .dl-all.on p { margin: 4px 0 0; }
-.small.bad { color: #e07a73; }
+.small.bad { color: var(--bad); }
 
 /* Discover sections */
 .dnav{position:sticky;top:0;z-index:5;display:flex;gap:6px;overflow-x:auto;padding:10px 0;margin:10px 0 4px;background:var(--bg,#14100c);scrollbar-width:none}

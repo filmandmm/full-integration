@@ -66,6 +66,13 @@ class AcquireSettings:
     # this many hours after it finished, or until its ratio reaches PRIVATE_MIN_RATIO; public ones stop at once.
     private_seed_hours: float = field(default_factory=lambda: _f("PRIVATE_SEED_HOURS", 240))
     private_min_ratio: float = field(default_factory=lambda: _f("PRIVATE_MIN_RATIO", 1.0))
+    # --- Private trackers from this PC (cinema/acquire/home.py). Off until QBIT_URL is set: qBittorrent's Web UI on this PC
+    # with "bypass authentication for clients on localhost" on. Trackers named here are never used through TorBox then.
+    qbit_url: str = field(default_factory=lambda: _s("QBIT_URL").rstrip("/"))             # e.g. http://127.0.0.1:8080
+    qbit_exe: str = field(default_factory=lambda: _s("QBIT_EXE", r"C:\Program Files\qBittorrent\qbittorrent.exe"))
+    home_trackers: str = field(default_factory=lambda: _s("HOME_TRACKERS", "torrentleech"))
+    home_upload_kbps: float = field(default_factory=lambda: _f("HOME_UPLOAD_KBPS", 1500))   # kilobytes a second, all films together
+    home_seed_dir: str = field(default_factory=lambda: _s("HOME_SEED_DIR"))                # blank = CinemaSeeding on each film's drive
     # --- Phone alerts via ntfy (free; off unless NTFY_TOPIC is set). Pick a long, unguessable topic name.
     ntfy_topic: str = field(default_factory=lambda: _s("NTFY_TOPIC"))
     ntfy_url: str = field(default_factory=lambda: _s("NTFY_URL", "https://ntfy.sh").rstrip("/"))

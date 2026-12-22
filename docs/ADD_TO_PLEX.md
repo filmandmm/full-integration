@@ -22,6 +22,9 @@ panel at the top of every film sheet. When you press it, the app does the rest o
 The button shows live progress: *Finding release… → TorBox 40% → To Plex 71% → In Plex ✓*.
 
 - **Stop** cancels a job.
+- **Pause all downloads**, at the top of the Downloads page, stops every copy to your PC and holds every new film,
+  autopilot's included, until you press **Resume all downloads**. Partly copied films keep what they have, films you
+  paused one by one stay paused, and TorBox finishes what it already started on its own servers. It survives a restart.
 - **Choose release** lists every release found, with its score and reasons. Press *Use* on a different one if you want it.
 - Jobs survive a restart: anything waiting or downloading picks up where it left off when the app starts again.
 

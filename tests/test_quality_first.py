@@ -1,5 +1,6 @@
 """2026-12-21: where a film comes from doesn't matter, "i want the highest quality always". A copy that is easier to
 get replaces the one picked only when nothing is lost, and a film stuck in TorBox's queue looks for such a copy."""
+import os
 import sqlite3
 import time
 import zipfile
@@ -276,6 +277,7 @@ def test_a_damaged_database_is_reported_and_old_backups_stay(home, monkeypatch):
     d = home / "b"; d.mkdir()
     monkeypatch.setenv("BACKUP_DIR", str(d))
     (d / "cinema-2020-01-01.zip").write_bytes(b"old")
+    os.utime(d / "cinema-2020-01-01.zip", (1.6e9, 1.6e9))    # really old, so a backup is due before 4 AM too
     (home / "app/data/state/other.db").write_bytes(b"not a database, just bytes " * 200)
     backup._pass()
     assert backup.problem() and [p.name for p in backup.existing(d)] == ["cinema-2020-01-01.zip"]

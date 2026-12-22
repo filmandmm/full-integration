@@ -592,6 +592,9 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dl-bar i { display: block; height: 100%; background: var(--accent); transition: width .6s ease; }
 .dl[data-st="failed"] .dl-bar i { background: #c0504d; }
 .dl-path { font-family: ui-monospace, monospace; opacity: .7; word-break: break-all; }
+.dl-all { margin: 14px 0 4px; }
+.dl-all.on { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center; justify-content: space-between; border-left: 3px solid var(--accent); }
+.dl-all.on > div { flex: 1 1 260px; } .dl-all.on p { margin: 4px 0 0; }
 .small.bad { color: #e07a73; }
 
 /* Discover sections */

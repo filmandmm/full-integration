@@ -261,7 +261,7 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/plex/status":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
-            from .acquire import jobs
+            from .acquire import hold, jobs
             from .acquire.settings import load
             try:
                 from .acquire import autopilot
@@ -272,7 +272,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
-                                    "plex_links": links, "unwatched": unwatched,
+                                    "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(),
                                     "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
@@ -400,6 +400,9 @@ class Handler(SimpleHTTPRequestHandler):
             from .acquire import jobs
             f = jobs.pause if self.path.endswith("pause") else jobs.resume
             return self._json(200, {"ok": f(str(body.get("id") or ""))})
+        if self.path in ("/api/plex/pause-all", "/api/plex/resume-all"):
+            from .acquire import hold
+            return self._json(200, {"ok": True, "paused_all": hold.switch(self.path.endswith("pause-all"))})
         if self.path == "/api/plex/size":
             from .acquire import jobs
             return self._json(200, {"ok": jobs.answer_size(str(body.get("id") or ""), bool(body.get("big")))})

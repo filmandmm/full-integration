@@ -42,7 +42,7 @@ class Client:
     """qBittorrent: real files on disk, piece checks included."""
 
     def __init__(self):
-        self.t, self.data, self.log, self.limit = {}, {}, [], None
+        self.t, self.data, self.log, self.limit, self.tr = {}, {}, [], None, {}
 
     def know(self, blob, data):
         self.data[home.parse_torrent(blob)["hash"]] = data
@@ -90,13 +90,32 @@ class Client:
                              "completion_on": time.time()}
 
     def start(self, h):
+        home._STOPPED_HERE.pop(h, None)               # the real client keeps this list too
         self.log.append(("start", h))
         t = self.t[h]
         t["state"] = "stalledUP" if t["progress"] >= 1 else "downloading"
 
     def stop(self, h):
+        home._STOPPED_HERE[h] = time.time()
         self.log.append(("stop", h))
         self.t[h]["state"] = "pausedUP" if self.t[h]["progress"] >= 1 else "pausedDL"
+
+    def pause_in_qbittorrent(self, h):
+        """You, pressing pause in qBittorrent's own window: the app isn't told."""
+        self.t[h]["state"] = "stoppedUP" if self.t[h]["progress"] >= 1 else "stoppedDL"
+
+    def no_share_limit(self, h):
+        self.log.append(("no_share_limit", h))
+
+    def force_start(self, h):
+        self.log.append(("force_start", h))
+        self.t[h]["state"] = "forcedUP"
+
+    def torrent_upload_limit(self, hashes, n):
+        self.limit, self.limited = n, list(hashes)
+
+    def trackers(self, h):
+        return self.tr.get(h, [{"url": "** [DHT] **", "status": 0}, {"url": "https://tracker.example-host/a/user", "status": 2, "msg": ""}])
 
     def recheck(self, h):
         self.t[h]["state"] = "checkingUP"
@@ -104,9 +123,6 @@ class Client:
     def delete(self, h, files=False):
         self.log.append(("delete", h, files))
         self.t.pop(h)
-
-    def upload_limit(self, n):
-        self.limit = n
 
 
 @pytest.fixture
@@ -274,10 +290,13 @@ def test_the_only_copy_left_is_never_removed(pc):
 
 def test_uploads_slow_down_while_a_film_plays(pc, monkeypatch):
     home._limit(pc.c, pc.s)
-    assert pc.c.limit == 1_500_000
+    assert pc.c.limit is None                                               # nothing of ours seeds: nothing is set
+    home._S["running"] = {"a" * 40, "b" * 40}
+    home._limit(pc.c, pc.s)
+    assert pc.c.limit == 750_000 and sorted(pc.c.limited) == ["a" * 40, "b" * 40]   # the cap, shared out per torrent
     monkeypatch.setattr(watching, "holding", lambda now=None: "Shield")
     home._limit(pc.c, pc.s)
-    assert pc.c.limit == 30_000
+    assert pc.c.limit == 15_000
 
 
 # ------------------------------------------------------------------------------------------------ new downloads

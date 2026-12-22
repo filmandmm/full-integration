@@ -23,12 +23,14 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from ..config import PATHS
 from . import hold, release, store, watching
-from .http import HTTPError, multipart, request
+from .http import UA, HTTPError, multipart, request
 from .settings import load
 
 LOG = logging.getLogger(__name__)
@@ -41,12 +43,19 @@ TICK, TEND_EVERY, REPAY_EVERY = 10, 5 * 60, 2 * 60
 TIDY_AFTER = 30 * 86400                   # a film that has done its share keeps its second name this long
 KICK_EVERY = 3600                         # a torrent in qBittorrent's error state is started again at most this often
 AGAIN = 7 * 86400                         # a film that couldn't be seeded is looked at again after this long
-PREFS = {"dht": False, "pex": False, "lsd": False,                          # private trackers forbid all three
-         "queueing_enabled": False,                                         # else only a few torrents seed at once
-         "max_ratio_enabled": False, "max_seeding_time_enabled": False, "max_inactive_seeding_time_enabled": False,
-         "temp_path_enabled": False, "incomplete_files_ext": False, "max_active_checking_torrents": 1}
-_S: dict = {"thread": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {}, "skip": {}, "kicked": {}}
+# qBittorrent's own settings are left alone (other torrents may live there): a private torrent keeps DHT, PeX and LSD
+# off by itself, and the share limits, the upload cap and queueing are set on the app's own torrents only.
+UP_FOR = 120                              # qBittorrent counts as up while its last good answer is this recent
+RECOVER_TRIES, RECOVER_WITHIN = 3, 6 * 3600   # a seed that keeps stopping is started again this often, then reported
+def _fresh() -> dict:
+    return {"thread": None, "repay": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {},
+            "skip": {}, "kicked": {}, "q": None, "last_ok": 0.0, "error": "", "auth": "", "beat": 0.0, "restarted": False,
+            "limited": set(), "running": None, "recover": {}, "recoveries": 0, "queueing": False, "kv": {}, "said_gone": set()}
+
+
+_S: dict = _fresh()
 _LOCK = threading.Lock()
+_START = threading.Lock()
 
 
 def on(s=None) -> bool:
@@ -110,50 +119,130 @@ def parse_torrent(blob: bytes) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ qBittorrent
-class Qbit:
-    """qBittorrent's Web API on this PC, with its "skip the password on localhost" setting on. Speaks 4.6 and 5.x."""
+class Refused(RuntimeError):
+    """qBittorrent answered, but won't let the app in (no password set, a wrong one, or too many wrong tries)."""
 
-    def __init__(self, url: str):
-        self.url = url.rstrip("/") + "/api/v2/"
+
+class BadAnswer(RuntimeError):
+    """qBittorrent answered with something its Web API never sends (a web page, a cut-off reply)."""
+
+
+_STOPPED_HERE: dict[str, float] = {}     # hash -> when the app itself stopped it (a stop not listed here was yours)
+
+
+def _rows(r, what: str) -> list[dict]:
+    if r is None or r == "":
+        return []
+    if isinstance(r, list) and all(isinstance(x, dict) for x in r):
+        return r
+    raise BadAnswer(f"qBittorrent's answer about {what} isn't what its Web API sends")
+
+
+class Qbit:
+    """qBittorrent's Web API on this PC. Speaks 4.6 and 5.x. Logs in with QBIT_USERNAME/QBIT_PASSWORD when they're
+    set (once, then again only when the session ends); without them its "skip the password on localhost" option
+    has to be on. Every answer is checked before it's used."""
+
+    def __init__(self, url: str, user: str = "", password: str = ""):
+        self.base = url.rstrip("/")
+        self.url = self.base + "/api/v2/"
+        self.user, self.password, self.cookie = user, password, None
+
+    def _headers(self, extra: dict | None = None) -> dict:
+        h = {"Referer": self.base + "/", "Origin": self.base}       # its cross-site check wants both to match
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        return {**h, **(extra or {})}
+
+    def login(self) -> None:
+        if not self.password:
+            raise Refused("qBittorrent asks for a password: put its Web UI login in .env (QBIT_USERNAME, QBIT_PASSWORD) "
+                          "or tick \"Bypass authentication for clients on localhost\" in its Web UI options")
+        body = urllib.parse.urlencode({"username": self.user, "password": self.password}).encode()
+        req = urllib.request.Request(self.url + "auth/login", data=body, method="POST",
+                                     headers=self._headers({"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}))
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                said = r.read(200).decode("utf-8", "replace").strip()
+                cookies = r.headers.get_all("Set-Cookie") or []
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                raise Refused("qBittorrent has locked the app out after too many wrong passwords; it lets it try "
+                              "again after a while (Web UI options: ban duration)") from None
+            raise HTTPError(e.code, "qBittorrent's login didn't work") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            raise HTTPError(0, f"cannot reach qBittorrent: {e}") from None
+        if said != "Ok.":                           # a 200 with "Fails." is a wrong name or password
+            raise Refused("qBittorrent turned down the username or password in .env")
+        sid = next((c.split(";", 1)[0].strip() for c in cookies
+                    if re.match(r"\s*(SID|QBT_SID_\d+)=", c)), None)
+        if not sid:                                 # 4.x calls it SID, 5.x QBT_SID_<port>
+            raise BadAnswer("qBittorrent accepted the login but sent no session cookie")
+        self.cookie = sid
+
+    def _call(self, method: str, path: str, *, params: dict | None = None, data: bytes | None = None,
+              headers: dict | None = None, timeout: float = 30):
+        for again in (False, True):
+            try:
+                return request(method, self.url + path, params=params, data=data, headers=self._headers(headers),
+                               timeout=timeout, retries=0)
+            except HTTPError as e:
+                if e.code != 403:
+                    raise
+                if again:
+                    raise Refused("qBittorrent still refuses the app after logging in (HTTP 403)") from None
+                self.cookie = None
+                self.login()                        # no session yet, or it ran out: log in once and try again
 
     def _get(self, path: str, **params):
-        return request("GET", self.url + path, params=params or None, timeout=30, retries=0)
+        return self._call("GET", path, params=params or None)
 
     def _post(self, path: str, **fields):
-        return request("POST", self.url + path, data=urllib.parse.urlencode(fields).encode(), timeout=60, retries=0,
-                       headers={"Content-Type": "application/x-www-form-urlencoded"})
+        return self._call("POST", path, data=urllib.parse.urlencode(fields).encode(), timeout=60,
+                          headers={"Content-Type": "application/x-www-form-urlencoded"})
 
     def version(self) -> str:
-        return str(self._get("app/version") or "")
+        v = self._get("app/version")
+        if not isinstance(v, str) or not re.fullmatch(r"v?\d+(\.\d+)+\S{0,20}", v.strip()):
+            raise BadAnswer("qBittorrent's version answer isn't a version")
+        return v.strip()
 
-    def set_prefs(self, prefs: dict) -> None:
-        import json
-        self._post("app/setPreferences", json=json.dumps(prefs))
-
-    def upload_limit(self, bytes_s: int) -> None:
-        self._post("transfer/setUploadLimit", limit=int(bytes_s))
+    def prefs(self) -> dict:
+        r = self._get("app/preferences")
+        if not isinstance(r, dict):
+            raise BadAnswer("qBittorrent's preferences answer isn't a list of settings")
+        return r
 
     def mine(self) -> list[dict]:
-        return self._get("torrents/info", category=CATEGORY) or []
+        return _rows(self._get("torrents/info", category=CATEGORY), "its torrents")
 
     def one(self, h: str) -> dict | None:
-        r = self._get("torrents/info", hashes=h)
-        return r[0] if isinstance(r, list) and r else None
+        r = _rows(self._get("torrents/info", hashes=h), "a torrent")
+        return r[0] if r else None
 
     def files(self, h: str) -> list[dict]:
-        return self._get("torrents/files", hash=h) or []
+        return _rows(self._get("torrents/files", hash=h), "a torrent's files")
+
+    def trackers(self, h: str) -> list[dict]:
+        return _rows(self._get("torrents/trackers", hash=h), "a torrent's trackers")
 
     def pieces(self, h: str) -> list[int]:
         """One number per piece of the torrent: 2 = here and matching."""
-        return self._get("torrents/pieceStates", hash=h) or []
+        r = self._get("torrents/pieceStates", hash=h)
+        if r is None:
+            return []
+        if not isinstance(r, list) or not all(isinstance(x, int) for x in r):
+            raise BadAnswer("qBittorrent's piece check answer isn't a list of pieces")
+        return r
 
     def add(self, blob: bytes, folder: Path) -> None:
         """Added stopped. It only counts once qBittorrent lists it (the answer differs between versions)."""
         body, ct = multipart({"savepath": str(folder), "category": CATEGORY, "autoTMM": "false", "contentLayout": "Original",
                               "paused": "true", "stopped": "true"}, {"torrents": ("film.torrent", blob)})
         h = parse_torrent(blob)["hash"]
+        _STOPPED_HERE[h] = time.time()
         try:
-            request("POST", self.url + "torrents/add", data=body, headers={"Content-Type": ct}, timeout=60, retries=0)
+            self._call("POST", "torrents/add", data=body, headers={"Content-Type": ct}, timeout=60)
         except HTTPError as e:
             if e.code != 409:             # 409: it already has this torrent
                 raise
@@ -172,9 +261,11 @@ class Qbit:
             self._post("torrents/" + old, hashes=h)          # before qBittorrent 5
 
     def start(self, h: str) -> None:
+        _STOPPED_HERE.pop(h.lower(), None)
         self._new_or_old("start", "resume", h)
 
     def stop(self, h: str) -> None:
+        _STOPPED_HERE[h.lower()] = time.time()
         self._new_or_old("stop", "pause", h)
 
     def recheck(self, h: str) -> None:
@@ -182,6 +273,23 @@ class Qbit:
 
     def delete(self, h: str, files: bool = False) -> None:
         self._post("torrents/delete", hashes=h, deleteFiles="true" if files else "false")
+
+    def no_share_limit(self, h: str) -> None:
+        """This torrent ignores qBittorrent's own "stop at ratio / after so long" settings: its share is the app's
+        to judge. Set on the torrent itself, so your other torrents keep your settings."""
+        try:
+            self._post("torrents/setShareLimits", hashes=h, ratioLimit=-1, seedingTimeLimit=-1, inactiveSeedingTimeLimit=-1)
+        except HTTPError as e:
+            if e.code != 400:
+                raise
+            self._post("torrents/setShareLimits", hashes=h, ratioLimit=-1, seedingTimeLimit=-1)   # before 4.6
+
+    def force_start(self, h: str) -> None:
+        """Seed even when qBittorrent's queue would hold it back (queueing is your setting, left as it is)."""
+        self._post("torrents/setForceStart", hashes=h, value="true")
+
+    def torrent_upload_limit(self, hashes: list[str], bytes_s: int) -> None:
+        self._post("torrents/setUploadLimit", hashes="|".join(hashes), limit=int(bytes_s))
 
 
 def stopped(t: dict) -> bool:
@@ -214,21 +322,38 @@ def _launch(s) -> None:
         LOG.warning("couldn't start qBittorrent: %s", e)
 
 
+def _down(why: str) -> None:
+    _S["down_since"] = _S["down_since"] or time.time()
+    _S["error"], _S["ready"], _S["limit"] = why, None, None
+
+
 def client(s=None) -> Qbit:
-    """qBittorrent, set up for private trackers. Not answering: it's started, and the caller tries again later."""
+    """qBittorrent, checked to be answering. Not answering: it's started, and the caller tries again later. Answering
+    but refusing the app (login) or talking nonsense: said so, and it isn't started a second time."""
     s = s or load()
-    q = Qbit(s.qbit_url)
+    key = (s.qbit_url, getattr(s, "qbit_user", ""), getattr(s, "qbit_password", ""))
+    if not _S["q"] or _S["q"][0] != key:
+        _S["q"] = (key, Qbit(*key))                 # kept, so a login lasts as long as qBittorrent's session does
+    q = _S["q"][1]
     try:
         v = q.version()
-    except HTTPError:
-        _S["down_since"] = _S["down_since"] or time.time()
-        _S["ready"] = _S["limit"] = None
+    except HTTPError as e:
+        _down(f"qBittorrent isn't answering at {s.qbit_url} ({e})")
         _launch(s)
         raise
-    _S["down_since"] = None
+    except (Refused, BadAnswer) as e:
+        _down(str(e))
+        raise
+    if _S["down_since"]:
+        _S["restarted"] = True     # it was away: a seed found stopped next was interrupted, not paused by you
+    _S.update(down_since=None, last_ok=time.time(), error="", auth="password" if q.cookie else "localhost bypass")
     if _S["ready"] != (s.qbit_url, v):
-        q.set_prefs(PREFS)
         _S["ready"] = (s.qbit_url, v)
+        _S["limited"], _S["limit"] = set(), None
+        try:
+            _S["queueing"] = bool(q.prefs().get("queueing_enabled"))
+        except (HTTPError, BadAnswer):
+            _S["queueing"] = True                   # unknown: queued seeds get started by force, which is harmless
     return q
 
 
@@ -236,7 +361,10 @@ def problem() -> str:
     if not on():
         return ""
     if _S["down_since"] and time.time() - _S["down_since"] > 1800:
-        return "qBittorrent isn't answering, so films from private trackers aren't being seeded"
+        return f"{_S['error'] or 'qBittorrent is not answering'}, so films from private trackers aren't being seeded"
+    w = workers()
+    if w != "ok":
+        return f"the seeding worker has {w}, so films from private trackers aren't being looked after"
     return ""
 
 
@@ -248,21 +376,46 @@ def seed_folder(near: Path, s) -> Path:
     return Path(near.anchor) / FOLDER if near.drive else Path(near).parent / FOLDER
 
 
-def link(src: Path, dst: Path) -> None:
-    """Give the file a second name. Where the drive can't do that, copy it."""
+def _same_bytes(a: Path, b: Path, window: int = 1 << 20) -> bool:
+    """Two files of the same size hold the same bytes at the start, middle and end (a film is never re-read whole)."""
+    n = a.stat().st_size
+    if n != b.stat().st_size:
+        return False
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        for at in dict.fromkeys((0, max(0, n // 2 - window // 2), max(0, n - window))):
+            fa.seek(at)
+            fb.seek(at)
+            if fa.read(window) != fb.read(window):
+                return False
+    return True
+
+
+def link(src: Path, dst: Path, s=None) -> None:
+    """Give the file a second name. A file already there must be this one, or the same bytes; nothing is overwritten.
+    Where the drive can't make a second name, it's copied, but only when that still leaves the free space asked for."""
     if dst.exists():
-        if os.path.samefile(src, dst) or dst.stat().st_size == src.stat().st_size:
+        if os.path.samefile(src, dst) or _same_bytes(src, dst):
             return
-        raise RuntimeError(f"{dst.name} is already there with another size")
+        raise RuntimeError(f"{dst.name} is already there and isn't the same file")
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(src, dst)
     except OSError as e:
+        need, keep = src.stat().st_size, float(getattr(s or load(), "min_free_gb", 50)) * 1e9
+        if shutil.disk_usage(dst.parent).free - need < keep:
+            raise RuntimeError(f"couldn't give {src.name} a second name in {dst.parent} ({e}), and a copy would leave less "
+                               f"than {keep / 1e9:.0f} GB free. Put HOME_SEED_DIR on the same drive as the films") from None
         LOG.warning("couldn't give %s a second name in %s (%s), so it was copied and now takes its space twice. Put "
                     "HOME_SEED_DIR on the same drive as the films", src.name, dst.parent, e)
         part = dst.with_name(dst.name + ".part")
         shutil.copyfile(src, part)
+        if part.stat().st_size != need:
+            part.unlink()
+            raise RuntimeError(f"the copy of {src.name} came out the wrong size") from None
         os.replace(part, dst)
+        return
+    if not os.path.samefile(src, dst):
+        raise RuntimeError(f"{dst.name} was made but isn't a second name for {src.name}")
 
 
 def _inside(folder: Path, name: str) -> Path:
@@ -395,7 +548,10 @@ def seed_existing(q: Qbit, blob: bytes, film: Path, s, wait: float = 6 * 3600) -
             return f"this drive can't give the file a second name ({e})"
     ok = _check(q, h, wait)
     if ok and _same(q.pieces(h), t, i):
+        q.no_share_limit(h)
         q.start(h)
+        _S["running"] = {*(_S["running"] or ()), h}
+        _S["limit"] = None                 # its share of the upload cap at the next tick, not the next look
         return ""
     q.delete(h)
     if made and os.path.samefile(film, mine):
@@ -462,7 +618,16 @@ def repay(s=None, tb=None, q: Qbit | None = None) -> str:
     q = q or client(s)
     notes, now = _notes(), time.time()
     mine = {str(t.get("hash")).lower() for t in q.mine()}
-    later = ({h for h, n in notes.items() if now - n["t"] < AGAIN or not n["why"]}
+    finished = _kv("home_done", {})
+    gone = {h for h, n in notes.items() if not n["why"] and h not in mine and h not in finished}
+    for h in gone - _S.setdefault("said_gone", set()):
+        LOG.warning("%s was seeding from this PC but isn't in qBittorrent any more, and hadn't done its share: "
+                    "seeding it again", notes[h].get("name"))
+    _S["said_gone"] |= gone
+    # a film that couldn't be seeded is looked at again after AGAIN; one that's seeding (or did its share) is done
+    # with, but one that vanished from qBittorrent before doing its share is owed again
+    later = ({h for h, n in notes.items() if n["why"] and now - n["t"] < AGAIN}
+             | {h for h, n in notes.items() if not n["why"] and h not in gone}
              | {h for h, t in _S["skip"].items() if now - t < 3600})
     every = owed(s, tb or TorBox(s.torbox_key), mine)
     todo = [o for o in every if o["hash"] not in later]
@@ -496,73 +661,216 @@ def _repay_next(q: Qbit, s, todo: list[dict], now: float) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ looking after them
-def met(t: dict, s) -> bool:
+def _kv(name: str, default):
+    """A small record kept in the database (read once, then from memory)."""
+    if name not in _S["kv"]:
+        try:
+            _S["kv"][name] = store.get_kv(_db(), "meta", name)
+        except Exception as e:
+            LOG.warning("couldn't read %s: %s", name, e)
+            _S["kv"][name] = None
+        if _S["kv"][name] is None:
+            _S["kv"][name] = default
+    return _S["kv"][name]
+
+
+def _save(name: str, value) -> None:
+    """Written only when it changed."""
+    if store.get_kv(_db(), "meta", name) != value:
+        store.set_kv(_db(), "meta", name, value)
+    _S["kv"][name] = value
+
+
+def seeded(t: dict, lost: float = 0.0) -> float:
+    """Seconds this torrent has seeded with its tracker hearing about it: qBittorrent's own count, less the time the
+    app saw every tracker failing or not yet contacted (that seeding never reached the tracker)."""
+    return max(0.0, float(t.get("seeding_time") or 0) - lost)
+
+
+def met(t: dict, s, lost: float = 0.0) -> bool:
     return (float(t.get("ratio") or 0) >= s.private_min_ratio * MARGIN or
-            float(t.get("seeding_time") or 0) >= s.private_seed_hours * 3600 * MARGIN)
+            seeded(t, lost) >= s.private_seed_hours * 3600 * MARGIN)
+
+
+def tracker(q: Qbit, h: str) -> tuple[str, str]:
+    """(working | updating | waiting | failing | none, its last message). Only real trackers count; qBittorrent's own
+    DHT/PeX/LSD lines are skipped. Tracker addresses hold your passkey, so only the message is ever kept."""
+    rows = [r for r in q.trackers(h) if not str(r.get("url") or "").startswith("** [")]
+    st = {int(r.get("status") or 0) for r in rows}
+    msg = next((str(r.get("msg") or "") for r in rows if r.get("msg")), "")[:160]
+    if 2 in st:
+        return "working", msg
+    if 3 in st:
+        return "updating", msg
+    if 4 in st:
+        return "failing", msg
+    if 1 in st:
+        return "waiting", msg
+    return "none", msg
+
+
+def _recover(h: str, now: float) -> bool:
+    """May a seed that stopped by itself be started again? Bounded, so one that keeps stopping is reported instead."""
+    tries = [x for x in _S["recover"].get(h, []) if now - x < RECOVER_WITHIN]
+    if len(tries) >= RECOVER_TRIES:
+        _S["recover"][h] = tries
+        return False
+    _S["recover"][h] = [*tries, now]
+    _S["recoveries"] += 1
+    return True
 
 
 def tend(q: Qbit, s) -> None:
-    """Keep every finished film seeding until it has done its share, then stop it. No finished film is removed."""
+    """Keep every finished film seeding until it has done its share, then stop it. No finished film is removed.
+    Each state is what qBittorrent and the tracker said this time, never a guess:
+      seeding / idle (seeding, nobody downloading) / queued / paused (by you: left alone) / resuming / broken."""
     from . import jobs
+    now = time.time()
     ts, done = q.mine(), 0
     dropped = {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") == "cancelled"} - \
               {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") != "cancelled"} - {None}
     ours = {j.get("home_hash") for j in list(jobs._JOBS.values())}
     checked = {h for h, n in _notes().items() if not n["why"]}
-    broken = []
+    paused = dict(_kv("home_paused", {}))
+    before = set(_kv("home_running", []))
+    lost = dict(_kv("home_lost", {}))
+    finished = dict(_kv("home_done", {}))
+    restarted, _S["restarted"] = _S["restarted"], False
+    dt = min(max(0.0, now - (_S["last"].get("t") or now)), 2 * TEND_EVERY)    # app downtime isn't counted either way
+    broken, running, rows = [], set(), []
+
+    def row(t, state, tr=("", "")):
+        rows.append({"name": str(t.get("name")), "state": state, "ratio": round(float(t.get("ratio") or 0), 3),
+                     "uploaded": int(t.get("uploaded") or 0), "upspeed": int(t.get("upspeed") or 0),
+                     "peers": int(t.get("num_leechs") or 0), "seeded_h": round(seeded(t, lost.get(h, 0)) / 3600, 1),
+                     "need_h": round(s.private_seed_hours * MARGIN, 1), "need_ratio": round(s.private_min_ratio * MARGIN, 2),
+                     "tracker": tr[0], "tracker_msg": tr[1]})
+
     for t in ts:
         h = str(t.get("hash")).lower()
-        if broken_state(t) and not met(t, s):
+        if broken_state(t) and not met(t, s, lost.get(h, 0)):
             broken.append(str(t.get("name")))
-            if t.get("state") == "error" and time.time() - _S["kicked"].get(h, 0) > KICK_EVERY:
-                _S["kicked"][h] = time.time()        # a passing disk error: starting it again clears it
+            row(t, "broken")
+            if t.get("state") == "error" and now - _S["kicked"].get(h, 0) > KICK_EVERY:
+                _S["kicked"][h] = now                # a passing disk error: starting it again clears it
                 q.start(h)
             continue
         if not complete(t):
             if h in dropped and stopped(t) and float(t.get("progress") or 0) < EARLY:
                 q.delete(h, files=True)          # a film you stopped before it got going: only its own partial file
             continue
-        if met(t, s):
+        if met(t, s, lost.get(h, 0)):
             done += 1
+            finished.setdefault(h, {"t": now, "ratio": round(float(t.get("ratio") or 0), 3),
+                                    "seeded_h": round(seeded(t, lost.get(h, 0)) / 3600, 1)})
+            paused.pop(h, None)
             if not stopped(t):
                 q.stop(h)
-                LOG.info("%s has done its seeding (%.0f h, ratio %.2f)", t.get("name"), float(t.get("seeding_time") or 0) / 3600,
-                         float(t.get("ratio") or 0))
-            elif time.time() - float(t.get("completion_on") or time.time()) > TIDY_AFTER:
-                _tidy(q, h)
-        elif stopped(t) and (h in checked or h in ours):
-            q.start(h)
-    _S["last"].update(t=time.time(), broken=broken, seeding=sum(complete(t) and not stopped(t) for t in ts), done=done,
-                      uploaded=sum(t.get("uploaded") or 0 for t in ts))
+                LOG.info("%s has done its seeding (%.0f h with the tracker, ratio %.2f)", t.get("name"),
+                         seeded(t, lost.get(h, 0)) / 3600, float(t.get("ratio") or 0))
+            elif now - float(t.get("completion_on") or now) > TIDY_AFTER:
+                _tidy(q, h, s)
+            continue
+        if stopped(t):
+            if h in paused:
+                row(t, "paused")
+            elif h in before and h not in _STOPPED_HERE and not restarted:
+                paused[h] = str(t.get("name"))       # it was seeding and the app didn't stop it: you did
+                LOG.info("%s was paused in qBittorrent; it stays paused until you start it there", t.get("name"))
+                row(t, "paused")
+            elif h in checked or h in ours:
+                if _recover(h, now):
+                    q.start(h)
+                    row(t, "resuming")
+                else:
+                    broken.append(f"{t.get('name')} (keeps stopping)")
+                    row(t, "broken")
+            continue
+        paused.pop(h, None)                          # running again: a pause you lifted
+        running.add(h)
+        if h not in _S["limited"]:
+            q.no_share_limit(h)
+            _S["limited"].add(h)
+        if str(t.get("state")) == "queuedUP":
+            q.force_start(h)
+            row(t, "queued")
+            continue
+        tr = tracker(q, h)
+        if tr[0] in ("failing", "waiting") and dt:
+            lost[h] = lost.get(h, 0.0) + dt          # seeding the tracker didn't hear about doesn't count
+        row(t, "seeding" if int(t.get("upspeed") or 0) or int(t.get("num_leechs") or 0) else "idle", tr)
+    for name, value in (("home_paused", paused), ("home_running", sorted(running)), ("home_lost", lost), ("home_done", finished)):
+        _save(name, value)
+    if running != (_S["running"] or set()):
+        _S["limit"] = None                           # new seeds get their share of the upload cap at once
+    _S["running"] = running
+    mine = [t for t in ts if str(t.get("hash")).lower() in running]
+    _S["last"].update(t=now, broken=broken, seeding=len(running), done=done, torrents=rows,
+                      paused=[n for n in paused.values()], uploaded=sum(int(t.get("uploaded") or 0) for t in ts),
+                      upspeed=sum(int(t.get("upspeed") or 0) for t in mine))
 
 
-def _tidy(q: Qbit, h: str) -> None:
-    """Let go of a film that did its share, when every video in it still has its own name in the Plex folder."""
+def _in_seed_folder(p: Path, s) -> bool:
+    seed = getattr(s, "home_seed_dir", "")
+    inside = Path(p).resolve().is_relative_to(Path(seed).resolve()) if seed else FOLDER in Path(p).parts
+    plex = getattr(s, "movies_dir", "")
+    return inside and not (plex and Path(p).resolve().is_relative_to(Path(plex).resolve()))
+
+
+def _tidy(q: Qbit, h: str, s=None) -> None:
+    """Let go of a film that did its share, when every video in it still has its own name elsewhere. Only names
+    inside the seeding folder are ever removed: nothing in a Plex folder is touched, whatever qBittorrent says."""
+    s = s or load()
+    if not q.one(h):
+        return
     vids = [p for p in paths(q, h) if p.name.lower().endswith(release.VIDEO_EXT)]
-    if vids and all(p.exists() and p.stat().st_nlink > 1 for p in vids):
+    if not vids or not all(_in_seed_folder(p, s) for p in vids):
+        LOG.warning("not tidying %s: its files aren't in the seeding folder", h[:8])
+        return
+    if all(p.exists() and p.stat().st_nlink > 1 for p in vids):
         q.delete(h)
         for p in vids:
             _unlink(p)
 
 
 def _limit(q: Qbit, s) -> None:
-    """Upload gently, and barely at all while a film plays or everything is paused (seeding time still counts)."""
+    """Upload gently, and barely at all while a film plays or everything is paused (seeding time still counts). The
+    cap is shared out among the app's own seeds, so your other torrents keep their own limits."""
     want = int(1000 * (30 if watching.holding() or hold.on() else s.home_upload_kbps))
-    if want != _S["limit"]:
-        q.upload_limit(want)
-        _S["limit"] = want
+    hs = sorted(_S["running"] or ())
+    if not hs:
+        return
+    key = (max(1000, want // len(hs)), tuple(hs))
+    if key != _S["limit"]:
+        q.torrent_upload_limit(hs, key[0])
+        _S["limit"] = key
+
+
+def workers() -> str:
+    """ok | stopped | stalled: is the seeding worker alive and still going round?"""
+    alive = all(_S.get(k) is not None and _S[k].is_alive() for k in ("thread", "repay"))
+    if not alive:
+        return "stopped"
+    return "ok" if time.time() - _S["beat"] < max(300.0, 10 * TICK) else "stalled"
 
 
 def status() -> dict | None:
+    """What was actually seen: qBittorrent's last good answer, each seed's state, and what's still owed."""
     if not on():
         return None
-    return {"up": _S["down_since"] is None, **{k: _S["last"].get(k, 0) for k in ("seeding", "done", "owed", "uploaded")},
-            "broken": list(_S["last"].get("broken") or []), "unpaid": list(_S["last"].get("unpaid") or [])}
+    now, last = time.time(), _S["last"]
+    up = bool(_S["last_ok"]) and now - _S["last_ok"] < UP_FOR and not _S["down_since"]
+    return {"up": up, "checked": _S["last_ok"] or None, "tended": last.get("t"), "error": _S["error"], "auth": _S["auth"],
+            "workers": workers(), "recoveries": _S["recoveries"],
+            **{k: last.get(k, 0) for k in ("seeding", "done", "owed", "uploaded", "upspeed")},
+            "broken": list(last.get("broken") or []), "unpaid": list(last.get("unpaid") or []),
+            "paused": list(last.get("paused") or []), "torrents": list(last.get("torrents") or [])}
 
 
 def _loop() -> None:
     tended, said = 0.0, ""
     while True:
+        _S["beat"] = time.time()
         try:
             s = load()
             if on(s):
@@ -590,10 +898,17 @@ def _repay_loop() -> None:
 
 
 def start() -> None:
-    if not _S["thread"]:
-        _S["thread"] = threading.Thread(target=_loop, name="home-seeding", daemon=True)
-        _S["thread"].start()
-        threading.Thread(target=_repay_loop, name="home-repay", daemon=True).start()
+    """Start both workers, or start again one that has stopped. Safe to call often (the self-heal pass does)."""
+    with _START:
+        for key, target, name in (("thread", _loop, "home-seeding"), ("repay", _repay_loop, "home-repay")):
+            t = _S.get(key)
+            if t is not None and t.is_alive():
+                continue
+            if t is not None:
+                _S["recoveries"] += 1
+                LOG.warning("the %s worker had stopped; started it again", name)
+            _S[key] = threading.Thread(target=target, name=name, daemon=True)
+            _S[key].start()
 
 
 def plan() -> list[dict]:

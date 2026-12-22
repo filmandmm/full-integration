@@ -71,6 +71,9 @@ class AcquireSettings:
     # --- Private trackers from this PC (cinema/acquire/home.py). Off until QBIT_URL is set: qBittorrent's Web UI on this PC
     # with "bypass authentication for clients on localhost" on. Trackers named here are never used through TorBox then.
     qbit_url: str = field(default_factory=lambda: _s("QBIT_URL").rstrip("/"))             # e.g. http://127.0.0.1:8080
+    # Its Web UI login. Blank = rely on its "Bypass authentication for clients on localhost" option instead.
+    qbit_user: str = field(default_factory=lambda: _s("QBIT_USERNAME"))
+    qbit_password: str = field(default_factory=lambda: _s("QBIT_PASSWORD"))
     qbit_exe: str = field(default_factory=lambda: _s("QBIT_EXE", r"C:\Program Files\qBittorrent\qbittorrent.exe"))
     home_trackers: str = field(default_factory=lambda: _s("HOME_TRACKERS", "torrentleech"))
     home_upload_kbps: float = field(default_factory=lambda: _f("HOME_UPLOAD_KBPS", 1500))   # kilobytes a second, all films together

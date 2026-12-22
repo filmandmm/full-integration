@@ -131,6 +131,12 @@ def _loop() -> None:
             jobs.start_ready()
         except Exception as e:
             LOG.warning("couldn't look for films TorBox has ready: %s", e)
+        try:
+            from . import home
+            if home.on():
+                home.start()                      # a seeding worker that stopped is started again
+        except Exception as e:
+            LOG.warning("couldn't check the seeding workers: %s", e)
         time.sleep(PASS_EVERY)
 
 

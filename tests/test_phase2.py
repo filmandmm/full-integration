@@ -249,7 +249,8 @@ def test_free_slots_leaves_a_private_torrent_that_still_owes_its_tracker(monkeyp
     assert tb.ops == [(78, "stop_seeding")]                     # the public one only
 
 
-def test_release_seeds_frees_private_torrents_once_the_window_clears(monkeypatch):
+def test_release_seeds_frees_a_private_torrent_only_on_its_ratio_or_seeding_seen_on_torbox(monkeypatch):
+    """The calendar alone is no evidence: a torrent finished 300 h ago that TorBox wasn't seen seeding still owes."""
     monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
     monkeypatch.setenv("TORBOX_API_KEY", "test-key")
     jobs._JOBS["old"] = _privjob("old", 1, hours_ago=300)
@@ -258,12 +259,35 @@ def test_release_seeds_frees_private_torrents_once_the_window_clears(monkeypatch
     tb = _TB([{"id": 1, "name": "old", "download_finished": True, "ratio": 0.1},
               {"id": 2, "name": "new", "download_finished": True, "ratio": 0.1},
               {"id": 3, "name": "rat", "download_finished": True, "ratio": 1.4}])
-    freed = jobs.release_seeds(tb)
-    assert sorted(freed) == ["old", "rat"] and sorted(tb.ops) == [(1, "stop_seeding"), (3, "stop_seeding")]
+    assert jobs.release_seeds(tb) == ["rat"] and tb.ops == [(3, "stop_seeding")]
     rows = {r["job_id"]: r for r in store.torrents(jobs._db())}
-    assert rows["old"]["freed_at"] and rows["rat"]["freed_why"] == "ratio 1.40" and not rows["new"]["freed_at"]
+    assert rows["rat"]["freed_why"] == "ratio 1.40" and not rows["old"]["freed_at"] and not rows["new"]["freed_at"]
     tb.ops.clear()
-    assert jobs.release_seeds(tb) == [] and tb.ops == []        # done once, never again
+    assert jobs.release_seeds(tb) == [] and tb.ops == []        # done once, never again; "old" still owes
+
+    tb.ts[0]["active"] = True                                   # TorBox seeds it; each pass counts what it saw
+    now = time.time()
+    store.set_kv(jobs._db(), "meta", "torbox_seen", {rows["old"]["key"]: 239 * 3600, "_t": now - 1800})
+    assert jobs.release_seeds(tb, now=now) == []                # 239.5 h seen: not yet
+    assert jobs._torbox_seen()[rows["old"]["key"]] == 239.5 * 3600
+    assert jobs.release_seeds(tb, now=now + 1800) == ["old"]    # 240 h seen seeding on TorBox
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "old")
+    assert row["freed_why"] == "seen seeding 240 h on TorBox"
+
+
+def test_with_the_pc_taking_over_torbox_may_stop_but_the_record_says_its_still_owed(monkeypatch):
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    monkeypatch.setenv("QBIT_URL", "http://127.0.0.1:1")
+    jobs._JOBS["old"] = {**_privjob("old", 1, hours_ago=300), "chosen": {"title": "P", "private": True, "hash": "aa",
+                                                                         "tracker": "TorrentLeech"}}
+    tb = _TB([{"id": 1, "name": "old", "download_finished": True, "ratio": 0.1}])
+    store.track_torrent(jobs._db(), job_id="old", tmdb=1, torbox_id=1, hash_="aa", name="old", tracker="TorrentLeech",
+                        private=True, required_seed_hours=240)
+    store.update_torrent(jobs._db(), next(r["key"] for r in store.torrents(jobs._db())), finished_at=time.time() - 300 * 3600)
+    assert jobs.release_seeds(tb) == ["old"]                    # TorBox's slot goes
+    row = store.torrents(jobs._db())[0]
+    assert "the rest is seeded from this PC" in row["freed_why"] and "ratio 0.10" in row["freed_why"]
 
 
 def test_each_added_torrent_is_recorded_with_its_obligation(monkeypatch):

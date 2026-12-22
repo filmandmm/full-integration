@@ -458,3 +458,18 @@ def test_a_hard_link_that_fails_says_the_film_was_copied(tmp_path, monkeypatch, 
     home.link(src, tmp_path / "Movies" / "Film" / "film.mkv")
     assert (tmp_path / "Movies" / "Film" / "film.mkv").read_bytes() == b"x" * 100
     assert "copied" in caplog.text and "HOME_SEED_DIR" in caplog.text
+
+
+def test_share_limits_send_what_each_qbittorrent_version_requires(monkeypatch):
+    for accepts in (5, 3, 2):                     # fields this qBittorrent needs: 5.x, 4.6+, older
+        sent = []
+
+        def post(path, **f):
+            sent.append(set(f) - {"hashes"})
+            if len(f) - 1 != accepts:
+                raise HTTPError(400, "Missing required parameters")
+        q = home.Qbit("http://127.0.0.1:8080")
+        monkeypatch.setattr(q, "_post", post)
+        q.no_share_limit("abc")
+        assert len(sent[-1]) == accepts and {"ratioLimit", "seedingTimeLimit"} <= sent[-1]
+    assert sent[0] >= {"shareLimitAction", "shareLimitsMode", "inactiveSeedingTimeLimit"}

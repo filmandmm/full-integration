@@ -18,14 +18,15 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(hold, "FILE", state / "hold.json")
     monkeypatch.setattr(hold, "_S", {"at": 0.0, "read": False})
     monkeypatch.setattr(home, "_db", lambda: store.db_for(state / "home.json"))
-    monkeypatch.setattr(home, "_S", {"thread": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0,
-                                     "last": {}, "skip": {}})
+    monkeypatch.setattr(home, "_S", home._fresh())
+    monkeypatch.setattr(home, "_STOPPED_HERE", {})
     monkeypatch.setenv("QBIT_URL", "")                         # the owner's own qBittorrent is never touched
     monkeypatch.setattr(plexhealth, "INCIDENTS_FILE", state / "plex_incidents.jsonl")
     monkeypatch.delenv("NTFY_TOPIC", raising=False)            # a real topic in .env must never get test alerts
     monkeypatch.setattr(notify, "_SENT", set())
     monkeypatch.setattr(notify, "_LAST", {})
     monkeypatch.setattr(jobs, "_MISSED", {})
+    monkeypatch.setattr(jobs, "_SLOTS", {})
     monkeypatch.setenv("BACKUP_DIR", str(state / "backups"))   # never the real backup folder
     yield
     store.close_all()

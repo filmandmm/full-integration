@@ -273,7 +273,7 @@ class Handler(SimpleHTTPRequestHandler):
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
                                     "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(), "home": home.status(),
-                                    "startup_problems": _problems()})
+                                    "torbox_slots": jobs.slots_why(), "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})

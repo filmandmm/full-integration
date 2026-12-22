@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 import numpy as np
 import pytest
 
-from cinema.acquire import audit, autopilot, jobs, notify, probe, store, subtitles, watching
+from cinema.acquire import audit, autopilot, home, jobs, notify, probe, store, subtitles, watching
 from cinema.config import PATHS
 
 
@@ -249,7 +249,8 @@ def test_free_slots_leaves_a_private_torrent_that_still_owes_its_tracker(monkeyp
     assert tb.ops == [(78, "stop_seeding")]                     # the public one only
 
 
-def test_release_seeds_frees_private_torrents_once_the_window_clears(monkeypatch):
+def test_release_seeds_frees_a_private_torrent_only_on_its_ratio_or_seeding_seen_on_torbox(monkeypatch):
+    """The calendar alone is no evidence: a torrent finished 300 h ago that TorBox wasn't seen seeding still owes."""
     monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
     monkeypatch.setenv("TORBOX_API_KEY", "test-key")
     jobs._JOBS["old"] = _privjob("old", 1, hours_ago=300)
@@ -258,12 +259,78 @@ def test_release_seeds_frees_private_torrents_once_the_window_clears(monkeypatch
     tb = _TB([{"id": 1, "name": "old", "download_finished": True, "ratio": 0.1},
               {"id": 2, "name": "new", "download_finished": True, "ratio": 0.1},
               {"id": 3, "name": "rat", "download_finished": True, "ratio": 1.4}])
-    freed = jobs.release_seeds(tb)
-    assert sorted(freed) == ["old", "rat"] and sorted(tb.ops) == [(1, "stop_seeding"), (3, "stop_seeding")]
+    assert jobs.release_seeds(tb) == ["rat"] and tb.ops == [(3, "stop_seeding")]
     rows = {r["job_id"]: r for r in store.torrents(jobs._db())}
-    assert rows["old"]["freed_at"] and rows["rat"]["freed_why"] == "ratio 1.40" and not rows["new"]["freed_at"]
+    assert rows["rat"]["freed_why"] == "ratio 1.40" and not rows["old"]["freed_at"] and not rows["new"]["freed_at"]
     tb.ops.clear()
-    assert jobs.release_seeds(tb) == [] and tb.ops == []        # done once, never again
+    assert jobs.release_seeds(tb) == [] and tb.ops == []        # done once, never again; "old" still owes
+
+    tb.ts[0]["active"] = True                                   # TorBox seeds it; each pass counts what it saw
+    now = time.time()
+    store.set_kv(jobs._db(), "meta", "torbox_seen", {rows["old"]["key"]: 239 * 3600, "_t": now - 1800})
+    assert jobs.release_seeds(tb, now=now) == []                # 239.5 h seen: not yet
+    assert jobs._torbox_seen()[rows["old"]["key"]] == 239.5 * 3600
+    assert jobs.release_seeds(tb, now=now + 1800) == ["old"]    # 240 h seen seeding on TorBox
+    row = next(r for r in store.torrents(jobs._db()) if r["job_id"] == "old")
+    assert row["freed_why"] == "seen seeding 240 h on TorBox"
+
+
+def _ten_owed_seeds(monkeypatch):
+    """The live deadlock of 2026-12-22: all 10 TorBox slots held by finished private films still owed seeding,
+    0 peers, and more films waiting in TorBox's queue behind them."""
+    monkeypatch.setenv("PRIVATE_SEED_HOURS", "240")
+    monkeypatch.setenv("TORBOX_API_KEY", "test-key")
+    monkeypatch.setenv("TORBOX_SLOTS", "10")
+    ts = []
+    for i in range(10):
+        h = f"{i:040x}"
+        jobs._JOBS[f"p{i}"] = {**_privjob(f"p{i}", 100 + i, hours_ago=5), "chosen": {"title": f"P{i}", "private": True,
+                                                                                  "hash": h, "tracker": "TorrentLeech"}}
+        ts.append({"id": 100 + i, "hash": h, "name": f"P{i}", "active": True, "download_finished": True, "ratio": 0.0,
+                   "peers": 0, "upload_speed": 0})
+    jobs._JOBS["w"] = {**_privjob("w", None, hours_ago=1), "status": "torbox"}       # waiting in TorBox's own queue
+    return _TB(ts)
+
+
+def test_ten_owed_seeds_block_torbox_and_the_reason_is_named_not_retried(monkeypatch):
+    tb = _ten_owed_seeds(monkeypatch)
+    assert jobs.free_slots(tb) == [] and tb.ops == []                      # every one still owes its tracker
+    why = jobs.slots_why()
+    assert why.startswith("all 10 TorBox slots are taken: 10 finished private films still owed seeding")
+    assert "set QBIT_URL" in why                                            # the one thing that frees them, named
+    listed = []
+    tb.mylist = lambda: listed.append(1) or tb.ts
+    for _ in range(20):                                                     # 20 waiting films look at once
+        assert jobs.free_slots(tb) == []
+    assert listed == []                                                     # they share the last look
+
+
+def test_a_torbox_seed_is_released_only_once_this_pc_seeds_it_with_the_tracker_confirming(monkeypatch):
+    tb = _ten_owed_seeds(monkeypatch)
+    monkeypatch.setenv("QBIT_URL", "http://127.0.0.1:1")
+    assert jobs.free_slots(tb) == []
+    assert "this PC is taking those over" in jobs.slots_why()
+    home._S["verified"]["0" * 40] = time.time() - 3600                      # confirmed, but an hour ago: proves nothing now
+    jobs._SLOTS["t"] -= jobs.SLOTS_LOOK + 1
+    assert jobs.free_slots(tb) == []
+    home._S["verified"]["0" * 40] = home._S["verified"][f"{1:040x}"] = time.time()
+    jobs._SLOTS["t"] -= jobs.SLOTS_LOOK + 1
+    assert sorted(jobs.free_slots(tb)) == ["P0", "P1"] and sorted(tb.ops) == [(100, "stop_seeding"), (101, "stop_seeding")]
+    assert jobs.slots_why() == ""                                           # two slots freed: the queue moves
+    tb.ops.clear()
+    assert sorted(jobs.release_seeds(tb)) == ["P0", "P1"]                   # and their records say why
+    rows = {r["hash"]: r for r in store.torrents(jobs._db())}
+    assert "seeding from this PC instead (tracker confirmed)" in (rows["0" * 40]["freed_why"] or "")
+    assert not rows[f"{2:040x}"]["freed_at"]                                # not confirmed on the PC: still protected
+
+
+def test_qbittorrent_takes_over_the_seeds_holding_torbox_slots_first(monkeypatch):
+    s = home.load()
+    tb = _TB([{"hash": "a" * 40, "name": "Stopped", "size": 1, "private": True, "download_finished": True, "active": False,
+               "ratio": 0.1, "files": [{"name": "a.mkv", "size": 1}]},
+              {"hash": "b" * 40, "name": "Holding", "size": 9, "private": True, "download_finished": True, "active": True,
+               "ratio": 0.1, "files": [{"name": "b.mkv", "size": 9}]}])
+    assert [o["name"] for o in home.owed(s, tb)] == ["Holding", "Stopped"]
 
 
 def test_each_added_torrent_is_recorded_with_its_obligation(monkeypatch):
@@ -615,3 +682,16 @@ def test_an_unreadable_letterboxd_export_stops_strict_callers(monkeypatch):
     finally:
         nextup._C.pop("_wids_err", None)
         nextup._C.pop("_wids", None)
+
+
+def test_autopilot_names_what_holds_torbox_instead_of_adding_films_that_cant_start(monkeypatch):
+    tb = _ten_owed_seeds(monkeypatch)
+    jobs.free_slots(tb)
+    st = {"settings": {**autopilot.DEFAULTS, "enabled": True, "max_active": 1, "night_max_active": 1},
+          "history": [{"tmdb": 1, "title": "W", "job": "w", "t": time.time()}]}
+    monkeypatch.setattr(autopilot, "state", lambda: st)
+    monkeypatch.setattr(autopilot, "library", lambda force=False: {"tmdb": set(), "watched": set(), "n": 0})
+    monkeypatch.setattr(autopilot, "load", lambda: type("S", (), {"missing": lambda self: []})())
+    monkeypatch.setattr(jobs, "submit", lambda *a, **k: pytest.fail("added a film TorBox can't start"))
+    said = autopilot.step()
+    assert said.startswith("waiting: 1 autopilot download(s) on the way; all 10 TorBox slots are taken: 10 finished")

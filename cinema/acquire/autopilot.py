@@ -261,9 +261,10 @@ def _next_listed(st: dict) -> dict | None:
     except (OSError, ValueError):
         return None
     from .. import nextup
+    lib = library()
     skip = ({h["tmdb"] for h in st["history"]} | {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("cancelled", "failed")}
-            | library()["tmdb"] | nextup.seen_strict() | _excluded_ids() | _old_drive())
-    return next((f for f in films if f["id"] not in skip), None)
+            | lib["tmdb"] | nextup.seen_strict() | _excluded_ids() | _old_drive())
+    return next((f for f in films if f["id"] not in skip and not played(lib, f.get("t"), f.get("y"))), None)
 
 
 def _on_disk(m: dict, roots: dict) -> bool:
@@ -300,6 +301,16 @@ def owned_unwatched(lib: dict | None = None) -> set[int]:
     return set(lib.get("tmdb") or ()) - set(lib.get("watched") or ()) - seen
 
 
+def played(lib: dict, title: str | None, year: int | None) -> bool:
+    """Is this film in Plex's play history? By title and year (a year apart at most), because the history doesn't say
+    which film in your library a play belongs to. Raises when the history couldn't be read, so nothing is fetched on a guess."""
+    keys = lib.get("watched_keys", {})
+    if keys is None:
+        raise RuntimeError("Plex's watch history couldn't be read")
+    years = keys.get((title or "").strip().lower()) if title else None
+    return years is not None and (not year or None in years or any(abs(y - year) <= 1 for y in years))
+
+
 def invalidate_library() -> None:
     """Forget the cached Plex library, so the next look sees a film that just finished."""
     _T["lib_t"] = 0.0
@@ -313,6 +324,7 @@ def library(force: bool = False) -> dict:
     from .plex import Plex
     plex = Plex(s.plex_url, s.plex_token)
     tm, keys, watched, rkeys = set(), set(), set(), {}
+    named: list[tuple] = []                 # (tmdb id, title, year) of each film, to look up in the play history
     countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
     n = 0
     roots: dict[str, bool] = {}
@@ -328,6 +340,7 @@ def library(force: bool = False) -> dict:
                     tm.add(int(gid[7:]))
                     if m.get("ratingKey"):
                         rkeys.setdefault(int(gid[7:]), str(m["ratingKey"]))
+                    named.append((int(gid[7:]), m.get("title"), m.get("year")))
                     if m.get("viewCount"):
                         watched.add(int(gid[7:]))
             keys.add(((m.get("title") or "").lower(), m.get("year")))
@@ -339,19 +352,18 @@ def library(force: bool = False) -> dict:
                 decades[m["year"] // 10 * 10] += 1
     # Plex's play history: a film's own play count stays 0 when you watch as another Plex user, and a deleted
     # film has none, but every play is in the history (2026-12-22: The Proposition and Ravenous were missed).
-    by_key = {v: k for k, v in rkeys.items()}
-    seen_keys: set[tuple] = set()
+    seen_keys: dict[str, set] | None = {}    # title -> the years it was played under
     try:
-        h = plex._get("/status/sessions/history/all", type=1, sort="viewedAt:desc") or {}
+        h = plex._get("/status/sessions/history/all", sort="viewedAt:desc") or {}     # no type=1: Plex then leaves out nearly all plays (2 of 1,059)
         for e in (h.get("MediaContainer") or {}).get("Metadata", []):
             if e.get("type") not in (None, "movie"):
                 continue
-            k = str(e.get("ratingKey") or "")
-            if k in by_key:
-                watched.add(by_key[k])
             y = e.get("year") or str(e.get("originallyAvailableAt") or "")[:4]
-            seen_keys.add(((e.get("title") or "").lower(), int(y) if str(y).isdigit() else None))
+            if e.get("title"):
+                seen_keys.setdefault(e["title"].strip().lower(), set()).add(int(y) if str(y).isdigit() else None)
+        watched |= {i for i, t, y in named if played({"watched_keys": seen_keys}, t, y)}
     except Exception as e:
+        seen_keys = None
         LOG.warning("autopilot: couldn't read Plex's watch history: %s", e)
     try:                       # the server's id, for "Play in Plex" links
         machine = ((plex._get("/identity") or {}).get("MediaContainer") or {}).get("machineIdentifier")
@@ -482,9 +494,12 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     except Exception as e:                   # unknown = maybe seen: fetch nothing this round rather than a film you've seen
         LOG.warning("autopilot: couldn't read the films you've seen (%s); adding nothing this round", e)
         return []
+    if lib.get("watched_keys", {}) is None:
+        LOG.warning("autopilot: Plex's watch history couldn't be read; adding nothing this round")
+        return []
     src = _pages() or _pool()
     cands = [f for f in src if f["id"] not in skip and (f.get("t") or "").lower() and
-             ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and
+             ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and not played(lib, f.get("t"), f.get("y")) and
              f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor
              and (f.get("y") or 0) >= 1968]          # nothing before 1968 gets downloaded on its own
     try:

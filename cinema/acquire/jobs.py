@@ -297,9 +297,7 @@ def seen_already(tmdb_id: int, title: str = "", year: int | None = None) -> bool
     lib = autopilot.library()
     if tmdb_id in (lib.get("watched") or ()):
         return True
-    t = (title or "").lower()
-    keys = lib.get("watched_keys") or set()
-    return bool(t) and any(k[0] == t and (not year or not k[1] or abs(k[1] - year) <= 1) for k in keys)
+    return autopilot.played(lib, title, year)
 
 
 def answer_size(job_id: str, big: bool) -> bool:

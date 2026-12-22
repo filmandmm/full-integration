@@ -61,3 +61,12 @@ def test_films_on_a_removed_drive_do_not_count_as_in_plex(monkeypatch):
     assert autopilot._on_disk(m(r"D:\a.mkv"), roots)
     assert not autopilot._on_disk(m(r"E:\a.mkv"), roots)
     assert autopilot._on_disk(m(r"E:\a.mkv", r"D:\a.mkv"), roots)
+
+
+def test_autopilot_skips_films_played_in_plex(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path, [f(5, 4.6, "US", 2000, "x"), f(6, 4.2, "US", 2001, "y")])
+    lib = autopilot.library()
+    lib["watched_keys"] = {"film 5": {2001}, "film 6": {1950}}            # a year apart is the same film, 51 aren't
+    assert [p["id"] for p in autopilot.plan(3)] == [6]
+    lib["watched_keys"] = None                                            # the history couldn't be read: add nothing
+    assert autopilot.plan(3) == []

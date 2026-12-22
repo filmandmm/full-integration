@@ -35,7 +35,7 @@ _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at on
 _LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
 BIG_GB = 30                                     # with a film this size copying, one fewer runs side by side
 SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
-TB_MAX = 3                                      # films downloading at TorBox at once (the plan allows 3)
+TB_MAX: int | None = None                       # films downloading at TorBox at once; None = TORBOX_SLOTS (the plan's slots)
 _TURN = threading.Condition()                   # guards the two sets below
 _HOLD: set[str] = set()                         # jobs holding one of those places
 _WAIT: dict[str, tuple] = {}                    # jobs waiting for a place -> sort key (lowest goes first)
@@ -511,14 +511,19 @@ def _no_room(s, need: float) -> str:
             + (", and films ahead of it need the rest" if ahead else "") + ". It starts by itself when there's room")
 
 
+def _slots(s) -> int:
+    return TB_MAX or s.torbox_slots
+
+
 def _take_turn(j: dict, back: bool = False) -> None:
-    """Wait for one of the TB_MAX places. Films you asked for now go first, then ones you clicked, then autopilot;
+    """Wait for one of the TorBox places (``_slots``). Films you asked for now go first, then ones you clicked, then autopilot;
     inside each group, ones TorBox already has, then oldest first. ``back`` = go behind everyone (it was stuck)."""
     if j.get("rush"):                # asked for by name, right now: never waits behind the line
         with _TURN:
             _SPACE.setdefault(j["id"], _need(j))
         return
     s = load()
+    cap = _slots(s)
     c0 = (j.get("candidates") or [{}])[0]
     # TorBox already has the copy it will take: it downloads nothing there, so it never waits behind films that do
     ready = j.get("status") == "adding" and bool(c0.get("cached")) and not back
@@ -532,14 +537,14 @@ def _take_turn(j: dict, back: bool = False) -> None:
             while True:
                 room = _room(s)        # films that don't fit step aside, so smaller ones can fill the space that's left
                 able = [i for i in _WAIT if i in _JOBS and _fits(_JOBS[i], room)]
-                if j["id"] in able and (ready or j["id"] in _READY or (len(_HOLD) < TB_MAX and min(able, key=_WAIT.get) == j["id"])):
+                if j["id"] in able and (ready or j["id"] in _READY or (len(_HOLD) < cap and min(able, key=_WAIT.get) == j["id"])):
                     break
                 if _stopped(j):
                     raise InterruptedError
                 why = "line" if j["id"] in able else "room"
                 if why != told:
                     told = why
-                    _upd(j, msg=f"queued here: {TB_MAX} downloads run at a time" if why == "line" else _no_room(s, _need(j)))
+                    _upd(j, msg=f"queued here: {cap} downloads run at a time" if why == "line" else _no_room(s, _need(j)))
                 _TURN.wait(5)
             _HOLD.add(j["id"])
             _SPACE[j["id"]] = _need(j)
@@ -786,7 +791,7 @@ def _pipeline(j: dict) -> None:
         if c:
             _start_home(j, s, c)
         else:
-            _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
+            _take_turn(j)   # at most TORBOX_SLOTS films downloading at TorBox at once; the rest wait in the app
             try:
                 _torbox(j, s, tb)
             finally:
@@ -936,7 +941,7 @@ def _put_easiest_first(j: dict) -> None:
 
 
 def _waiting(j: dict) -> bool:
-    """Found, but not downloading anywhere yet: waiting for one of the TB_MAX places, or in TorBox's own queue."""
+    """Found, but not downloading anywhere yet: waiting for one of the TorBox places, or in TorBox's own queue."""
     return bool(j.get("candidates")) and j["id"] not in _HOLD and (
         j.get("status") == "adding" or (j.get("status") == "torbox" and not j.get("torbox_id") and bool(j.get("chosen"))))
 

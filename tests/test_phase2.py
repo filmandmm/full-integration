@@ -576,6 +576,8 @@ def test_library_reads_plex_play_history(monkeypatch):
                     {"ratingKey": "500", "title": "The Proposition", "year": 2005, "viewCount": 0,
                      "Guid": [{"id": "tmdb://16608"}]}]}}
             if path == "/status/sessions/history/all":
+                if "type" in kw:              # as the real server answers (2026-12-22): 2 plays instead of 1,059
+                    return {"MediaContainer": {"Metadata": []}}
                 return {"MediaContainer": {"Metadata": [
                     {"type": "movie", "ratingKey": "500", "title": "The Proposition", "originallyAvailableAt": "2005-10-06"},
                     {"type": "movie", "ratingKey": "9", "title": "Ravenous", "year": 1999}]}}

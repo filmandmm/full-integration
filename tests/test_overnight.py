@@ -12,10 +12,11 @@ def _at(monkeypatch, hour):
 
 def test_night_window_default_and_wrapping(monkeypatch):
     monkeypatch.setattr(pc, "NIGHT", {"from": 0, "to": 8, "most": 4})
+    monkeypatch.setattr(pc, "DAY", {"most": 3})
     for h, night in ((23, False), (0, True), (3, True), (7, True), (8, False), (14, False)):
         _at(monkeypatch, h)
         assert pc.is_night() is night, h
-        assert pc.top() == (4 if night else pc.MAX)
+        assert pc.top() == (4 if night else 3)
     pc.set_night(22, 6, 5)                        # a window that crosses midnight
     for h, night in ((21, False), (22, True), (2, True), (6, False)):
         _at(monkeypatch, h)
@@ -27,7 +28,9 @@ def test_night_window_default_and_wrapping(monkeypatch):
 
 def test_copy_lanes_open_to_four_overnight_and_drop_back_in_the_morning(monkeypatch):
     monkeypatch.setattr(pc, "NIGHT", {"from": 0, "to": 8, "most": 4})
-    monkeypatch.setattr(pc, "_S", {"lanes": 3, "why": "", "ok_since": 0.0, "thread": None, "disk": None})
+    monkeypatch.setattr(pc, "DAY", {"most": 3})
+    monkeypatch.setattr(pc, "_S", {"lanes": 3, "why": "", "ok_since": 0.0, "thread": None, "disk": None,
+                                   "busy": 9, "t": 985.0})           # every lane busy: more films are waiting
     _at(monkeypatch, 1)
     assert pc.step(CALM, 1000) == 4 and pc.lanes() == 4
     assert pc.step({**CALM, "cpu": 95}, 1010) == 3          # still eases off when the PC strains
@@ -39,6 +42,7 @@ def test_copy_lanes_open_to_four_overnight_and_drop_back_in_the_morning(monkeypa
 
 def test_side_by_side_allows_four_at_night(monkeypatch):
     monkeypatch.setattr(pc, "NIGHT", {"from": 0, "to": 8, "most": 4})
+    monkeypatch.setattr(pc, "DAY", {"most": 3})
     monkeypatch.setattr(pc, "_S", {"lanes": 4, "why": "", "ok_since": 0.0, "thread": None, "disk": None})
     monkeypatch.setattr(jobs, "_LANES", ["a", "b", "c", "d", "e"])
     monkeypatch.setattr(jobs, "_JOBS", {i: {"id": i, "total_bytes": 20e9} for i in "abcde"})
@@ -55,11 +59,13 @@ def test_side_by_side_allows_four_at_night(monkeypatch):
 def test_autopilot_lets_more_on_their_way_overnight(monkeypatch, tmp_path):
     monkeypatch.setattr(A, "STATE", tmp_path / "ap.json")
     monkeypatch.setattr(pc, "NIGHT", dict(pc.NIGHT))
+    monkeypatch.setattr(pc, "DAY", dict(pc.DAY))
     S = A.update_settings({"night_from": 1, "night_to": 7, "night_max_active": 4})["settings"]
     assert pc.NIGHT == {"from": 1, "to": 7, "most": 4}       # the copy lanes follow the saved setting
+    assert pc.DAY == {"most": 4}
     _at(monkeypatch, 3)
     assert A.max_active(S) == 4
     _at(monkeypatch, 9)
-    assert A.max_active(S) == S["max_active"] == 2
+    assert A.max_active(S) == S["max_active"] == 4            # four by day too (TorBox Pro has 10 slots)
     S = A.update_settings({"night_max_active": 99, "night_to": 24})["settings"]
-    assert S["night_max_active"] == 8 and S["night_to"] == 0
+    assert S["night_max_active"] == 10 and S["night_to"] == 0

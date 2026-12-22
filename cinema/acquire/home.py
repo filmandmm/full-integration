@@ -7,6 +7,9 @@ TorBox stops after 24 hours on the smallest plan. Off until QBIT_URL is set; the
                      name for the same file, so it takes no extra space and Plex sees its usual name (jobs._start_home).
   * films TorBox stopped seeding too early -> repay(): the copy on the drive is linked under the torrent's own file name,
                      checked against the torrent, and seeded only when it is byte for byte the same release.
+  * films still seeding on TorBox to nobody (no peers, nothing uploading) -> the same, and once this PC seeds the whole
+                     film, release_torbox() stops it on TorBox. Seeding to nobody there held one of TorBox's download
+                     slots for up to 10 days (all 10 on 2026-12-22, so nothing could download).
   * all of them   -> seed until the time or ratio is met, slowly while a film plays in Plex or downloads are paused.
 
 Only torrents in qBittorrent's "cinema" category are touched. No film is ever moved, renamed or deleted: a month after a
@@ -294,8 +297,11 @@ def _note(h: str, why: str, name: str) -> None:
 
 
 def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
-    """Private films TorBox finished and stopped seeding before the ratio was met, smallest first (those are checked
-    soonest). [{hash, name, size, tracker, files}]. Ones that TorBox had ready never touched the tracker, so owe nothing."""
+    """Private films that still owe their tracker and could seed from here: ones TorBox finished and stopped seeding
+    before the ratio was met, and ones still seeding there to nobody from a tracker in HOME_TRACKERS. Those still on
+    TorBox come first (each holds one of its download slots), then smallest first (checked soonest).
+    [{hash, name, size, tracker, files, torbox_id, seeding}]. Ones TorBox had ready never touched the tracker, so owe
+    nothing. One somebody is downloading from on TorBox stays there: that's ratio earned."""
     from . import jobs
     try:
         rows = {str(r["hash"]).lower(): r for r in store.torrents(jobs._db()) if r.get("hash") and r.get("private")}
@@ -304,16 +310,43 @@ def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
     out = []
     for t in tb.mylist():
         h = str(t.get("hash") or "").lower()
-        if not h or h in have or not t.get("private") or not t.get("download_finished") or t.get("active") or not t.get("files"):
+        if not h or h in have or not t.get("private") or not t.get("download_finished") or not t.get("files"):
             continue
-        r = rows.get(h) or {}
+        r, seeding = rows.get(h) or {}, bool(t.get("active"))
         if str(t.get("download_state") or "").startswith("cached") or float(t.get("ratio") or 0) >= s.private_min_ratio:
             continue
         if r and not _listed(r.get("tracker"), s):
             continue
+        if seeding and (not r or t.get("peers") or t.get("upload_speed")):
+            continue                  # not one of ours, or somebody is downloading from it on TorBox
         out.append({"hash": h, "name": str(t.get("name") or r.get("name") or ""), "size": t.get("size") or 0,
-                    "tracker": r.get("tracker"), "files": t["files"]})
-    return sorted(out, key=lambda x: x["size"])
+                    "tracker": r.get("tracker"), "files": t["files"], "torbox_id": t.get("id"), "seeding": seeding})
+    return sorted(out, key=lambda x: (not x["seeding"], x["size"]))
+
+
+def release_torbox(q: Qbit, tb) -> list[str]:
+    """Stop seeding on TorBox each private film this PC now seeds in full, which frees one of TorBox's download slots.
+    Only once qBittorrent holds the whole film and is seeding it (or has done its share), and only stop_seeding:
+    nothing is deleted from TorBox. Its record is marked as seeding from this PC, so TorBox's side no longer holds it.
+    A stop that fails is simply tried again on the next pass."""
+    from . import jobs
+    s = load()
+    here = {str(t.get("hash")).lower(): t for t in q.mine()
+            if complete(t) and not broken_state(t) and (not stopped(t) or met(t, s))}
+    out = []
+    for t in tb.mylist():
+        hs = {str(x).lower() for x in [t.get("hash"), *(t.get("alternative_hashes") or [])] if x}
+        if not t.get("active") or not t.get("private") or not t.get("download_finished") or not hs & set(here):
+            continue
+        try:
+            tb.control(t["id"], "stop_seeding")
+        except Exception as e:
+            LOG.warning("seeding from this PC: couldn't stop %s on TorBox: %s", t.get("name"), e)
+            continue
+        jobs.seeding_moved_home(hs, t.get("id"))
+        out.append(str(t.get("name")))
+        LOG.info("seeding from this PC: %s now seeds here; stopped it on TorBox, which frees a download slot", t.get("name"))
+    return out
 
 
 def on_drive(s) -> dict[int, Path]:
@@ -460,11 +493,16 @@ def repay(s=None, tb=None, q: Qbit | None = None) -> str:
     if watching.holding() or hold.on() or not s.prowlarr_url:
         return ""
     q = q or client(s)
+    tb = tb or TorBox(s.torbox_key)
+    try:
+        release_torbox(q, tb)
+    except Exception as e:                       # the next pass tries again; never stops the seeding below
+        LOG.warning("seeding from this PC: couldn't free TorBox's slots: %s", e)
     notes, now = _notes(), time.time()
     mine = {str(t.get("hash")).lower() for t in q.mine()}
     later = ({h for h, n in notes.items() if now - n["t"] < AGAIN or not n["why"]}
              | {h for h, t in _S["skip"].items() if now - t < 3600})
-    every = owed(s, tb or TorBox(s.torbox_key), mine)
+    every = owed(s, tb, mine)
     todo = [o for o in every if o["hash"] not in later]
     _S["last"]["owed"] = len(todo)
     try:

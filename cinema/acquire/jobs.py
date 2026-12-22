@@ -1778,6 +1778,17 @@ def _owed_seeding(js: list[dict] | None = None) -> dict:
     return out
 
 
+def seeding_moved_home(hashes: set[str], torbox_id=None) -> None:
+    """A private film now seeds from this PC (home.release_torbox stopped it on TorBox): its TorBox record no longer
+    owes anything there. home.tend keeps it seeding here until the time or ratio is met."""
+    hs = {str(h).lower() for h in hashes if h}
+    now = time.time()
+    for r in store.torrents(_db()):
+        if r.get("private") and not r.get("freed_at") and (
+                str(r.get("hash") or "").lower() in hs or (torbox_id is not None and str(r.get("torbox_id")) == str(torbox_id))):
+            store.update_torrent(_db(), r["key"], freed_at=now, freed_why="seeding from this PC")
+
+
 def _still_owed(t: dict, hashes: set[str], owed: dict) -> bool:
     row = owed.get("id:" + str(t.get("id"))) or next((owed["h:" + h] for h in hashes if "h:" + h in owed), None)
     return seed_protected(row, t)

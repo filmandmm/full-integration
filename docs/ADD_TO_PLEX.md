@@ -137,7 +137,11 @@ What happens then:
   name for the same file, so it takes no extra space.
 - **Films TorBox stopped seeding too early** are checked against their torrent and seeded from the copy you have, one at a
   time. A copy that differs anywhere is left alone. `python -m cinema seed-plan` lists them and changes nothing.
-- **Seeding stops** after `PRIVATE_SEED_HOURS` or at `PRIVATE_MIN_RATIO`, plus 5%. The second name goes a month later.
+- **Films still seeding on TorBox to nobody** (no peers, nothing uploading) are taken over the same way. Once this PC
+  seeds the whole film, the app stops it on TorBox, which frees one of TorBox's download slots. A copy that differs
+  anywhere stays seeding on TorBox. A film someone is downloading from on TorBox stays there too.
+- **Seeding stops** after `PRIVATE_SEED_HOURS` or at `PRIVATE_MIN_RATIO`, plus 5%, counted from when this PC started
+  seeding it. The second name goes a month later.
 - **Uploads** stay under `HOME_UPLOAD_KBPS`, and drop to 30 KB/s while a film plays in Plex or downloads are paused.
 - A release TorBox already holds still comes from TorBox, because the tracker isn't involved.
 

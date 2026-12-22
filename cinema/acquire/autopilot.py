@@ -342,7 +342,7 @@ def library(force: bool = False) -> dict:
     by_key = {v: k for k, v in rkeys.items()}
     seen_keys: set[tuple] = set()
     try:
-        h = plex._get("/status/sessions/history/all", type=1, sort="viewedAt:desc") or {}
+        h = plex._get("/status/sessions/history/all", sort="viewedAt:desc") or {}     # no type=1: Plex then leaves out nearly all plays (2 of 1,059)
         for e in (h.get("MediaContainer") or {}).get("Metadata", []):
             if e.get("type") not in (None, "movie"):
                 continue

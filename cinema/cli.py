@@ -13,6 +13,7 @@
   standalone <out.html> build a single self-contained HTML file (app + data)
   app [--port --host]   desktop app: the app in its own window, server + Add to Plex running inside it
   plex-check            test the Add to Plex settings: TorBox, Plex, folder, and every release source
+  seed-plan             read-only: films a private tracker is still owed seeding for, and whether they're on this PC
   plex-add <tmdb id|title> [--dry-run] [--seen-ok]  find the best release and add it to Plex (dry run: only show the ranking)
   plex-subs [title] [--dry-run]  fetch English subtitles for foreign-language films in Plex that have none
   plex-audit [--json]   read-only report: duplicate copies, leftover partial files, missing English subtitles,
@@ -48,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("standalone"); p.add_argument("out", type=Path); p.add_argument("--fragment", action="store_true")
     p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
     p = sub.add_parser("app"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
-    sub.add_parser("plex-check")
+    sub.add_parser("plex-check"); sub.add_parser("seed-plan")
     p = sub.add_parser("plex-add"); p.add_argument("film", nargs="+"); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--seen-ok", action="store_true")
     p = sub.add_parser("plex-subs"); p.add_argument("title", nargs="*"); p.add_argument("--dry-run", action="store_true")
@@ -106,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "plex-check":
         from .acquire.check import run
         return run()
+    elif a.cmd == "seed-plan":
+        from .acquire import home
+        rows = home.plan()
+        for r in rows:
+            print(f"{r['gb']:6.1f} GB  {'on this PC' if r['film'] else 'not here  '}  {r['tracker'] or '?':14} {r['name']}")
+        print(f"{len(rows)} films owe seeding; {sum(bool(r['film']) for r in rows)} of them are on this PC")
     elif a.cmd == "plex-add":
         from .acquire.check import add
         return add(" ".join(a.film), dry_run=a.dry_run, seen_ok=a.seen_ok)

@@ -446,7 +446,7 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
         cands = [c for c in cands if c.get("cached") or c.get("seeders") is None or c["seeders"] >= s.min_seeders]
     ranked = release.rank(cands, max_res=s.max_resolution, max_gb=s.max_size_gb)
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
-        ranked = [c for c in ranked if release.best_dv(c) or (c.get("size") or 0) <= max_gb * 1e9]
+        ranked = [c for c in ranked if release.best_dv(c) or 0 < (c.get("size") or 0) <= max_gb * 1e9]     # no size given = can't tell
     if compact:
         return release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))))), report
     return release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked)))), report
@@ -1533,6 +1533,10 @@ def _copy_files(j: dict, s, tb) -> None:
             if dest.exists() and dest.stat().st_size == (f.get("size") or -1):
                 done_before += f.get("size") or 0
                 continue
+            if dest.exists() and not j.get("upgrade"):     # a finished copy only gets its name once it's whole: this is a film
+                if i:                                      # (or subtitles) you already have, never written over
+                    continue
+                raise RuntimeError(f"another copy with this name is already in {folder.name}; it was kept and nothing was copied")
             base = done_before
             last_save = [0.0]
             mark = [time.time(), 0, 0]                # since when, bytes then, bytes now

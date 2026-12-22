@@ -110,7 +110,7 @@ def load() -> dict:
                         pass
                 LOG.warning("taste rules %s are damaged (%s) and no usable backup exists; kept as %s, starting with "
                             "no rules", STATE.name, e, aside.name)
-                d = {}
+                d = {"_damaged": True}        # autopilot adds nothing on its own until rules are saved again
     d.setdefault("rules", [])
     d.setdefault("notes", [])
     d.setdefault("bad", [])
@@ -121,6 +121,7 @@ def load() -> dict:
 def save(d: dict) -> dict:
     if d.get("_unreadable"):
         raise RuntimeError(f"couldn't read your saved taste rules ({d['_unreadable']}); not saving over them, try again")
+    d.pop("_damaged", None)
     d["updated"] = _now()
     write_json_atomic(STATE, d, indent=1, ensure_ascii=False, backup=True)   # your rules must survive a crash mid-write
     _C.get("adjc", {}).clear()
@@ -171,13 +172,16 @@ SCORE_COMPOSERS = {"Michael Small", "Ennio Morricone", "Goblin", "Claudio Simone
 
 
 def features(tmdb_id: int) -> set[str]:
-    """Every rule key a film carries (cached; the catalog does not change between retrains)."""
+    """Every rule key a film carries (cached until the catalogue changes)."""
+    from .nextup import _C as shared, _cat, _lit, details
+    cat = _cat()
+    if _C.get("feat_t") != shared.get("cat_t"):      # the nightly update rewrote the catalogue: genres and keywords may differ
+        _C["feat"], _C["feat_t"] = {}, shared.get("cat_t")
     f = _C["feat"].get(tmdb_id)
     if f is not None:
         return f
-    from .nextup import _cat, _lit, details
     out: set[str] = set()
-    c = _cat().get(f"m{tmdb_id}")
+    c = cat.get(f"m{tmdb_id}")
     if c:
         g, cs, kw = _lit(c.get("genres"), []), _lit(c.get("countries"), []), _lit(c.get("keywords"), [])
         crew, cast = _lit(c.get("crew"), {}), _lit(c.get("cast"), [])
@@ -267,7 +271,10 @@ def adjust(tmdb_id: int, d: dict | None = None) -> tuple[float | None, list[str]
 def pool_adjustments(ids: list[int]) -> dict:
     """{id: [delta, why]} for every pool film a rule touches, and the ids that are blocked (cached per rule set)."""
     d = load()
-    sig = (d["updated"], len(ids), ids[0] if ids else None)
+    from .nextup import _C as shared, _cat
+    _cat()                                # notices a rewritten catalogue
+    # every id counts: lists that share a length and a first film used to get each other's blocked films
+    sig = (d["updated"], hash(tuple(ids)), shared.get("cat_t"))
     cache = _C.setdefault("adjc", {})
     if sig in cache:
         return cache[sig]

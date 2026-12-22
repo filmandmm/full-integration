@@ -92,7 +92,25 @@
   async function detectServer() {
     if (window.__BUNDLE__) return;
     try { const r = await fetch("api/status", { cache: "no-store", headers: tokenHeader() }); S.server = r.ok && (await r.json()).server === true; } catch { S.server = false; }
-    if (S.server) { pushEvents(); refreshPlex().then(render); loadTaste().then(() => S.b && render()); }
+    if (S.server) { watchVersion(); pushEvents(); refreshPlex().then(render); loadTaste().then(() => S.b && render()); }
+  }
+  // a page left open keeps its old code after the app is updated: notice the new files and reload, on the same tab
+  const webVersion = async () => {
+    const v = await Promise.all(["app.js", "styles.css"].map(async (u) => { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return r.ok ? r.headers.get("Last-Modified") : null; }));
+    return v.every(Boolean) ? v.join("|") : null;
+  };
+  let webSeen = null, webTimer = null;
+  async function checkVersion() {
+    let v = null; try { v = await webVersion(); } catch { /* PC unreachable: ask again later */ }
+    if (!v) return;
+    if (!webSeen) { webSeen = v; return; }
+    const busy = document.querySelector(".sheet") || document.activeElement?.matches?.("input,textarea,select");
+    if (v !== webSeen && !busy) location.reload();   // busy: the next check does it
+  }
+  function watchVersion() {
+    if (webTimer) return;
+    webTimer = setInterval(checkVersion, 60000); checkVersion();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
   }
   // private cloud store when running as a claude.ai artifact (owner-only)
   const EF = ["type", "tmdb_id", "media_type", "rating", "reason", "ts", "title", "note", "rewatch", "date", "year"];

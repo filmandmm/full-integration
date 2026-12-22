@@ -552,10 +552,13 @@ def test_seen_counts_plex_history_and_titles_of_deleted_films(monkeypatch):
     from cinema import nextup
     from cinema.acquire import autopilot
     monkeypatch.setattr(nextup, "seen_strict", lambda: {10})
-    monkeypatch.setattr(autopilot, "library", lambda force=False: {"watched": {20}, "watched_keys": {("ravenous", 1999)}})
+    monkeypatch.setattr(autopilot, "library", lambda force=False: {"watched": {20}, "watched_keys": {"ravenous": {1999}}})
     assert jobs.seen_already(10) and jobs.seen_already(20)
     assert jobs.seen_already(99, "Ravenous", 1999) and jobs.seen_already(99, "ravenous", 2000)    # deleted from Plex: by title
     assert not jobs.seen_already(99, "Ravenous", 2010) and not jobs.seen_already(98, "Hard Target", 1993)
+    monkeypatch.setattr(autopilot, "library", lambda force=False: {"watched": set(), "watched_keys": None})
+    with pytest.raises(RuntimeError):                      # the history couldn't be read: refuse rather than guess
+        jobs.seen_already(98, "Hard Target", 1993)
 
 
 def test_library_reads_plex_play_history(monkeypatch):
@@ -574,18 +577,26 @@ def test_library_reads_plex_play_history(monkeypatch):
             if path.startswith("/library/sections/"):
                 return {"MediaContainer": {"Metadata": [
                     {"ratingKey": "500", "title": "The Proposition", "year": 2005, "viewCount": 0,
-                     "Guid": [{"id": "tmdb://16608"}]}]}}
+                     "Guid": [{"id": "tmdb://16608"}]},
+                    {"ratingKey": "501", "title": "Hard Target", "year": 1993, "Guid": [{"id": "tmdb://2"}]}]}}
+            if path == "/status/sessions/history/all" and down:
+                raise OSError("Plex is busy")
             if path == "/status/sessions/history/all":
                 if "type" in kw:              # as the real server answers (2026-12-22): 2 plays instead of 1,059
                     return {"MediaContainer": {"Metadata": []}}
                 return {"MediaContainer": {"Metadata": [
-                    {"type": "movie", "ratingKey": "500", "title": "The Proposition", "originallyAvailableAt": "2005-10-06"},
-                    {"type": "movie", "ratingKey": "9", "title": "Ravenous", "year": 1999}]}}
+                    {"type": "episode", "title": "Hard Target", "originallyAvailableAt": "1993-01-01"},
+                    {"type": "movie", "title": "The Proposition", "originallyAvailableAt": "2005-10-06"},
+                    {"type": "movie", "title": "Ravenous", "year": 1999}]}}
             return {}
+    down = []
     monkeypatch.setattr(plexmod, "Plex", P)
     lib = autopilot.library(force=True)
+    assert lib["watched"] == {16608}                       # the real history doesn't say which library film was played
+    assert lib["watched_keys"] == {"the proposition": {2005}, "ravenous": {1999}}
+    down.append(1)
+    assert autopilot.library(force=True)["watched_keys"] is None
     autopilot.invalidate_library()
-    assert 16608 in lib["watched"] and ("ravenous", 1999) in lib["watched_keys"] and ("the proposition", 2005) in lib["watched_keys"]
 
 
 def test_an_unreadable_letterboxd_export_stops_strict_callers(monkeypatch):

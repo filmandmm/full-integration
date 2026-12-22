@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from cinema.acquire import autopilot as A
 
 
@@ -27,6 +29,22 @@ def test_list_goes_first_skips_old_drive_and_stops_at_target(monkeypatch, tmp_pa
     monkeypatch.setattr(A.jobs, "list_jobs", lambda: [])
     used[0] = 7.0
     assert "done" in A.step() and len(got) == 1
+
+
+def test_films_played_in_plex_are_never_fetched_by_the_list(monkeypatch, tmp_path):
+    (tmp_path / "fill.json").write_text(json.dumps([{"id": 1, "t": "Ravenous", "y": 1999}, {"id": 2, "t": "Hard Target", "y": 1993}]))
+    monkeypatch.setattr(A, "FILL", tmp_path / "fill.json")
+    monkeypatch.setattr(A, "OLD", tmp_path / "old.json")
+    from cinema import nextup
+    monkeypatch.setattr(nextup, "seen_strict", lambda: set())
+    monkeypatch.setattr(A, "_excluded_ids", lambda: set())
+    monkeypatch.setattr(A.jobs, "list_jobs", lambda: [])
+    lib = {"tmdb": set(), "watched": set(), "watched_keys": {"ravenous": {1999}}}
+    monkeypatch.setattr(A, "library", lambda force=False: lib)
+    assert A._next_listed({"history": []})["id"] == 2
+    lib["watched_keys"] = None                 # Plex's history couldn't be read: add nothing
+    with pytest.raises(RuntimeError):
+        A._next_listed({"history": []})
 
 
 def test_mix_holds_back_a_kind_that_already_had_its_share():

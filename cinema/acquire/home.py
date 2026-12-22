@@ -39,12 +39,13 @@ EARLY = 0.10                              # TorrentLeech: 10% or more of a film,
 FILL_IN = 500e6                           # a torrent's missing extras (nfo, samples) are fetched again up to this size
 TICK, TEND_EVERY, REPAY_EVERY = 10, 5 * 60, 2 * 60
 TIDY_AFTER = 30 * 86400                   # a film that has done its share keeps its second name this long
+KICK_EVERY = 3600                         # a torrent in qBittorrent's error state is started again at most this often
 AGAIN = 7 * 86400                         # a film that couldn't be seeded is looked at again after this long
 PREFS = {"dht": False, "pex": False, "lsd": False,                          # private trackers forbid all three
          "queueing_enabled": False,                                         # else only a few torrents seed at once
          "max_ratio_enabled": False, "max_seeding_time_enabled": False, "max_inactive_seeding_time_enabled": False,
          "temp_path_enabled": False, "incomplete_files_ext": False, "max_active_checking_torrents": 1}
-_S: dict = {"thread": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {}, "skip": {}}
+_S: dict = {"thread": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {}, "skip": {}, "kicked": {}}
 _LOCK = threading.Lock()
 
 
@@ -191,6 +192,11 @@ def checking(t: dict) -> bool:
     return str(t.get("state")).startswith("checking") or t.get("state") == "moving"
 
 
+def broken_state(t: dict) -> bool:
+    """qBittorrent stopped it by itself: a disk error, or its files are gone. It seeds nothing until that's fixed."""
+    return t.get("state") in ("error", "missingFiles")
+
+
 def complete(t: dict) -> bool:
     return not checking(t) and t.get("amount_left") == 0 and float(t.get("progress") or 0) >= 1
 
@@ -227,7 +233,9 @@ def client(s=None) -> Qbit:
 
 
 def problem() -> str:
-    if on() and _S["down_since"] and time.time() - _S["down_since"] > 1800:
+    if not on():
+        return ""
+    if _S["down_since"] and time.time() - _S["down_since"] > 1800:
         return "qBittorrent isn't answering, so films from private trackers aren't being seeded"
     return ""
 
@@ -249,7 +257,9 @@ def link(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(src, dst)
-    except OSError:
+    except OSError as e:
+        LOG.warning("couldn't give %s a second name in %s (%s), so it was copied and now takes its space twice. Put "
+                    "HOME_SEED_DIR on the same drive as the films", src.name, dst.parent, e)
         part = dst.with_name(dst.name + ".part")
         shutil.copyfile(src, part)
         os.replace(part, dst)
@@ -451,12 +461,21 @@ def repay(s=None, tb=None, q: Qbit | None = None) -> str:
         return ""
     q = q or client(s)
     notes, now = _notes(), time.time()
-    have = ({str(t.get("hash")).lower() for t in q.mine()} | {h for h, n in notes.items() if now - n["t"] < AGAIN or not n["why"]}
-            | {h for h, t in _S["skip"].items() if now - t < 3600})
-    todo = owed(s, tb or TorBox(s.torbox_key), have)
+    mine = {str(t.get("hash")).lower() for t in q.mine()}
+    later = ({h for h, n in notes.items() if now - n["t"] < AGAIN or not n["why"]}
+             | {h for h, t in _S["skip"].items() if now - t < 3600})
+    every = owed(s, tb or TorBox(s.torbox_key), mine)
+    todo = [o for o in every if o["hash"] not in later]
     _S["last"]["owed"] = len(todo)
-    if not todo:
-        return ""
+    try:
+        return _repay_next(q, s, todo, now) if todo else ""
+    finally:      # still owed, and the last try to seed it from here failed: the tracker counts these against you
+        notes = _notes()
+        _S["last"]["unpaid"] = [{"name": o["name"], "why": notes[o["hash"]]["why"]} for o in every
+                                if (notes.get(o["hash"]) or {}).get("why")]
+
+
+def _repay_next(q: Qbit, s, todo: list[dict], now: float) -> str:
     here = on_drive(s)
     for o in todo:
         i = _film_file(o["files"])
@@ -490,8 +509,15 @@ def tend(q: Qbit, s) -> None:
               {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") != "cancelled"} - {None}
     ours = {j.get("home_hash") for j in list(jobs._JOBS.values())}
     checked = {h for h, n in _notes().items() if not n["why"]}
+    broken = []
     for t in ts:
         h = str(t.get("hash")).lower()
+        if broken_state(t) and not met(t, s):
+            broken.append(str(t.get("name")))
+            if t.get("state") == "error" and time.time() - _S["kicked"].get(h, 0) > KICK_EVERY:
+                _S["kicked"][h] = time.time()        # a passing disk error: starting it again clears it
+                q.start(h)
+            continue
         if not complete(t):
             if h in dropped and stopped(t) and float(t.get("progress") or 0) < EARLY:
                 q.delete(h, files=True)          # a film you stopped before it got going: only its own partial file
@@ -506,7 +532,7 @@ def tend(q: Qbit, s) -> None:
                 _tidy(q, h)
         elif stopped(t) and (h in checked or h in ours):
             q.start(h)
-    _S["last"].update(t=time.time(), seeding=sum(complete(t) and not stopped(t) for t in ts), done=done,
+    _S["last"].update(t=time.time(), broken=broken, seeding=sum(complete(t) and not stopped(t) for t in ts), done=done,
                       uploaded=sum(t.get("uploaded") or 0 for t in ts))
 
 
@@ -530,7 +556,8 @@ def _limit(q: Qbit, s) -> None:
 def status() -> dict | None:
     if not on():
         return None
-    return {"up": _S["down_since"] is None, **{k: _S["last"].get(k, 0) for k in ("seeding", "done", "owed", "uploaded")}}
+    return {"up": _S["down_since"] is None, **{k: _S["last"].get(k, 0) for k in ("seeding", "done", "owed", "uploaded")},
+            "broken": list(_S["last"].get("broken") or []), "unpaid": list(_S["last"].get("unpaid") or [])}
 
 
 def _loop() -> None:

@@ -388,3 +388,54 @@ def test_a_copy_torbox_already_holds_is_taken_without_the_tracker(pc, monkeypatc
     jobs._add_to_torbox(tb, cand("Film", cached=True, hash="a" * 40))
     kw = tb.calls[0][1]
     assert "a" * 40 in kw["magnet"] and not kw.get("torrent") and kw["seed"] == 3
+
+
+def test_a_private_film_qbittorrent_gave_up_on_is_reported_and_started_again(pc, monkeypatch):
+    film, other = os.urandom(2000), os.urandom(2500)
+    seeded = []
+    for name, data in (("Film 1995", film), ("Other 1996", other)):
+        blob, d = torrent(name + ".mkv", {name + ".mkv": data})
+        pc.c.know(blob, d)
+        home.seed_existing(pc.c, blob, on_disk(pc, name.replace(" 19", " (19") + ")", data), pc.s)
+        seeded.append(home.parse_torrent(blob)["hash"])
+    a, b = seeded
+    monkeypatch.setitem(home._S, "kicked", {})
+    pc.c.t[a]["state"], pc.c.t[b]["state"] = "error", "missingFiles"
+    pc.c.log.clear()
+    home.tend(pc.c, pc.s)
+    assert sorted(home.status()["broken"]) == ["Film 1995.mkv", "Other 1996.mkv"]
+    assert pc.c.log == [("start", a)]                                      # missing files: starting it wouldn't help
+    pc.c.t[a]["state"] = "error"                                           # the disk error comes back
+    pc.c.log.clear()
+    home.tend(pc.c, pc.s)
+    assert ("start", a) not in pc.c.log                                    # at most once an hour
+    pc.c.t[b].update(state="pausedUP", ratio=2)                            # it did its share after all: nothing to report
+    pc.c.t[a]["seeding_time"] = 300 * 3600
+    home.tend(pc.c, pc.s)
+    assert home.status()["broken"] == []
+
+
+def test_a_film_that_still_owes_seeding_but_cant_be_seeded_is_named(pc, monkeypatch):
+    rows = [{"hash": "gone", "name": "Gone 1990", "size": 10, "private": True, "ratio": 0.1, "download_finished": True,
+             "active": False, "files": [{"name": "Gone 1990.mkv", "size": 10}]}]
+    tb = SimpleNamespace(mylist=lambda: rows)
+    monkeypatch.setattr("cinema.acquire.plex.Plex.sections", lambda self: [])
+    home.store.set_kv(home._db(), "meta", "home_repay", {})
+    assert home.repay(pc.s, tb, pc.c) == ""
+    assert home.status()["unpaid"] == [{"name": "Gone 1990", "why": "the film isn't on this PC any more"}]
+    rows[0]["ratio"] = 1.5                                                  # paid up on TorBox after all
+    home.repay(pc.s, tb, pc.c)
+    assert home.status()["unpaid"] == []
+
+
+def test_a_hard_link_that_fails_says_the_film_was_copied(tmp_path, monkeypatch, caplog):
+    src = tmp_path / "seed" / "film.mkv"
+    src.parent.mkdir()
+    src.write_bytes(b"x" * 100)
+
+    def no_link(a, b):
+        raise OSError("not the same device")
+    monkeypatch.setattr(home.os, "link", no_link)
+    home.link(src, tmp_path / "Movies" / "Film" / "film.mkv")
+    assert (tmp_path / "Movies" / "Film" / "film.mkv").read_bytes() == b"x" * 100
+    assert "copied" in caplog.text and "HOME_SEED_DIR" in caplog.text

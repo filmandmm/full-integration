@@ -229,3 +229,23 @@ def test_over_50_gb_asks_first(q, monkeypatch):
     assert b["candidates"][0] is big and b["big_ok"]
     assert not jobs._ask_first(b, [big])                                # doesn't ask twice
     assert not jobs._ask_first(q("c"), [{**big, "size": 49 * GB}])
+
+
+def test_torbox_slots_come_from_the_plan_setting(q, monkeypatch):
+    monkeypatch.setattr(jobs, "TB_MAX", None)
+    monkeypatch.delenv("TORBOX_SLOTS", raising=False)
+    for i in range(10):                           # Pro plan by default: ten start straight away, not three
+        jobs._take_turn(q(f"pro{i}"))
+    assert len(jobs._HOLD) == 10
+
+    for i in list(jobs._HOLD):
+        jobs._end_turn(jobs._JOBS[i])
+    monkeypatch.setenv("TORBOX_SLOTS", "3")       # an Essential plan
+    for i in range(3):
+        jobs._take_turn(q(f"ess{i}"))
+    late = q("late", created=9)
+    threading.Thread(target=jobs._take_turn, args=(late,), daemon=True).start()
+    time.sleep(0.3)
+    assert "late" not in jobs._HOLD and late["msg"] == "queued here: 3 downloads run at a time"
+    jobs._end_turn(jobs._JOBS["ess0"]); time.sleep(0.3)
+    assert "late" in jobs._HOLD

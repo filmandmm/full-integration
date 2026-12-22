@@ -271,7 +271,7 @@
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify([S.plex.pausedAll, S.plex.home && [S.plex.home.up, S.plex.home.seeding, S.plex.home.owed], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
+        const sig = JSON.stringify([S.plex.pausedAll, S.plex.home && [S.plex.home.up, S.plex.home.seeding, S.plex.home.owed, S.plex.home.broken, S.plex.home.unpaid], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -1200,7 +1200,10 @@
     const films = (n) => `${n} film${n === 1 ? "" : "s"}`;
     if (!m.up) return `<p class="small bad" role="status">qBittorrent isn't running on your PC, so private-tracker films aren't being seeded.</p>`;
     const say = m.seeding ? `Seeding ${films(m.seeding)} from your PC${m.owed ? ` · ${m.owed} to go` : ""}` : m.owed ? `${films(m.owed)} still to seed from your PC` : "";
-    return say && `<p class="small muted">${say}</p>`;
+    const names = (xs) => xs.slice(0, 3).map(h).join(", ") + (xs.length > 3 ? ` and ${xs.length - 3} more` : "");
+    const broken = (m.broken || []).length ? `<p class="small bad" role="status">qBittorrent stopped seeding ${films(m.broken.length)} with a disk error or missing files, so ${m.broken.length === 1 ? "it isn't" : "they aren't"} earning their share: ${names(m.broken)}. Open qBittorrent on your PC to fix ${m.broken.length === 1 ? "it" : "them"}.</p>` : "";
+    const unpaid = (m.unpaid || []).length ? `<p class="small bad" role="status">${films(m.unpaid.length)} still ${m.unpaid.length === 1 ? "owes" : "owe"} seeding but couldn't be seeded from your PC: ${m.unpaid.slice(0, 3).map((u) => `${h(u.name)} (${h(u.why)})`).join(", ")}${m.unpaid.length > 3 ? ` and ${m.unpaid.length - 3} more` : ""}. The app tries again weekly.</p>` : "";
+    return (say && `<p class="small muted">${say}</p>`) + broken + unpaid;
   }
   V.downloads = () => {
     const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;

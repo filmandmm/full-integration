@@ -133,6 +133,7 @@ def test_a_stuck_film_searches_again_but_not_all_the_time(monkeypatch):
 def test_a_ready_film_doesnt_wait_behind_stuck_ones(monkeypatch):
     monkeypatch.setattr(jobs, "_room", lambda s: 500 * GB)
     monkeypatch.setattr(jobs, "_HOLD", {"a", "b", "c"})
+    monkeypatch.setattr(jobs, "TB_MAX", 3)                                # all three places are taken
     monkeypatch.setattr(jobs, "_WAIT", {})
     monkeypatch.setattr(jobs, "_SPACE", {})
     j = {"id": "r", "tmdb": 1, "status": "adding", "created": 9, "log": [], "candidates": [c("F", 20, cached=True)]}
@@ -187,7 +188,8 @@ def test_ready_films_wait_for_space_and_never_flood_the_pc(monkeypatch):
 def test_a_film_already_in_line_leaves_it_when_its_copy_turns_up(monkeypatch):
     import threading
     j = _adding("w", c("F", 20, "h"))
-    for n, v in (("_HOLD", {"a", "b", "c"}), ("_WAIT", {}), ("_SPACE", {}), ("_READY", set()), ("_JOBS", {"w": j})):
+    for n, v in (("_HOLD", {"a", "b", "c"}), ("_WAIT", {}), ("_SPACE", {}), ("_READY", set()), ("_JOBS", {"w": j}),
+                 ("TB_MAX", 3)):
         monkeypatch.setattr(jobs, n, v)
     monkeypatch.setattr(jobs, "_room", lambda s: 500 * GB)
     t = threading.Thread(target=jobs._take_turn, args=(j,), daemon=True)

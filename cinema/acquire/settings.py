@@ -38,6 +38,8 @@ class AcquireSettings:
     torbox_search: bool = field(default_factory=lambda: _b("TORBOX_SEARCH", False))
     torbox_search_url: str = field(default_factory=lambda: _s("TORBOX_SEARCH_URL", "https://search-api.torbox.app"))
     torbox_delete_after: bool = field(default_factory=lambda: _b("TORBOX_DELETE_AFTER", False))
+    # Films downloading at TorBox at once: the plan's download slots (3 on Essential, 10 on Pro). The rest wait in the app.
+    torbox_slots: int = field(default_factory=lambda: max(1, int(_f("TORBOX_SLOTS", 10))))
     # --- Plex (required) ---
     plex_url: str = field(default_factory=lambda: _s("PLEX_URL", "http://127.0.0.1:32400").rstrip("/"))
     plex_token: str = field(default_factory=lambda: _s("PLEX_TOKEN"))

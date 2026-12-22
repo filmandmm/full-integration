@@ -7,16 +7,18 @@ keeps ``min_free_gb`` free after it lands and the film is under ``max_gb``.
 
 Which film is "next" (``plan``):
   1. candidates are your unseen recommendations (the model's predicted rating, ``mu``), above a quality floor,
-     minus anything already in Plex, already tried, or marked *not interested*;
+     minus anything already in Plex (on an unplugged drive too), already tried or cancelled, or marked *not interested*,
+     and minus the kinds that are never fetched on their own (``_never``), whatever the Profile rules say;
   2. they're picked greedily by *maximal marginal relevance*: predicted rating, minus how much each film repeats
      what this batch and the last 30 autopilot adds already cover (same director, country, decade, language,
-     genres), plus a bonus for what your Plex library has little of (a country with no films yet scores higher).
+     genres), plus a bonus for what your Plex library has little of (a country with no films yet scores higher), with
+     each kind of film (``MIX``) and English-language films (``ENGLISH``) held near their share.
   ``variety`` (0–1) sets how hard that trade is pushed; 0.6 means a 4.3★ film from a country you have plenty
   of will usually lose to a 4.1★ one from a country you have none of.
 
 Guardrails (all editable in the app, saved in the state database data/state/cinema.db; the old
 data/state/autopilot.json is imported once and kept as an archive): shelf size, size cap per film,
-minimum free space left on the movies drive, at most N autopilot downloads at once.
+minimum free space left on the movies drive (room for the largest copy is kept, on top of films on their way), at most N autopilot downloads at once.
 """
 from __future__ import annotations
 
@@ -171,6 +173,8 @@ def update_settings(new: dict) -> dict:
         cur["variety"] = max(0.0, min(1.0, float(cur["variety"])))
         cur["max_active"] = max(1, min(8, int(cur["max_active"])))
         cur["night_max_active"] = max(1, min(8, int(cur["night_max_active"])))
+        for k in ("max_gb", "min_free_gb", "target_tb"):
+            cur[k] = max(0.0, float(cur[k]))
         for k in ("night_from", "night_to"):
             cur[k] = int(cur[k]) % 24
         _night(cur)
@@ -244,13 +248,27 @@ def _pool_raw() -> list[dict]:
 def _excluded_ids() -> set[int]:
     """Films you dismissed, marked seen or rated in the app, with undone events taken back out."""
     from ..nextup import feedback_ids
-    return feedback_ids(("not_interested", "seen", "rate"))
+    return feedback_ids(("not_interested", "seen", "rate")) | {int(b["id"]) for b in _rules()["bad"] if b.get("id")}
 
 
-def _old_drive() -> set[int]:
+def _rules() -> dict:
+    """Your Profile rules. Raises when they can't be read: no rules would look like "anything goes"."""
+    from .. import taste
+    d = taste.load()
+    if d.get("_unreadable") or d.get("_damaged"):
+        raise RuntimeError("your Profile rules couldn't be read")
+    return d
+
+
+def _old_drive(strict: bool = False) -> set[int]:
+    """``strict``: raise when the list exists but can't be read, for callers that would otherwise fetch those films."""
     try:
         return {int(i) for i in json.loads(OLD.read_text(encoding="utf-8"))["tmdb"]}
-    except (OSError, ValueError, KeyError):
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        if strict:
+            raise RuntimeError("the list of films on your old drive couldn't be read") from e
         return set()
 
 
@@ -263,7 +281,7 @@ def _next_listed(st: dict) -> dict | None:
     from .. import nextup
     lib = library()
     skip = ({h["tmdb"] for h in st["history"]} | {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("cancelled", "failed")}
-            | lib["tmdb"] | nextup.seen_strict() | _excluded_ids() | _old_drive())
+            | lib["tmdb"] | lib.get("away", set()) | nextup.seen_strict() | _excluded_ids() | _old_drive(strict=True))
     return next((f for f in films if f["id"] not in skip and not played(lib, f.get("t"), f.get("y"))), None)
 
 
@@ -323,7 +341,7 @@ def library(force: bool = False) -> dict:
     s = load()
     from .plex import Plex
     plex = Plex(s.plex_url, s.plex_token)
-    tm, keys, watched, rkeys = set(), set(), set(), {}
+    tm, keys, watched, rkeys, away = set(), set(), set(), {}, set()
     named: list[tuple] = []                 # (tmdb id, title, year) of each film, to look up in the play history
     countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
     n = 0
@@ -331,7 +349,9 @@ def library(force: bool = False) -> dict:
     for sec in [x for x in plex.sections() if x["type"] == "movie"]:
         d = plex._get(f"/library/sections/{sec['id']}/all", type=1, includeGuids=1) or {}
         for m in (d.get("MediaContainer") or {}).get("Metadata", []):
-            if not _on_disk(m, roots):
+            if not _on_disk(m, roots):      # its drive is unplugged: not playable now, but still yours, so never fetched again
+                away |= {int(g["id"][7:]) for g in m.get("Guid", []) if str(g.get("id")).startswith("tmdb://") and g["id"][7:].isdigit()}
+                keys.add(((m.get("title") or "").lower(), m.get("year")))
                 continue
             n += 1
             for g in m.get("Guid", []):
@@ -369,7 +389,7 @@ def library(force: bool = False) -> dict:
         machine = ((plex._get("/identity") or {}).get("MediaContainer") or {}).get("machineIdentifier")
     except Exception:
         machine = None
-    lib = {"n": n, "tmdb": tm, "keys": keys, "countries": countries, "decades": decades, "genres": genres,
+    lib = {"n": n, "tmdb": tm, "away": away - tm, "keys": keys, "countries": countries, "decades": decades, "genres": genres,
            "watched": watched, "watched_keys": seen_keys, "rating_keys": rkeys, "machine": machine}
     _T.update(lib=lib, lib_t=time.time())
     return lib
@@ -407,12 +427,50 @@ MIX = {"Action": .12, "Thriller": .10, "Mystery": .05, "Neo-noir": .05, "Crime":
 _KIND: dict[int, str] = {}
 
 
+# The country a film belongs to, by its spoken language: TMDB lists a co-production's countries in no useful order
+# (Terminator 2 is France first), so the first one made Hollywood films pass for European ones and win on variety.
+HOME = {"en": ("US", "GB", "AU", "CA", "IE", "NZ"), "fr": ("FR", "BE", "CA", "CH"), "de": ("DE", "AT", "CH"), "it": ("IT",),
+        "es": ("ES", "MX", "AR", "CL", "CO"), "pt": ("BR", "PT"), "ja": ("JP",), "ko": ("KR",), "zh": ("CN", "TW", "HK"),
+        "cn": ("HK", "CN"), "sv": ("SE",), "da": ("DK",), "no": ("NO",), "fi": ("FI",), "nl": ("NL", "BE"), "pl": ("PL",),
+        "ru": ("RU", "SU"), "fa": ("IR",), "tr": ("TR",), "th": ("TH",), "el": ("GR",), "hu": ("HU",), "cs": ("CZ",), "ro": ("RO",)}
+INDIAN = {"hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "gu"}
+RRR = 579974                             # the one Indian film you asked to keep
+
+
+def _home_first(countries: list[str], lang: str | None) -> list[str]:
+    home = next((c for c in HOME.get(lang or "", ()) if c in countries), None)
+    return [home, *(c for c in countries if c != home)] if home else list(countries)
+
+
+def _never(f: dict, wanted: set[str] = frozenset()) -> str:
+    """Why this film is never picked on its own, or "". These hold whether or not Profile has a rule for them, because
+    a lost or edited rule would otherwise download cartoons. ``wanted``: what a Profile rule asks for more of, which wins.
+    Films on your own list aren't checked: you've seen that list."""
+    g, c = set(f.get("g") or []), f.get("c") or []
+    if "Animation" in g and "genre:Animation" not in wanted:
+        return "animation"
+    if "Family" in g and "genre:Family" not in wanted:
+        return "a family film"
+    if f["id"] != RRR and "country:IN" not in wanted and "IN" in c and (c[0] == "IN" or f.get("l") in INDIAN):
+        return "an Indian film"
+    from .. import nextup, taste
+    if "combo:modern-superhero" in taste.features(f["id"]) and "combo:modern-superhero" not in wanted:
+        r = nextup._cat().get(f"m{f['id']}") or {}
+        kw = " ".join(str(k).lower() for k in nextup._lit(r.get("keywords"), []))
+        made = nextup._lit(r.get("companies"), [])
+        if "based on comic" in kw or "cinematic universe" in kw or any("Marvel" in str(x) or str(x).startswith("DC") for x in made):
+            return "a superhero film"
+    if nextup._JUNK.search(f.get("t") or "") or f.get("vc") is not None and int(f["vc"] or 0) < 120:
+        return "too obscure, or not a film"         # the genre pages check this themselves; the spare pool doesn't
+    return ""
+
+
 def _pages() -> list[dict]:
     """Every pick on the genre pages, best first on each page. They're ranked against your taste inside each genre and
     already leave out anything too obscure to find, so popcorn films stand next to prestige ones instead of below them."""
     try:
-        from .. import genres, nextup
-        out, had = [], set()
+        from .. import explore, genres, nextup
+        out, had, saved = [], set(), explore._watchlist()
         for g in genres.build()["genres"]:
             for n, r in enumerate(g["recs"]):
                 if r["id"] in had:
@@ -421,9 +479,11 @@ def _pages() -> list[dict]:
                 _KIND[r["id"]] = g["g"]
                 c = nextup._cat().get(f"m{r['id']}") or {}
                 out.append({**r, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
+                            "c": nextup._lit(c.get("countries"), []), "wl": r["id"] in saved,
                             "page": 1 - n / max(1, len(g["recs"])), "ready": True})
         return out
-    except Exception:
+    except Exception as e:
+        LOG.warning("autopilot: the genre pages couldn't be built (%s); choosing from the spare pool", e)
         return []
 
 
@@ -443,12 +503,24 @@ def _owed(kind: str, so_far: list[str]) -> float:
     return max(-1.0, min(1.0, 1 - so_far.count(kind) / (share * (len(so_far) + 8))))
 
 
+ENGLISH = .6        # English-language films lead; without a share, a Plex full of Hollywood films got no more of them at all
+
+
+def _owed_language(lang: str | None, so_far: list[str]) -> float:
+    """The same for the split between English-language and foreign films."""
+    if not lang:
+        return 0.0
+    en = lang == "en"
+    share = ENGLISH if en else 1 - ENGLISH
+    return max(-1.0, min(1.0, 1 - sum((x == "en") == en for x in so_far) / (share * (len(so_far) + 8))))
+
+
 def _sim(a: dict, b: dict) -> float:
     s = 0.0
     if set(a.get("dir") or []) & set(b.get("dir") or []):
         s += 1.0
     ca, cb = (a.get("c") or [None])[0], (b.get("c") or [None])[0]
-    if ca and ca == cb:
+    if ca and ca == cb and ca != "US":        # as on the other pages, only the US may come up often
         s += 0.45
     if a.get("y") and b.get("y") and a["y"] // 10 == b["y"] // 10:
         s += 0.3
@@ -479,29 +551,42 @@ def _why(f: dict, lib: dict, picked: list[dict]) -> str:
 
 
 def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
+    """The next ``n`` picks. Empty when something it must check first can't be read (``_T["blind"]`` says what)."""
+    _T["blind"] = ""
+    try:
+        return _plan(n, settings)
+    except RuntimeError as e:
+        _T["blind"] = str(e)
+        LOG.warning("autopilot: %s; adding nothing this round", e)
+        return []
+
+
+def _plan(n: int, settings: dict | None) -> list[dict]:
     st = state()
     S = settings or st["settings"]
     lib = library()
     tried = {h["tmdb"] for h in st["history"]}
-    # a finished job counts only while Plex still has the film (an hour's grace for the scan), so films lost with a
-    # removed drive can come back
-    active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] in jobs.ACTIVE or
-              (j["status"] in ("done", "in_plex") and (j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600))}
-    skip = tried | active | _excluded_ids() | lib["tmdb"] | _old_drive()
+    # a finished job counts only while Plex still has the film (an hour's grace for the scan). Every other job counts:
+    # on its way, paused, waiting for your answer, failed (self-heal tries it again) or cancelled by you.
+    active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("done", "in_plex") or
+              j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600}
+    rules = _rules()
+    skip = tried | active | _excluded_ids() | lib["tmdb"] | lib.get("away", set()) | _old_drive(strict=True)
     try:
         from .. import nextup
         skip |= nextup.seen_strict()    # never fetch something you've already watched, even after you delete it
     except Exception as e:                   # unknown = maybe seen: fetch nothing this round rather than a film you've seen
-        LOG.warning("autopilot: couldn't read the films you've seen (%s); adding nothing this round", e)
-        return []
+        raise RuntimeError(f"couldn't read the films you've seen ({e})") from e
     if lib.get("watched_keys", {}) is None:
-        LOG.warning("autopilot: Plex's watch history couldn't be read; adding nothing this round")
-        return []
+        raise RuntimeError("Plex's watch history couldn't be read")
     src = _pages() or _pool()
     cands = [f for f in src if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and not played(lib, f.get("t"), f.get("y")) and
              f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor
              and (f.get("y") or 0) >= 1968]          # nothing before 1968 gets downloaded on its own
+    wanted = {r["key"] for r in rules.get("rules", []) if r.get("w", 0) > 0}
+    cands = [{**f, "c": _home_first(f.get("c") or [], f.get("l"))} for f in cands]
+    cands = [f for f in cands if not _never(f, wanted)]
     try:
         from .. import taste
         T = taste.pool_adjustments([f["id"] for f in src])
@@ -509,8 +594,7 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
         cands = [{**f, "mu": f["mu"] + (0 if f.get("ready") else T["adj"].get(f["id"], [0.0])[0]), "rules": T["adj"].get(f["id"], [0, []])[1]}
                  for f in cands if f["id"] not in blocked]
     except Exception as e:                   # your Profile rules block films: without them, add nothing rather than guess
-        LOG.warning("autopilot: couldn't apply your Profile rules (%s); adding nothing this round", e)
-        return []
+        raise RuntimeError(f"couldn't apply your Profile rules ({e})") from e
     cands = [f for f in cands if f.get("ready") or f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
     cands.sort(key=lambda f: -f.get("page", f["mu"]))
     if not cands:
@@ -525,15 +609,16 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
     for _ in range(min(n, len(pool))):
         best, best_s = None, -math.inf
         kinds = [_kind(x["tmdb"] if "tmdb" in x else x["id"]) for x in recent + picked]
+        langs = [x["l"] for x in recent + picked if x.get("l")]
         for f in pool:
             if f in picked:
                 continue
             rel = f["page"] if "page" in f else (f["mu"] - lo_) / span
             red = max([_sim(f, p) for p in picked + recent] or [0.0])
             c = (f.get("c") or [None])[0]
-            nov = (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
+            nov = 0.5 if c == "US" else (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
             dnov = (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
-            s = 0.6 * lam * _owed(_kind(f["id"]), kinds) + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") else 0)
+            s = 0.6 * lam * (_owed(_kind(f["id"]), kinds) + _owed_language(f.get("l"), langs)) + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") and S["include_watchlist"] else 0)
             if s > best_s:
                 best, best_s = f, s
         if best is None:
@@ -553,7 +638,8 @@ def _free_gb() -> float | None:
 
 
 TYPICAL_TB = 0.032        # room to keep for a film whose size is not known yet (release.COMPACT_GB)
-BIG_TB = 0.095            # the same for a film marked "big": the largest remuxes are about this
+BIG_TB = 0.095            # room there must be before a film is added: the largest remuxes are about this, and neither
+                          # your list nor a good 4K Dolby Vision copy is held to max_gb
 
 
 def _coming_tb() -> float:
@@ -638,24 +724,25 @@ def step(force: bool = False) -> str:
         act = sh["coming"]
         if len(act) >= max_active(S):
             return _msg(f"waiting: {len(act)} autopilot download(s) still running")
-        free = _free_gb()
-        if free is not None and free - S["max_gb"] < S["min_free_gb"]:
-            return _msg(f"paused: only {free:.0f} GB free on the movies drive (keeping {S['min_free_gb']:.0f} GB free)")
-        used = _used_tb()
-        room = S["target_tb"] - used - _coming_tb() if S["target_tb"] and used is not None else math.inf
-        full = f"done: the movies drive holds {used or 0:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit"
-        if room < TYPICAL_TB:
-            return _msg(full)
+        free, used = _free_gb(), _used_tb()
+        if free is None or used is None:
+            return _msg("waiting: the movies drive can't be read (unplugged?)")
+        coming = _coming_tb()             # films on their way have claimed their space, though the drive doesn't show it yet
+        if free - 1000 * (coming + BIG_TB) < S["min_free_gb"]:
+            return _msg(f"paused: only {free:.0f} GB free on the movies drive, and films on their way need {1000 * coming:.0f} GB "
+                        f"of it (keeping {S['min_free_gb']:.0f} GB free)")
+        if S["target_tb"] and S["target_tb"] - used - coming < BIG_TB:
+            return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
         try:
             f = _next_listed(st)
         except RuntimeError as e:          # can't tell which films you've seen: add nothing rather than guess
             return _msg(f"waiting: {e}")
         listed = f is not None
         big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
-        if big and room < BIG_TB:
-            big = False
         if not f:
             f = next(iter(plan(1, S)), None)
+        if not f and _T.get("blind"):
+            return _msg(f"waiting: {_T['blind']}")
         if not f:
             return _msg("nothing left to add above your quality floor")
         # films on your list have no size cap here

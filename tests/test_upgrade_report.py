@@ -241,7 +241,7 @@ def test_autopilot_adds_nothing_when_it_cant_tell_what_you_have_seen(monkeypatch
                                                                    "include_watchlist": False}, "history": []})
     monkeypatch.setattr(autopilot, "library", lambda: {"tmdb": set(), "keys": set(), "countries": {}, "decades": {}})
     monkeypatch.setattr(autopilot, "_excluded_ids", set)
-    monkeypatch.setattr(autopilot, "_old_drive", set)
+    monkeypatch.setattr(autopilot, "_old_drive", lambda strict=False: set())
     monkeypatch.setattr(autopilot, "_pages", lambda: [film])
     monkeypatch.setattr(autopilot.jobs, "list_jobs", list)
 

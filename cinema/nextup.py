@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from .config import PATHS
-from .io_utils import write_json_atomic
+from .io_utils import backup_path, write_json_atomic
 
 STATE = PATHS.state / "last_watch.json"
 _C = {"bundle_t": None, "emb": None, "rss": None, "rss_t": 0.0, "cat": None, "cat_t": None, "cat_look": 0.0}
@@ -265,7 +265,9 @@ def _watched_ids() -> set[int]:
             if (ex / f).exists():
                 d = pd.read_csv(ex / f, usecols=lambda c: c in ("Name", "Year", "Letterboxd URI"))
                 rows.append(d)
-        W = pd.concat(rows) if rows else pd.DataFrame(columns=["Name", "Year"])
+        if not rows:                 # no export, or one being swapped in: that isn't "seen nothing"
+            raise FileNotFoundError("there is no Letterboxd export in data/raw/export")
+        W = pd.concat(rows)
         try:
             mt = load_matches()
             mt = mt[mt["media_type"] == "movie"]
@@ -308,30 +310,44 @@ LIVE = PATHS.state / "live_seen.json"
 
 def _remember(ids: set[int]) -> None:
     """Films from your live Letterboxd feed. The feed only holds the last 50, so every one it ever shows is kept."""
-    old = _live_file()
+    try:
+        old = _live_file()
+    except OSError as e:              # in use for a moment: writing now would leave only the feed's last 50
+        logging.getLogger(__name__).warning("couldn't read %s; not adding to it this time: %s", LIVE.name, e)
+        return
     if ids - old:
-        write_json_atomic(LIVE, sorted(old | ids))
+        write_json_atomic(LIVE, sorted(old | ids), backup=True)
 
 
 def _live_file() -> set[int]:
-    try:
-        return {int(i) for i in json.loads(LIVE.read_text(encoding="utf-8"))}
-    except Exception:
-        return set()
+    """The saved films, from the backup when the file is damaged. Raises OSError when it exists but can't be opened."""
+    for p in (LIVE, backup_path(LIVE)):
+        try:
+            return {int(i) for i in json.loads(p.read_text(encoding="utf-8"))}
+        except FileNotFoundError:
+            continue
+        except (ValueError, TypeError) as e:
+            logging.getLogger(__name__).warning("%s is damaged: %s", p.name, e)
+    return set()
 
 
 def live_seen() -> set[int]:
     """Films you've watched since the last Letterboxd export and rebuild: the live Letterboxd feed, films you told the
     app about, films you marked as your last watch, and films Plex has played to the end."""
     _from_rss()                       # refreshes the file above at most every 10 minutes
-    out = _live_file()
+    out, bad = set(), ""
+    try:
+        out = _live_file()
+    except OSError as e:
+        bad = f"{LIVE.name}: {e}"
     try:
         from .rss import load as rss_load
         r = rss_load()
         if len(r):
             out |= {int(i) for i in r[r["media_type"] == "movie"]["tmdb_id"].dropna()}
-    except Exception:
-        pass
+    except Exception as e:
+        bad = f"rss_entries.csv: {e}"
+    _C["_live_err"] = bad             # seen_strict refuses to guess; the pages still show
     try:
         out |= {int(i) for i in json.loads(TELL.read_text(encoding="utf-8"))}
     except Exception:
@@ -351,7 +367,7 @@ def seen_strict() -> set[int]:
     """Every film you've seen, or an error when your Letterboxd films couldn't be read: for callers that would
     otherwise download a film you've seen (autopilot, Add)."""
     out = _seen()
-    if "_wids_err" in _C:
+    if "_wids_err" in _C or _C.get("_live_err"):
         raise RuntimeError("your Letterboxd films couldn't be read")
     return out
 

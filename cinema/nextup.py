@@ -1005,8 +1005,11 @@ def report(force: bool = False, owned_only: bool = False) -> dict:
                 raise LookupError("your Plex only: no extra lanes")
             from . import explore
             ex = explore.after(last["id"])
+            had = {it["id"] for x in (r, f) for it in x.get("items", [])}      # one film, one place on the page
             for lane in ("reliable", "rewatch"):
                 for it in ex[lane]:
+                    if it["id"] in had:
+                        continue
                     extra.append(dict(it, sec="more", lane=lane, why=it.get("short")))
         except Exception:
             pass

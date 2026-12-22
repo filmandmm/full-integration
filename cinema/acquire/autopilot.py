@@ -32,7 +32,7 @@ from pathlib import Path
 
 from ..config import PATHS
 from ..io_utils import backup_path
-from . import jobs, store
+from . import hold, jobs, store
 from . import load as pc
 from .settings import load
 
@@ -609,6 +609,8 @@ def step(force: bool = False) -> str:
             return _msg(f"stopped: {STATE.name} is damaged and has no usable backup; history kept untouched")
         if not (S["enabled"] or force):
             return _msg("autopilot is off")
+        if hold.on():
+            return _msg("all downloads are paused: nothing is added until you press Resume all downloads")
         s = load()
         if s.missing():
             return _msg("Add to Plex isn't set up: " + ", ".join(s.missing()))

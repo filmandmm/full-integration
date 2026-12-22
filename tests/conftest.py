@@ -8,13 +8,15 @@ import pytest
 def _isolated_state(tmp_path_factory, monkeypatch):
     state = tmp_path_factory.mktemp("state")          # its own folder: tests that list tmp_path see only their files
     from cinema import plexhealth
-    from cinema.acquire import autopilot, jobs, notify, watching
+    from cinema.acquire import autopilot, hold, jobs, notify, watching
     monkeypatch.setattr(jobs, "FILE", state / "plex_jobs.json")
     monkeypatch.setattr(jobs, "_JOBS", {})
     monkeypatch.setattr(jobs, "_RUNNERS", [0])
     monkeypatch.setattr(jobs, "_PENDING", [])
     monkeypatch.setattr(autopilot, "STATE", state / "autopilot.json")
     monkeypatch.setattr(watching, "FILE", state / "watching.json")
+    monkeypatch.setattr(hold, "FILE", state / "hold.json")
+    monkeypatch.setattr(hold, "_S", {"at": 0.0, "read": False})
     monkeypatch.setattr(plexhealth, "INCIDENTS_FILE", state / "plex_incidents.jsonl")
     monkeypatch.delenv("NTFY_TOPIC", raising=False)            # a real topic in .env must never get test alerts
     monkeypatch.setattr(notify, "_SENT", set())

@@ -213,8 +213,8 @@ def _downloads() -> list[dict]:
     """Copies writing to this PC right now. TorBox-side downloads and copies on hold for playback don't touch the
     disk or the home network, so they can't be what makes playback stutter."""
     try:
-        from .acquire import jobs, watching
-        if watching.holding():
+        from .acquire import hold, jobs, watching
+        if hold.on() or watching.holding():
             return []
         return [{"title": j.get("title"), "status": j.get("status"), "speed": j.get("speed")}
                 for j in jobs.list_jobs() if j.get("status") == "downloading"]

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..config import PATHS
 from . import load as pc
-from . import release, sources, store, watching
+from . import hold, release, sources, store, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
@@ -731,6 +731,7 @@ def _pipeline(j: dict) -> None:
     plex = Plex(s.plex_url, s.plex_token)
     # 1. film + Plex check -------------------------------------------------------------
     if j["status"] in ("queued", "looking"):
+        _wait_for_resume(j)
         _upd(j, status="looking", msg="looking up the film")
         film = film_info(j["tmdb"], j.get("title", ""), j.get("year"))
         _upd(j, title=film["title"], year=film["year"], imdb=film["imdb"])
@@ -777,6 +778,7 @@ def _pipeline(j: dict) -> None:
         j["candidates"] = good[:8]
         _upd(j, status="adding")
     if j["status"] == "adding":
+        _wait_for_resume(j)
         _easiest_first(j, tb)
     if j["status"] in ("adding", "torbox"):
         _take_turn(j)   # at most TB_MAX films downloading at TorBox at once; the rest wait in the app
@@ -946,6 +948,8 @@ def start_ready() -> list[str]:
     """Films that only wait for a TorBox place fill the MAX_RUNNERS runners for days, so films behind them never got to
     find out that TorBox has their copy ready. This asks for every waiting film at once and lets those through: they
     download nothing at TorBox, so nobody loses a place to them. Returns the titles started past the cap."""
+    if hold.on():
+        return []
     s = load()
     with _LOCK:
         js = [j for j in _JOBS.values() if _waiting(j)]
@@ -1032,6 +1036,7 @@ def _torbox(j: dict, s, tb) -> None:
         if j["status"] == "adding":
             last = None
             for c in j.get("candidates", []):
+                _wait_for_resume(j)
                 if _stopped(j):
                     raise InterruptedError
                 if (c.get("hash") or "").lower() in _stalled_hashes(j) or c.get("title") in j.get("stalled_titles", []):
@@ -1111,7 +1116,7 @@ def _torbox(j: dict, s, tb) -> None:
                             _upd(j, status="adding", torbox_state=None, torbox_queued=None, msg="TorBox lost it; adding it again")
                             again = True
                             break
-                        if t and q and time.time() - looked > LOOK_EVERY:
+                        if t and q and time.time() - looked > LOOK_EVERY and not hold.on():   # paused: keep its place in line
                             first, looked = not looked, time.time()
                             try:
                                 again = _switch(j, s, tb, t, search=not first)
@@ -1294,6 +1299,23 @@ def _right_film(j: dict, plex, sec: str, video: Path, s, looks: int = 24) -> Non
     _upd(j, plex_match=False, msg="Plex hasn't listed the file yet; it shows up when Plex finishes scanning the folder")
 
 
+def _wait_for_resume(j: dict) -> None:
+    """Hold this film while "Pause all downloads" is on."""
+    told = False
+    while hold.on():
+        if _stopped(j):
+            raise InterruptedError
+        if not told:
+            told = True
+            _upd(j, msg=hold.MSG)
+        time.sleep(1)
+
+
+def _held() -> bool:
+    """Nothing may copy to the PC right now: you paused everything, or a film is playing in Plex."""
+    return hold.on() or bool(watching.holding())
+
+
 def _wait_for_film(j: dict) -> None:
     """Hold this copy while a big film plays in Plex, and for 15 minutes after. What's already copied is kept."""
     told = ""
@@ -1402,20 +1424,23 @@ def _copy_files(j: dict, s, tb) -> None:
                         _SPACE[j["id"]] = max(0, total - base - done)
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
             while True:
+                _wait_for_resume(j)
                 _wait_for_film(j)
                 _wait_lane(j)
+                if _held():                            # it started again while this one waited for its lane
+                    continue
                 _upd(j, msg="copying to your PC", total_bytes=total)
                 mark[:] = [time.time(), 0, 0]
                 tok = getattr(_TLS, "token", None)     # fetch asks from its own threads: carry this run's token
                 try:
                     fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                          should_stop=lambda: _stopped(j, tok) or bool(watching.holding()) or not _my_lane(j) or stuck(),
+                          should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
                           connections=8)
                     break
                 except InterruptedError:
                     if _stopped(j):
                         raise                      # you paused or stopped it; otherwise a film started or the PC is busy: wait, then carry on
-                    if not watching.holding() and stuck():
+                    if not _held() and stuck():
                         _step_aside(j)
                 except HTTPError as e:             # the connection broke: let the next film go, then pick up where this one was
                     tries = 1 if mark[2] - mark[1] > 5e7 else tries + 1

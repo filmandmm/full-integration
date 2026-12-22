@@ -197,9 +197,12 @@
   const pickList = (items, opts) => `<div class="plain">${items.filter((it) => !excluded().has(it.id)).map((it) => pick(it, opts)).join("") || `<div class="empty">Nothing left here. Retrain to refresh.</div>`}</div>`;
   // ---------------------------------------------------------------- Add to Plex
   const PLEX_ACTIVE = new Set(["queued", "looking", "adding", "torbox", "downloading", "scanning"]);
+  // "Pause all downloads" is on: these steps wait. TorBox carries on with films it already has, and Plex with its scan
+  const onHold = (j) => !!S.plex.pausedAll && ["queued", "looking", "adding", "downloading"].includes(j.status);
   function plexLabel(j) {
     if (!j) return "＋ Plex";
     const p = Math.round((j.progress || 0) * 100);
+    if (onHold(j)) return p ? `On hold ${p}%` : "On hold";
     return ({ queued: "Queued…", looking: "Finding release…", adding: "Sending to TorBox…", torbox: `TorBox ${p}%`,
       downloading: `To Plex ${p}%`, scanning: "Plex scanning…", done: "In Plex ✓", in_plex: "In Plex ✓",
       failed: "Failed · retry", cancelled: "＋ Plex", paused: "Paused", asking: "Big file: choose" })[j.status] || "＋ Plex";
@@ -244,13 +247,13 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config;
+        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0;
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         // a status answer that left before a live update arrived must not put the older state back
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify(jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length]));
+        const sig = JSON.stringify([S.plex.pausedAll, jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -266,6 +269,7 @@
     const tok = store.get("cinema.token", "");
     es = new EventSource("api/plex/events" + (tok ? "?token=" + encodeURIComponent(tok) : ""));
     es.addEventListener("hello", () => { S.sse = true; });
+    es.addEventListener("hold", () => refreshPlex());          // paused or resumed from another device
     es.addEventListener("job", (e) => {
       let d; try { d = JSON.parse(e.data).job; } catch { return; }
       if (!d || d.tmdb == null) return;
@@ -301,7 +305,7 @@
       const r = await fetch("api/plex/add", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ tmdb_id: id, title: t, year: y, hash, seen_ok: true }) });
       const d = await r.json();
       if (!r.ok) return toast(d.error || "Couldn't start");
-      S.plex.by.set(id, d); paintPlex(); toast(`Adding ${t} to Plex`); refreshPlex();
+      S.plex.by.set(id, d); paintPlex(); toast(S.plex.pausedAll ? `${t} is in line. All downloads are paused, so it starts when you resume` : `Adding ${t} to Plex`); refreshPlex();
     } catch { toast("Couldn't reach your PC"); }
   }
   async function plexReleases(id) {
@@ -1174,15 +1178,18 @@
     return `<div class="hspark"><span class="small muted">${h(label)}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>`;
   }
   V.downloads = () => {
-    const head = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
-    if (!S.server) return head + `<div class="empty">Open the app from your PC or over Tailscale to see downloads.</div>`;
-    const js = [...(S.plex.all || [])];
+    const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
+    if (!S.server) return title + `<div class="empty">Open the app from your PC or over Tailscale to see downloads.</div>`;
+    const js = [...(S.plex.all || [])], one = js.filter((j) => j.status === "paused").length;
+    const head = title + (S.plex.pausedAll
+      ? `<div class="panel dl-all on" role="status"><div><b>All downloads are paused</b><p class="small muted">Nothing copies to your PC and no new film starts. Partly copied films keep what they have, and TorBox finishes what it already started on its own servers.${one ? ` ${one === 1 ? "The film you paused by itself stays paused." : `The ${one} films you paused one by one stay paused.`}` : ""}</p></div><button class="btn primary" data-pauseall="0">Resume all downloads</button></div>`
+      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`);
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
-    const stage = (j) => j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
+    const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
     const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = (j.log || []).at(-1) || "";
-      return `<article class="dl" data-st="${h(j.status)}"><div class="dl-top"><b>${h(j.title || "")}</b>${j.year ? ` <span class="muted">${h(j.year)}</span>` : ""}<span class="dl-st">${h(stage(j))}${busy ? ` · ${p}%` : ""}</span></div>
+      return `<article class="dl" data-st="${h(j.status)}"><div class="dl-top"><b>${h(j.title || "")}</b>${j.year ? ` <span class="muted">${h(j.year)}</span>` : ""}<span class="dl-st">${h(stage(j))}${busy && (p || !onHold(j)) ? ` · ${p}%` : ""}</span></div>
         <div class="dl-bar"><i style="width:${j.status === "done" || j.status === "in_plex" ? 100 : p}%"></i></div>
-        ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last ? `<div class="small muted">${h(last.slice(9))}</div>` : ""}
+        ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last && !onHold(j) ? `<div class="small muted">${h(last.slice(9))}</div>` : ""}
         ${j.where ? `<div class="small dl-path">${h(j.where)}</div>` : ""}
         ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
     const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused" || j.status === "asking";
@@ -1335,11 +1342,21 @@
   }
 
   document.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-sizebig],[data-sizesmall],[data-reveal],[data-retry],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
+    const el = ev.target.closest("[data-pauseall],[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-sizebig],[data-sizesmall],[data-reveal],[data-retry],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
     if (!el) return;
     if (el.dataset.plex) { ev.preventDefault(); ev.stopPropagation(); return plexAdd(Number(el.dataset.plex), el.dataset.pt, el.dataset.py); }
     if (el.dataset.plexrel) return plexReleases(Number(el.dataset.plexrel));
     if (el.dataset.reveal) { try { const r = await fetch("api/plex/reveal", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.reveal }) }); const d = await r.json(); toast(d.ok ? "Opened on your PC" : d.error); } catch { toast("Couldn't reach your PC"); } return; }
+    if (el.dataset.pauseall) {
+      const op = el.dataset.pauseall === "1" ? "pause-all" : "resume-all"; el.disabled = true;
+      try {
+        const r = await fetch("api/plex/" + op, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: "{}" });
+        if (!r.ok) throw new Error(r.status);
+        S.plex.pausedAll = (await r.json()).paused_all; toast(S.plex.pausedAll ? "All downloads paused" : "Downloads resumed");
+      } catch { toast("Couldn't reach your PC, so nothing changed"); }
+      if (S.tab === "downloads") render();
+      return refreshPlex();
+    }
     if (el.dataset.pause || el.dataset.resume) { const op = el.dataset.pause ? "pause" : "resume"; try { await fetch("api/plex/" + op, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.pause || el.dataset.resume }) }); toast(op === "pause" ? "Paused" : "Resumed"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }
     if (el.dataset.retry) { try { await fetch("api/plex/retry", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.retry }) }); toast("Trying again"); } catch { /* offline */ } return refreshPlex(); }
     if (el.dataset.sizebig || el.dataset.sizesmall) { try { await fetch("api/plex/size", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.sizebig || el.dataset.sizesmall, big: !!el.dataset.sizebig }) }); toast("Got it"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }

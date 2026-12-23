@@ -124,13 +124,16 @@ def wd(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "APP", "http://127.0.0.1:1")        # never touch a live server on 8765 during tests
     monkeypatch.setattr(m, "answers", lambda url, *a, **k: m.up["plex" if url == m.PLEX else "app"])
     monkeypatch.setattr(m, "server_pid", lambda: None)
-    monkeypatch.setattr(m, "pids", lambda image: [])
+    m.running = {"qbittorrent.exe"}
+    monkeypatch.setattr(m, "pids", lambda image: [7] if image in m.running else [])
     monkeypatch.setattr(m, "plex_updating", lambda: False)
     monkeypatch.setattr(m, "plex_exe", lambda: Path("plex.exe"))
     monkeypatch.setattr(m, "autopilot_stale", lambda now: False)
     monkeypatch.setattr(m, "wait_up", lambda *a: True)
     monkeypatch.setattr(m, "start_app", lambda: m.did.append("app"))
     monkeypatch.setattr(m, "start_plex", lambda: m.did.append("plex"))
+    monkeypatch.setattr(m, "qbit_exe", lambda: Path("qbittorrent.exe"))
+    monkeypatch.setattr(m, "start_qbit", lambda: m.did.append("qbit"))
     monkeypatch.setattr(m, "kill", lambda p: m.did.append(f"kill {p}"))
     return m
 
@@ -143,6 +146,14 @@ def test_watchdog_starts_what_stopped(wd):
     wd.up.update(app=False, plex=False)
     wd.main([])
     assert wd.did == ["plex", "app"]
+
+
+def test_watchdog_starts_qbittorrent_when_it_isnt_running(wd):
+    wd.running.clear()
+    wd.main([])
+    assert wd.did == ["qbit"]
+    wd.main(["--check"])
+    assert wd.did == ["qbit"]                      # --check only looks
 
 
 def test_watchdog_check_and_off_change_nothing(wd):

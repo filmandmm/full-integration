@@ -366,14 +366,18 @@ def disc_first(ranked: list[dict]) -> list[dict]:
 
 
 _CUT = re.compile(r"(?i)\bdirector'?s?[ ._-]*cut\b")
+_DUB_PACK = re.compile(r"(?i)\b(dub|dubbed|mvo|dvo|avo|lektor)\b")    # carries dubbed or voiced-over tracks
 
 
 def cut_first(ranked: list[dict]) -> list[dict]:
     """Cedric (2026-12-21): "will always want directors cut in all cases". A director's cut that can really be had
-    (shared or instant, 1080p or more, not an upscale/AI/dub) goes ahead of every other copy; the order is otherwise kept."""
+    (shared or instant, 1080p or more, not an upscale/AI/dub) goes ahead of every other copy; the order is otherwise kept.
+    A dub pack ("Dub + MVO + Original Fra") doesn't jump the line: The Wages of Fear (2026-12-23) has no director's cut,
+    yet a 1080p re-encode labelled one on a Russian tracker went ahead of the BFI 4K remux of the same full version.
+    It stays in the list at its own score."""
     def cut(c):
         return (c.get("score") != -math.inf and _CUT.search(c.get("title") or "") and (c.get("res") or 0) >= 1080
-                and not _POOR.search(c.get("title") or "")
+                and not _POOR.search(c.get("title") or "") and not _DUB_PACK.search(c.get("title") or "")
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     if not any(cut(c) for c in ranked):
         return ranked

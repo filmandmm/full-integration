@@ -260,3 +260,18 @@ def test_a_directors_cut_always_goes_first():
     out = release.cut_first(release.disc_first(release.hdr_first(release.rank([th, dc, dead, up]))))
     assert out[0]["hash"] == "d"                 # the real, seeded director's cut; not the dead one or the upscale
     assert release.cut_first(release.rank([th])) [0]["hash"] == "t"       # no cut on offer: nothing changes
+
+
+def test_a_dub_pack_labelled_directors_cut_doesnt_jump_the_line():
+    """The Wages of Fear (2026-12-23): a 1080p re-encode with Russian dubs, tagged "[director's cut]", went ahead of the
+    BFI 4K remux of the same full-length version. Real director's cuts still go first."""
+    from cinema.acquire import release
+    rx = {"title": "Le salaire de la peur 1953 AKA The Wages of Fear REPACK 2160p BFI UHD Blu-ray Remux DV HDR HEVC FLAC 1.0-CiNEPHiLES",
+          "size": 81e9, "seeders": 39, "hash": "r"}
+    dub = {"title": "Плата за страх / The wages of fear [1953 BDRip 1080p] [director's cut] Dub + MVO + Sub (Rus Eng) + Original Fra",
+           "size": 19.5e9, "seeders": 3, "hash": "d"}
+    out = release.cut_first(release.disc_first(release.hdr_first(release.rank([dub, rx]))))
+    assert out[0]["hash"] == "r"
+    assert {c["hash"] for c in out} == {"r", "d"}          # the dub pack is still there to fall back on
+    dc = {"title": "The Wages of Fear 1953 Director's Cut 1080p BluRay REMUX AVC FLAC-GRP", "size": 30e9, "seeders": 5, "hash": "c"}
+    assert release.cut_first(release.disc_first(release.hdr_first(release.rank([dub, rx, dc]))))[0]["hash"] == "c"

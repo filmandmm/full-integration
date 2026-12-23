@@ -896,6 +896,8 @@ def tend(q: Qbit, s) -> None:
     ts, done = q.mine(), 0
     dropped = {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") == "cancelled"} - \
               {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") != "cancelled"} - {None}
+    active_home = {str(j.get("home_hash") or "").lower() for j in list(jobs._JOBS.values())
+                   if j.get("status") in jobs.ACTIVE and j.get("home_hash")}
     paused = dict(_kv("home_paused", {}))
     before = set(_kv("home_running", []))
     lost = dict(_kv("home_lost", {}))
@@ -923,6 +925,11 @@ def tend(q: Qbit, s) -> None:
         if not complete(t):
             if h in dropped and stopped(t) and float(t.get("progress") or 0) < EARLY:
                 q.delete(h, files=True)          # a film you stopped before it got going: only its own partial file
+            elif stopped(t) and float(t.get("progress") or 0) >= 0.95 and h not in dropped and h not in paused and h not in active_home:
+                if _recover(h, now):
+                    q.start(h)
+                    LOG.info("%s was left stopped at %.1f%% (takeover extra); starting it so it can seed",
+                             t.get("name"), float(t.get("progress") or 0) * 100)
             elif not stopped(t):
                 dl_rows.append({"hash": h, "name": str(t.get("name")), "state": str(t.get("state") or "downloading"),
                                 "progress": round(float(t.get("progress") or 0), 3),
@@ -1073,8 +1080,12 @@ def _loop() -> None:
 
 
 def _repay_loop() -> None:
+    from . import jobs
     while not SHUTDOWN.is_set():
-        if SHUTDOWN.wait(REPAY_EVERY):
+        # While downloads are actively writing to the HDD, space out background hash-checks so D: isn't thrashed
+        # every 2 minutes (which knocks copy lanes down to 1 before load.CALM's 5-minute ramp-up can finish).
+        wait_s = 10 * 60 if jobs._LANES else REPAY_EVERY
+        if SHUTDOWN.wait(wait_s):
             break
         try:
             if on():

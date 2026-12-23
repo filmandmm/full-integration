@@ -171,7 +171,7 @@ def test_watchdog_waits_for_a_plex_update(wd, monkeypatch):
 
 
 def test_restart_gives_runners_to_the_films_closest_to_done(monkeypatch):
-    """16 runners, 20 older films only waiting for TorBox: the ones already copying must still start."""
+    """More waiting films than MAX_RUNNERS: the ones already copying or active on TorBox must still start first."""
     ran = []
 
     class Idle:
@@ -183,10 +183,11 @@ def test_restart_gives_runners_to_the_films_closest_to_done(monkeypatch):
     monkeypatch.setattr(jobs.threading, "Thread", Idle)
     monkeypatch.setattr(jobs, "_RUNNERS", [0])
     monkeypatch.setattr(jobs, "_PENDING", [])
-    jobs._JOBS.update({f"w{n}": {"id": f"w{n}", "status": "torbox", "created": n} for n in range(20)})
-    jobs._JOBS["t"] = {"id": "t", "status": "torbox", "torbox_id": 9, "created": 98}
-    jobs._JOBS["c"] = {"id": "c", "status": "downloading", "origin": "autopilot", "created": 99}
-    assert jobs.resume_unfinished() == 22
+    n_wait = jobs.MAX_RUNNERS + 4
+    jobs._JOBS.update({f"w{n}": {"id": f"w{n}", "status": "torbox", "created": n} for n in range(n_wait)})
+    jobs._JOBS["t"] = {"id": "t", "status": "torbox", "torbox_id": 9, "created": n_wait + 1}
+    jobs._JOBS["c"] = {"id": "c", "status": "downloading", "origin": "autopilot", "created": n_wait + 2}
+    assert jobs.resume_unfinished() == n_wait + 2
     assert ran[:2] == ["c", "t"] and len(ran) == jobs.MAX_RUNNERS and len(jobs._PENDING) == 6
 
 

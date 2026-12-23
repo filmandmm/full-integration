@@ -294,16 +294,21 @@ def diagnose(snap: dict) -> list[dict]:
     if pc.get("mem_pct", 0) > 92:
         out.append(_f("warn", f"Memory almost full ({pc['mem_pct']:.0f}%)", "Windows starts swapping to disk, which slows everything.",
                       "Close programs you aren't using.", "mem"))
+    def _drive_root(p: str) -> str:
+        raw = (p or "").strip()
+        if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+            return (raw[:2] + "\\").lower()
+        return (Path(raw).anchor or "").lower()
+
     movies_drive = ""
     try:
         from .acquire.settings import load
-        md = load().movies_dir or ""
-        movies_drive = (Path(md).anchor or "").lower()
+        movies_drive = _drive_root(load().movies_dir or "")
     except Exception:
         pass
     for d in pc.get("drives", []):
         if d["free_gb"] < 60:
-            is_movies = bool(movies_drive) and str(d["drive"]).lower() == movies_drive
+            is_movies = bool(movies_drive) and _drive_root(str(d["drive"])) == movies_drive
             why = ("You keep at least 50 GB free on the movies drive. Below that, Add to Plex and autopilot stop "
                    "downloading to this drive, and a full drive can stall Plex's transcoder."
                    if is_movies else

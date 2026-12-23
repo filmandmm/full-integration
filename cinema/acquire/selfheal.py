@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..config import SHUTDOWN, register_thread
 from . import jobs
 
 LOG = logging.getLogger(__name__)
@@ -121,8 +122,9 @@ def _start(job_id: str) -> None:
 
 
 def _loop() -> None:
-    time.sleep(90)                                # let Plex and the resumed films settle first
-    while True:
+    if SHUTDOWN.wait(90):                         # let Plex and the resumed films settle first
+        return
+    while not SHUTDOWN.is_set():
         try:
             heal()
         except Exception as e:
@@ -132,19 +134,21 @@ def _loop() -> None:
         except Exception as e:
             LOG.warning("couldn't look for films TorBox has ready: %s", e)
         try:
-            jobs.free_slots_now()                 # films in TorBox's queue may hold no runner to free a slot themselves
+            jobs.wake_control_plane()             # 30s control plane handles reclamation + nudging; nudge wake too
         except Exception as e:
-            LOG.warning("couldn't free TorBox slots: %s", e)
+            LOG.warning("couldn't wake control plane: %s", e)
         try:
             from . import home
             if home.on():
                 home.start()                      # a seeding worker that stopped is started again
         except Exception as e:
             LOG.warning("couldn't check the seeding workers: %s", e)
-        time.sleep(PASS_EVERY)
+        if SHUTDOWN.wait(PASS_EVERY):
+            break
 
 
 def start() -> None:
-    if not _T["thread"]:
-        _T["thread"] = threading.Thread(target=_loop, name="plex-selfheal", daemon=True)
+    t = _T.get("thread")
+    if t is None or not t.is_alive():
+        _T["thread"] = register_thread(threading.Thread(target=_loop, name="plex-selfheal", daemon=True))
         _T["thread"].start()

@@ -32,9 +32,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from ..config import PATHS
+from ..config import PATHS, SHUTDOWN, register_thread
 from ..io_utils import backup_path
-from . import hold, jobs, store
+from . import hold, home, jobs, store
 from . import load as pc
 from .settings import load
 
@@ -683,6 +683,52 @@ def shelf(st: dict | None = None, lib: dict | None = None) -> dict:
     return {"waiting": waiting, "coming": coming, "watched": watched, "gone": gone}
 
 
+def in_flight_lanes(st: dict | None = None, all_jobs: list[dict] | None = None, s=None) -> dict:
+    """Count genuinely active in-flight acquisitions per lane (TorBox download/queue vs qBittorrent downloading).
+    Finished-at-TorBox local copies (downloading without home_hash), Plex scans, completed films, and seeding
+    torrents are NEVER counted against download-slot capacity."""
+    st = st or state()
+    S = st["settings"]
+    s = s or load()
+    by = {j["id"]: j for j in (all_jobs if all_jobs is not None else jobs.list_jobs())}
+    hist_ids = {h.get("job") for h in st.get("history") or [] if h.get("job")}
+    pending = torbox_dl = private_dl = finishing_local = 0
+    for jid in hist_ids:
+        j = by.get(jid)
+        if not j or j.get("status") not in jobs.ACTIVE:
+            continue
+        jst = j.get("status")
+        if jst in ("queued", "looking", "adding"):
+            pending += 1
+        elif jst == "torbox":
+            torbox_dl += 1
+        elif jst == "downloading" and j.get("home_hash"):
+            private_dl += 1
+        else:
+            finishing_local += 1
+    tb_limit = min(max_active(S), int(getattr(s, "torbox_slots", 10) or 10))
+    priv_limit = int(getattr(s, "max_private_downloads", 4) or 4)
+    tb_used = torbox_dl + pending
+    priv_used = private_dl + pending
+    home_enabled = home.on(s)
+    torbox_open = tb_used < tb_limit
+    private_open = home_enabled and priv_used < priv_limit
+    return {
+        "pending_dispatch": pending,
+        "torbox_downloading": torbox_dl,
+        "torbox_used": tb_used,
+        "torbox_limit": tb_limit,
+        "torbox_open": torbox_open,
+        "private_enabled": home_enabled,
+        "private_downloading": private_dl,
+        "private_used": priv_used,
+        "private_limit": priv_limit,
+        "private_open": private_open,
+        "finishing_local": finishing_local,
+        "has_capacity": torbox_open or private_open,
+    }
+
+
 def status() -> dict:
     st = state()
     S = st["settings"]
@@ -691,14 +737,16 @@ def status() -> dict:
         counts = {k: len(v) for k, v in sh.items()}
     except Exception:
         counts = {}
-    by = {j["id"]: j for j in jobs.list_jobs()}
+    all_jobs = jobs.list_jobs()
+    by = {j["id"]: j for j in all_jobs}
     hist = []
     for h in reversed(st["history"][-60:]):
         j = by.get(h.get("job")) or {}
         hist.append({**h, "status": j.get("status"), "progress": j.get("progress"), "chosen": (j.get("chosen") or {}).get("title"),
                      "error": j.get("error")})
-    return {"settings": S, "used_tb": _used_tb(), "shelf": counts, "active": counts.get("coming", 0), "free_gb": _free_gb(),
-            "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
+    lanes = in_flight_lanes(st, all_jobs)
+    return {"settings": S, "used_tb": _used_tb(), "shelf": counts, "active": counts.get("coming", 0), "lanes": lanes,
+            "free_gb": _free_gb(), "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
             "library_size": (_T["lib"] or {}).get("n")}
 
 
@@ -723,10 +771,11 @@ def step(force: bool = False) -> str:
         if not force and n_shelf >= S["shelf"]:
             return _msg(f"shelf full: {len(sh['waiting'])} unwatched in Plex + {len(sh['coming'])} on the way "
                         f"(target {S['shelf']}); watch or delete one to make room")
-        act = sh["coming"]
-        if len(act) >= max_active(S):
+        lanes = in_flight_lanes(st, s=s)
+        if not force and not lanes["has_capacity"]:
             full = jobs.slots_why()      # more would only wait in the same line: say what really holds it up
-            return _msg(f"waiting: {len(act)} autopilot download(s) on the way" + (f"; {full}" if full else " still running"))
+            n_act = lanes["torbox_downloading"] + lanes["private_downloading"] + lanes["pending_dispatch"]
+            return _msg(f"waiting: {n_act} autopilot download(s) on the way" + (f"; {full}" if full else " still running"))
         free, used = _free_gb(), _used_tb()
         if free is None or used is None:
             return _msg("waiting: the movies drive can't be read (unplugged?)")
@@ -764,17 +813,20 @@ def _msg(m: str) -> str:
 
 
 def _loop() -> None:
-    time.sleep(60)            # let the server settle first
-    while True:
+    if SHUTDOWN.wait(60):     # let the server settle first
+        return
+    while not SHUTDOWN.is_set():
         try:
             step()
         except Exception as e:
             _msg(f"error: {e}")
-        time.sleep(CHECK_EVERY)
+        if SHUTDOWN.wait(CHECK_EVERY):
+            break
 
 
 def start() -> None:
     with _LOCK:
-        if not _T["thread"]:
-            _T["thread"] = threading.Thread(target=_loop, name="plex-autopilot", daemon=True)
+        t = _T.get("thread")
+        if t is None or not t.is_alive():
+            _T["thread"] = register_thread(threading.Thread(target=_loop, name="plex-autopilot", daemon=True))
             _T["thread"].start()

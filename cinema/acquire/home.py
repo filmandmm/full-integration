@@ -15,7 +15,9 @@ from Plex would never free its space).
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import logging
 import os
 import re
@@ -28,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from ..config import PATHS
+from ..config import PATHS, SHUTDOWN, register_thread
 from . import hold, release, store, watching
 from .http import UA, HTTPError, multipart, request
 from .settings import load
@@ -216,6 +218,10 @@ class Qbit:
     def mine(self) -> list[dict]:
         return _rows(self._get("torrents/info", category=CATEGORY), "its torrents")
 
+    def all_torrents(self) -> list[dict]:
+        """Every torrent in qBittorrent (all categories), for infohash-based TorBox slot verification."""
+        return _rows(self._get("torrents/info"), "its torrents")
+
     def one(self, h: str) -> dict | None:
         r = _rows(self._get("torrents/info", hashes=h), "a torrent")
         return r[0] if r else None
@@ -394,6 +400,50 @@ def _same_bytes(a: Path, b: Path, window: int = 1 << 20) -> bool:
     return True
 
 
+SEEDING_STATES = {"uploading", "stalledUP", "forcedUP"}
+DOWNLOADING_STATES = {"downloading", "metaDL", "forcedDL", "stalledDL", "allocating", "checkingDL", "queuedDL"}
+
+
+def live_qbit_state(s=None, q: Qbit | None = None) -> dict[str, dict]:
+    """Live normalized-lowercase infohash map from qBittorrent (all categories) with tracker verification.
+    Never raises when qBittorrent is off or temporarily unreachable; returns {} in that case."""
+    s = s or load()
+    if q is None and not on(s):
+        return {}
+    try:
+        q = q or client(s)
+        rows = q.all_torrents() if hasattr(q, "all_torrents") else q.mine()
+    except Exception as e:
+        LOG.debug("live_qbit_state: couldn't query qBittorrent: %s", e)
+        return {}
+    now = time.time()
+    out: dict[str, dict] = {}
+    for t in rows:
+        h = str(t.get("hash") or "").strip().lower()
+        if not h:
+            continue
+        prog = float(t.get("progress") or 0.0)
+        st = str(t.get("state") or "")
+        seeding = prog >= 0.9999 and st in SEEDING_STATES
+        downloading = not complete(t) and not stopped(t) and st in DOWNLOADING_STATES
+        tr_status, tr_msg = ("", "")
+        working = False
+        if seeding:
+            try:
+                tr_status, tr_msg = tracker(q, h)
+                working = tr_status == "working"
+            except Exception as e:
+                LOG.debug("live_qbit_state: tracker check failed for %s: %s", h[:10], e)
+        if working:
+            _S["verified"][h] = now
+        elif h in _S["verified"] and not seeding:
+            _S["verified"].pop(h, None)
+        out[h] = {"hash": h, "name": str(t.get("name") or ""), "progress": prog, "state": st,
+                  "seeding": seeding, "downloading": downloading, "working": working,
+                  "tracker": tr_status, "tracker_msg": tr_msg}
+    return out
+
+
 def link(src: Path, dst: Path, s=None) -> None:
     """Give the file a second name. A file already there must be this one, or the same bytes; nothing is overwritten.
     Where the drive can't make a second name, it's copied, but only when that still leaves the free space asked for."""
@@ -403,6 +453,8 @@ def link(src: Path, dst: Path, s=None) -> None:
         raise RuntimeError(f"{dst.name} is already there and isn't the same file")
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
+        if os.stat(src).st_dev != os.stat(dst.parent).st_dev:
+            raise OSError("source and destination are on different volumes")
         os.link(src, dst)
     except OSError as e:
         need, keep = src.stat().st_size, float(getattr(s or load(), "min_free_gb", 50)) * 1e9
@@ -625,6 +677,107 @@ def _check(q: Qbit, h: str, wait: float) -> bool:
     return False
 
 
+_LEGACY_RE = re.compile(
+    r"isn't on this pc|not on this pc|missing|doesn't list this release|dead|pruned|unregistered|"
+    r"isn't this release|isn't the same|too much of the torrent is missing", re.I
+)
+
+
+def _is_legacy_reason(why: str) -> bool:
+    """True when an unpaid seeding failure is permanently unrecoverable (file gone, tracker pruned, or release mismatch)."""
+    return bool(_LEGACY_RE.search(why or ""))
+
+
+def _ack_map() -> dict[str, dict]:
+    return dict(_kv("home_legacy_ack", {}))
+
+
+def _record_anomalies(every: list[dict], notes: dict) -> tuple[list[dict], list[dict]]:
+    """Split unpaid seeding failures into active_recoverable vs legacy_audit and persist the audit list."""
+    acks = _ack_map()
+    active_rec: list[dict] = []
+    legacy: list[dict] = []
+    unpaid: list[dict] = []
+    for o in every:
+        h = str(o.get("hash") or "").lower()
+        n = notes.get(h) or {}
+        why = n.get("why") or ""
+        if not why:
+            continue
+        is_legacy = _is_legacy_reason(why)
+        ack_info = acks.get(h)
+        rec = {"hash": h, "name": o["name"], "tracker": o.get("tracker") or "private", "why": why,
+               "bucket": "legacy_audit" if is_legacy else "active_recoverable",
+               "acknowledged": bool(ack_info), "ack_at": (ack_info or {}).get("t"), "t": n.get("t")}
+        if is_legacy:
+            legacy.append(rec)
+            if not ack_info:
+                unpaid.append({"name": o["name"], "why": why})
+        else:
+            active_rec.append(rec)
+            unpaid.append({"name": o["name"], "why": why})
+    _save("home_legacy_audit", {"active_recoverable": active_rec, "legacy_audit": legacy, "t": time.time()})
+    _S["last"]["unpaid"] = unpaid
+    _S["last"]["active_recoverable"] = active_rec
+    _S["last"]["legacy_audit"] = legacy
+    return active_rec, legacy
+
+
+def _format_checklist(items: list[dict]) -> tuple[str, str]:
+    """Return (csv_text, plain_text) tracker checklist for legacy_audit items."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["tracker", "title", "infohash", "reason", "acknowledged"])
+    lines = []
+    for it in items:
+        w.writerow([it.get("tracker") or "private", it.get("name") or "", it.get("hash") or "",
+                    it.get("why") or "", "yes" if it.get("acknowledged") else "no"])
+        mark = "[ACK]" if it.get("acknowledged") else "[CHECK]"
+        lines.append(f"{mark} [{it.get('tracker') or 'private'}] {it.get('name') or ''} | "
+                     f"{it.get('hash') or ''} | {it.get('why') or ''}")
+    return buf.getvalue(), "\n".join(lines)
+
+
+def legacy_audit() -> dict:
+    """Bucketed seeding anomalies (active_recoverable vs legacy_audit) plus exportable Tracker Checklist."""
+    saved = _kv("home_legacy_audit", {}) or {}
+    acks = _ack_map()
+    active_rec = list(_S["last"].get("active_recoverable") if "active_recoverable" in _S["last"]
+                      else saved.get("active_recoverable") or [])
+    raw_legacy = list(_S["last"].get("legacy_audit") if "legacy_audit" in _S["last"]
+                      else saved.get("legacy_audit") or [])
+    # Re-apply current acks so newly acknowledged items reflect immediately even without a fresh repay() pass
+    legacy_all = [{**it, "acknowledged": bool(acks.get(it["hash"])), "ack_at": (acks.get(it["hash"]) or {}).get("t")}
+                  for it in raw_legacy]
+    unack = [it for it in legacy_all if not it["acknowledged"]]
+    acked = [it for it in legacy_all if it["acknowledged"]]
+    csv_text, txt = _format_checklist(legacy_all)
+    return {"active_recoverable": active_rec, "legacy_audit": unack, "acknowledged": acked,
+            "all_legacy": legacy_all, "unacknowledged_count": len(unack), "acknowledged_count": len(acked),
+            "checklist_csv": csv_text, "checklist_text": txt}
+
+
+def acknowledge_legacy(hashes: list[str] | None = None, all_items: bool = False) -> dict:
+    """Mark verified historical legacy_audit items acknowledged so they stop obscuring live seeding alerts."""
+    cur = legacy_audit()
+    targets = ([it["hash"] for it in cur["all_legacy"]] if all_items
+               else [str(x).strip().lower() for x in (hashes or []) if str(x).strip()])
+    acks = _ack_map()
+    now = time.time()
+    for h in targets:
+        acks[h] = {"t": now}
+    _save("home_legacy_ack", acks)
+    # Refresh in-memory unpaid list immediately so live alerts clear right away
+    active_rec = cur["active_recoverable"]
+    updated_legacy = [{**it, "acknowledged": bool(acks.get(it["hash"])), "ack_at": (acks.get(it["hash"]) or {}).get("t")}
+                      for it in cur["all_legacy"]]
+    _S["last"]["legacy_audit"] = updated_legacy
+    _S["last"]["active_recoverable"] = active_rec
+    _S["last"]["unpaid"] = ([{"name": x["name"], "why": x["why"]} for x in active_rec] +
+                            [{"name": x["name"], "why": x["why"]} for x in updated_legacy if not x["acknowledged"]])
+    return legacy_audit()
+
+
 def repay(s=None, tb=None, q: Qbit | None = None) -> str:
     """Take the next film that still owes seeding and seed it from the drive. One per call. Returns what it did."""
     from .torbox import TorBox
@@ -650,10 +803,8 @@ def repay(s=None, tb=None, q: Qbit | None = None) -> str:
     _S["last"]["owed"] = len(todo)
     try:
         return _repay_next(q, s, todo, now) if todo else ""
-    finally:      # still owed, and the last try to seed it from here failed: the tracker counts these against you
-        notes = _notes()
-        _S["last"]["unpaid"] = [{"name": o["name"], "why": notes[o["hash"]]["why"]} for o in every
-                                if (notes.get(o["hash"]) or {}).get("why")]
+    finally:      # still owed, and the last try to seed it from here failed: split into active_recoverable vs legacy_audit
+        _record_anomalies(every, _notes())
 
 
 def _repay_next(q: Qbit, s, todo: list[dict], now: float) -> str:
@@ -751,7 +902,7 @@ def tend(q: Qbit, s) -> None:
     finished = dict(_kv("home_done", {}))
     restarted, _S["restarted"] = _S["restarted"], False
     dt = min(max(0.0, now - (_S["last"].get("t") or now)), 2 * TEND_EVERY)    # app downtime isn't counted either way
-    broken, running, rows = [], set(), []
+    broken, running, rows, dl_rows = [], set(), [], []
 
     def row(t, state, tr=("", "")):
         rows.append({"name": str(t.get("name")), "state": state, "ratio": round(float(t.get("ratio") or 0), 3),
@@ -772,6 +923,10 @@ def tend(q: Qbit, s) -> None:
         if not complete(t):
             if h in dropped and stopped(t) and float(t.get("progress") or 0) < EARLY:
                 q.delete(h, files=True)          # a film you stopped before it got going: only its own partial file
+            elif not stopped(t):
+                dl_rows.append({"hash": h, "name": str(t.get("name")), "state": str(t.get("state") or "downloading"),
+                                "progress": round(float(t.get("progress") or 0), 3),
+                                "dlspeed": int(t.get("dlspeed") or 0), "eta": int(t.get("eta") or 0)})
             continue
         if met(t, s, lost.get(h, 0)):
             done += 1
@@ -824,9 +979,15 @@ def tend(q: Qbit, s) -> None:
         _S["limit"] = None                           # new seeds get their share of the upload cap at once
     _S["running"] = running
     mine = [t for t in ts if str(t.get("hash")).lower() in running]
-    _S["last"].update(t=now, broken=broken, seeding=len(running), done=done, torrents=rows,
+    _S["last"].update(t=now, broken=broken, seeding=len(running), downloading=len(dl_rows), downloads=dl_rows,
+                      done=done, torrents=rows,
                       paused=[n for n in paused.values()], uploaded=sum(int(t.get("uploaded") or 0) for t in ts),
                       upspeed=sum(int(t.get("upspeed") or 0) for t in mine))
+    if _S["verified"]:
+        try:
+            jobs.wake_control_plane()
+        except Exception:
+            pass
 
 
 def _in_seed_folder(p: Path, s) -> bool:
@@ -879,16 +1040,20 @@ def status() -> dict | None:
         return None
     now, last = time.time(), _S["last"]
     up = bool(_S["last_ok"]) and now - _S["last_ok"] < UP_FOR and not _S["down_since"]
+    audit = legacy_audit()
     return {"up": up, "checked": _S["last_ok"] or None, "tended": last.get("t"), "error": _S["error"], "auth": _S["auth"],
             "workers": workers(), "recoveries": _S["recoveries"],
-            **{k: last.get(k, 0) for k in ("seeding", "done", "owed", "uploaded", "upspeed")},
+            **{k: last.get(k, 0) for k in ("seeding", "downloading", "done", "owed", "uploaded", "upspeed")},
             "broken": list(last.get("broken") or []), "unpaid": list(last.get("unpaid") or []),
-            "paused": list(last.get("paused") or []), "torrents": list(last.get("torrents") or [])}
+            "active_recoverable": audit["active_recoverable"],
+            "legacy_audit_count": audit["unacknowledged_count"], "legacy_ack_count": audit["acknowledged_count"],
+            "paused": list(last.get("paused") or []), "torrents": list(last.get("torrents") or []),
+            "downloads": list(last.get("downloads") or [])}
 
 
 def _loop() -> None:
     tended, said = 0.0, ""
-    while True:
+    while not SHUTDOWN.is_set():
         _S["beat"] = time.time()
         try:
             s = load()
@@ -903,12 +1068,14 @@ def _loop() -> None:
             if str(e) != said:                   # once per problem, not every few seconds
                 said = str(e)
                 LOG.warning("seeding from this PC: %s", e)
-        time.sleep(TICK)
+        if SHUTDOWN.wait(TICK):
+            break
 
 
 def _repay_loop() -> None:
-    while True:
-        time.sleep(REPAY_EVERY)
+    while not SHUTDOWN.is_set():
+        if SHUTDOWN.wait(REPAY_EVERY):
+            break
         try:
             if on():
                 repay()
@@ -926,7 +1093,7 @@ def start() -> None:
             if t is not None:
                 _S["recoveries"] += 1
                 LOG.warning("the %s worker had stopped; started it again", name)
-            _S[key] = threading.Thread(target=target, name=name, daemon=True)
+            _S[key] = register_thread(threading.Thread(target=target, name=name, daemon=True))
             _S[key].start()
 
 

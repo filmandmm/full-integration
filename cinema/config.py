@@ -2,10 +2,27 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SHUTDOWN = threading.Event()
+_BG_THREADS: list[threading.Thread] = []
+_BG_LOCK = threading.Lock()
+
+
+def register_thread(t: threading.Thread) -> threading.Thread:
+    """Track a background worker thread so graceful shutdown can join it cleanly."""
+    with _BG_LOCK:
+        _BG_THREADS[:] = [x for x in _BG_THREADS if x.is_alive()]
+        _BG_THREADS.append(t)
+    return t
+
+
+def background_threads() -> list[threading.Thread]:
+    with _BG_LOCK:
+        return [x for x in _BG_THREADS if x.is_alive()]
 
 
 def _load_dotenv() -> None:

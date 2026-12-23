@@ -7,6 +7,7 @@
   nightly               sync + enrich new titles + retrain (no candidate re-expansion)
   full                  enrich with expansion + train with validation
   serve [--host --port] run the local web app + API
+  stop [--host --port]  gracefully stop a running local server (localhost only, no taskkill /F)
   report                print the validation summary
   doctor                check .env, TMDB key, Letterboxd feed and data, with fixes
   feedback <file.json>  import feedback copied from the phone app
@@ -48,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("feedback"); p.add_argument("file", type=Path)
     p = sub.add_parser("standalone"); p.add_argument("out", type=Path); p.add_argument("--fragment", action="store_true")
     p = sub.add_parser("serve"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+    p = sub.add_parser("stop"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--timeout", type=float, default=10.0)
     p = sub.add_parser("app"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
     sub.add_parser("plex-check"); sub.add_parser("seed-plan")
     p = sub.add_parser("plex-add"); p.add_argument("film", nargs="+"); p.add_argument("--dry-run", action="store_true")
@@ -94,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "serve":
         from .server import serve
         serve(a.host, a.port)
+    elif a.cmd == "stop":
+        return _stop_server(a.host, a.port, a.timeout)
     elif a.cmd == "feedback":
         from .dataset import append_feedback
         evs = json.loads(a.file.read_text(encoding="utf-8")).get("events", [])
@@ -156,6 +161,43 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  top-20 picks rated 4★+: {R['mean_top20_hit']:.0%} (base rate {R['base_rate_4plus']:.0%}); "
                   f"80% coverage {R['mean_coverage80']:.0%}")
     return 0
+
+
+def _stop_server(host: str = "127.0.0.1", port: int = 8765, timeout: float = 10.0) -> int:
+    """Gracefully stop a running local server via POST /api/shutdown (localhost only)."""
+    import os
+    import urllib.error
+    import urllib.request
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("stop refuses non-localhost addresses")
+        return 1
+    base = f"http://{host}:{port}"
+    headers = {"Content-Type": "application/json", "Origin": base}
+    tok = os.environ.get("CINEMA_TOKEN")
+    if tok:
+        headers["X-Cinema-Token"] = tok
+    req = urllib.request.Request(f"{base}/api/shutdown", data=b"{}", headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except urllib.error.URLError:
+        print(f"No server answering on {base}")
+        return 0
+    except Exception as e:
+        print(f"Shutdown request failed: {e}")
+        return 1
+    end = time.time() + max(0.5, float(timeout))
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(f"{base}/api/status", timeout=1):
+                pass
+        except Exception:
+            print(f"Server on {base} stopped cleanly.")
+            return 0
+        time.sleep(0.15)
+    print(f"Server on {base} did not exit within {timeout:g}s")
+    return 1
 
 
 if __name__ == "__main__":

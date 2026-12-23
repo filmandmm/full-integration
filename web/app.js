@@ -265,13 +265,13 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null; S.plex.slots = d.torbox_slots || "";
+        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null; S.plex.slots = d.torbox_slots || null;
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         // a status answer that left before a live update arrived must not put the older state back
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents], jobs.map((j) => [j.id, j.status, j.progress, (j.log || []).length])]);
+        const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.downloading, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.legacy_audit_count, S.plex.home.legacy_ack_count, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents, S.plex.home.downloads], jobs.map((j) => [j.id, j.status, j.progress, j.live_msg || "", (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -1195,6 +1195,30 @@
     const pts = v.map((x, i) => `${(i / Math.max(1, v.length - 1)) * W},${H - (x / m) * (H - 4) - 2}`).join(" ");
     return `<div class="hspark"><span class="small muted">${h(label)}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>`;
   }
+  function slotsBox(tb) {   // live TorBox 10-slot telemetry with status pills
+    if (!tb) return "";
+    if (typeof tb === "string") return tb ? `<p class="small bad" role="status">${h(tb[0].toUpperCase() + tb.slice(1))}.</p>` : "";
+    const limit = Math.max(1, Number(tb.limit || 10));
+    const all = Array.isArray(tb.slots) ? tb.slots : [];
+    const active = all.filter((s) => s.active);
+    const queued = all.filter((s) => s.classification === "queued");
+    const label = { downloading: "downloading", public_finishing: "public copy", verified_reclaimable: "reclaimable",
+      legacy_private_seed: "private seed", duplicate: "duplicate", queued: "queued", free: "free" };
+    const pills = [];
+    for (let i = 0; i < limit; i++) {
+      const sl = active[i];
+      if (sl) {
+        const pct = Math.round((Number(sl.progress || 0)) * 100);
+        const qb = sl.matched_in_qbit ? (sl.qbit_working ? " · qBit working" : " · in qBit") : "";
+        pills.push(`<span class="slot-pill" data-cls="${h(sl.classification || "downloading")}" title="${h(sl.title || "")}${h(qb)}"><b>#${i + 1}</b> ${h((sl.title || "Active").slice(0, 22))} <em>${h(label[sl.classification] || sl.classification)} ${pct}%</em></span>`);
+      } else {
+        pills.push(`<span class="slot-pill" data-cls="free"><b>#${i + 1}</b> <em>free</em></span>`);
+      }
+    }
+    const why = tb.why ? `<p class="small bad" role="status">${h(tb.why[0].toUpperCase() + tb.why.slice(1))}.</p>` : "";
+    const qline = queued.length ? ` · ${queued.length} queued at TorBox` : "";
+    return `<div class="panel tb-slots"><div class="tb-slots-h"><b>TorBox slots</b><span class="small muted">${Number(tb.active_count || 0)} / ${limit} active${qline}</span></div>${why}<div class="slot-grid">${pills.join("")}</div></div>`;
+  }
   function seedLine(m) {   // films a private tracker wants shared, seeded from this PC (cinema/acquire/home.py); only what was seen
     if (!m) return "";
     const films = (n) => `${n} film${n === 1 ? "" : "s"}`;
@@ -1203,14 +1227,20 @@
     const names = (xs) => xs.slice(0, 3).map(h).join(", ") + (xs.length > 3 ? ` and ${xs.length - 3} more` : "");
     if (!m.up) return `<p class="small bad" role="status">${m.checked ? `qBittorrent last answered ${ago(m.checked)}` : "qBittorrent hasn't answered yet"}${m.error ? `: ${h(m.error)}` : ""}. Private-tracker films aren't being seeded from your PC.</p>`;
     const worker = m.workers !== "ok" ? `<p class="small bad" role="status">The seeding worker has ${h(m.workers)}; the app starts it again within 5 minutes.</p>` : "";
-    const head = `<p class="small muted">qBittorrent answered ${ago(m.checked)} (${h(m.auth)}) · seeding ${films(m.seeding || 0)} · ${size(m.upspeed || 0)}/s up · ${size(m.uploaded || 0)} shared${m.owed ? ` · ${m.owed} still to take over` : ""}${m.done ? ` · ${m.done} done` : ""}${m.recoveries ? ` · ${m.recoveries} recover${m.recoveries === 1 ? "y" : "ies"}` : ""}${m.tended ? ` · checked ${ago(m.tended)}` : ""}</p>`;
+    const dlCount = Number(m.downloading || 0);
+    const head = `<p class="small muted">qBittorrent answered ${ago(m.checked)} (${h(m.auth)}) · downloading ${films(dlCount)} · seeding ${films(m.seeding || 0)} · ${size(m.upspeed || 0)}/s up · ${size(m.uploaded || 0)} shared${m.owed ? ` · ${m.owed} still to take over` : ""}${m.done ? ` · ${m.done} done` : ""}${m.recoveries ? ` · ${m.recoveries} recover${m.recoveries === 1 ? "y" : "ies"}` : ""}${m.tended ? ` · checked ${ago(m.tended)}` : ""}</p>`;
+    const dlRows = (m.downloads || []).map((d) => `<li><b>${h(d.name)}</b> · ${h(d.state)} · ${Math.round((d.progress || 0) * 100)}%${d.dlspeed ? ` · ${size(d.dlspeed)}/s` : ""}</li>`).join("");
+    const dlList = dlRows ? `<details class="small" open><summary>Active qBittorrent downloads (${dlCount})</summary><ul>${dlRows}</ul></details>` : "";
     const word = { seeding: "seeding", idle: "seeding, nobody downloading", queued: "held by qBittorrent's queue", paused: "paused by you", resuming: "starting again", broken: "stopped" };
     const rows = (m.torrents || []).map((t) => `<li><b>${h(t.name)}</b> · ${h(word[t.state] || t.state)}${t.tracker ? ` · tracker ${h(t.tracker)}${t.tracker_msg ? ` (${h(t.tracker_msg)})` : ""}` : ""} · ${t.seeded_h} of ${t.need_h} h confirmed · ratio ${t.ratio} of ${t.need_ratio}</li>`).join("");
-    const list = rows ? `<details class="small"><summary>Each film seeding from your PC</summary><ul>${rows}</ul></details>` : "";
+    const list = rows ? `<details class="small"><summary>Active qBittorrent seeds (${(m.torrents || []).length})</summary><ul>${rows}</ul></details>` : "";
     const paused = (m.paused || []).length ? `<p class="small muted">Paused by you in qBittorrent, left alone: ${names(m.paused)}.</p>` : "";
     const broken = (m.broken || []).length ? `<p class="small bad" role="status">qBittorrent stopped seeding ${films(m.broken.length)}, so ${m.broken.length === 1 ? "it isn't" : "they aren't"} earning their share: ${names(m.broken)}. Open qBittorrent on your PC to fix ${m.broken.length === 1 ? "it" : "them"}.</p>` : "";
-    const unpaid = (m.unpaid || []).length ? `<p class="small bad" role="status">${films(m.unpaid.length)} still ${m.unpaid.length === 1 ? "owes" : "owe"} seeding but couldn't be seeded from your PC: ${m.unpaid.slice(0, 3).map((u) => `${h(u.name)} (${h(u.why)})`).join(", ")}${m.unpaid.length > 3 ? ` and ${m.unpaid.length - 3} more` : ""}. The app tries again weekly.</p>` : "";
-    return head + worker + broken + unpaid + paused + list;
+    const activeRec = m.active_recoverable || [];
+    const activeErr = activeRec.length ? `<p class="small bad" role="status">${films(activeRec.length)} recoverable seeding issue${activeRec.length === 1 ? "" : "s"}: ${activeRec.slice(0, 3).map((u) => `${h(u.name)} (${h(u.why)})`).join(", ")}${activeRec.length > 3 ? ` and ${activeRec.length - 3} more` : ""}.</p>` : "";
+    const legN = Number(m.legacy_audit_count || 0), ackN = Number(m.legacy_ack_count || 0);
+    const legacyBox = (legN || ackN) ? `<details class="panel small audit-box"><summary>Legacy unrecoverable tracker audit (${legN} to review${ackN ? `, ${ackN} acknowledged` : ""})</summary><p class="muted">Historical private torrents whose file is missing from this PC, pruned on the tracker, or mismatched. Export a checklist to check them on your tracker, then acknowledge so they stop cluttering live alerts.</p><div class="row audit-actions"><button class="btn" data-audit-export="csv">Export Tracker Checklist (CSV)</button><button class="btn" data-audit-export="txt">Export Tracker Checklist (Text)</button>${legN ? `<button class="btn primary" data-audit-ack="all">Acknowledge After Checking Tracker</button>` : ""}</div></details>` : "";
+    return head + worker + broken + activeErr + paused + dlList + list + legacyBox;
   }
   V.downloads = () => {
     const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
@@ -1218,13 +1248,13 @@
     const js = [...(S.plex.all || [])], one = js.filter((j) => j.status === "paused").length;
     const head = title + (S.plex.pausedAll
       ? `<div class="panel dl-all on" role="status"><div><b>All downloads are paused</b><p class="small muted">Nothing copies to your PC and no new film starts. Partly copied films keep what they have, and TorBox finishes what it already started on its own servers.${one ? ` ${one === 1 ? "The film you paused by itself stays paused." : `The ${one} films you paused one by one stay paused.`}` : ""}</p></div><button class="btn primary" data-pauseall="0">Resume all downloads</button></div>`
-      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + (S.plex.slots ? `<p class="small bad" role="status">${h(S.plex.slots[0].toUpperCase() + S.plex.slots.slice(1))}.</p>` : "") + seedLine(S.plex.home);
+      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + slotsBox(S.plex.slots) + seedLine(S.plex.home);
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
-    const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
-    const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = (j.log || []).at(-1) || "";
+    const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : j.status === "downloading" && j.home_hash ? "Downloading in qBittorrent" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
+    const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = j.live_msg || ((j.log || []).at(-1) || "").slice(9);
       return `<article class="dl" data-st="${h(j.status)}"><div class="dl-top"><b>${h(j.title || "")}</b>${j.year ? ` <span class="muted">${h(j.year)}</span>` : ""}<span class="dl-st">${h(stage(j))}${busy && (p || !onHold(j)) ? ` · ${p}%` : ""}</span></div>
         <div class="dl-bar"><i style="width:${j.status === "done" || j.status === "in_plex" ? 100 : p}%"></i></div>
-        ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last && !onHold(j) ? `<div class="small muted">${h(last.slice(9))}</div>` : ""}
+        ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last && !onHold(j) ? `<div class="small muted">${h(last)}</div>` : ""}
         ${j.where ? `<div class="small dl-path">${h(j.where)}</div>` : ""}
         ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
     const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused" || j.status === "asking";
@@ -1431,6 +1461,28 @@
     if (el.dataset.act === "not_interested") { $("#reasons", sh).hidden = false; return; }
     if (el.dataset.reason) { addEvent({ type: "not_interested", tmdb_id: id, media_type: "movie", reason: el.dataset.reason, title }); toast("Removed from your recommendations"); return closeSheet(); }
     if (el.dataset.act) { addEvent({ type: el.dataset.act, tmdb_id: id, media_type: "movie", title }); toast({ want: "Saved as want-to-watch", undo: "Undone" }[el.dataset.act] || "Saved"); return openFilm(id); }
+    if (el.dataset.auditExport) {
+      const fmt = el.dataset.auditExport === "csv" ? "csv" : "txt";
+      try {
+        const r = await fetch(`api/seeding/legacy-audit?format=${fmt}`, { cache: "no-store", headers: tokenHeader() });
+        if (!r.ok) { toast("Couldn't export checklist"); return; }
+        const text = await r.text();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([text], { type: fmt === "csv" ? "text/csv" : "text/plain" }));
+        a.download = `tracker-checklist.${fmt}`;
+        document.body.append(a); a.click(); a.remove();
+        toast(`Tracker checklist (${fmt.toUpperCase()}) exported`);
+      } catch { toast("Couldn't reach your PC"); }
+      return;
+    }
+    if (el.dataset.auditAck) {
+      try {
+        const r = await fetch("api/seeding/legacy-audit/ack", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ all: true }) });
+        toast(r.ok ? "Legacy audit items acknowledged" : "Couldn't acknowledge");
+        refreshPlex();
+      } catch { toast("Couldn't reach your PC"); }
+      return;
+    }
     if (el.dataset.job) { try { const r = await fetch(`api/${el.dataset.job}`, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: "{}" }); toast(r.ok ? "Started; this takes a few minutes" : "A job is already running"); pollJob(); } catch { toast("Couldn't reach your PC"); } return; }
     if (el.id === "lbexport") {
       const csv = letterboxdCSV(); const ta = $("#fbtext"); ta.value = csv; ta.hidden = false;

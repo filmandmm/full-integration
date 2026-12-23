@@ -23,7 +23,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from .config import HOME, PATHS
+from .config import HOME, PATHS, SHUTDOWN, register_thread
 
 LOG = logging.getLogger(__name__)
 KEEP = 14
@@ -130,15 +130,18 @@ def _pass() -> None:
 
 
 def _loop() -> None:
-    time.sleep(120)                               # let the app start first
-    while True:
+    if SHUTDOWN.wait(120):                        # let the app start first
+        return
+    while not SHUTDOWN.is_set():
         _pass()
-        time.sleep(CHECK_EVERY)
+        if SHUTDOWN.wait(CHECK_EVERY):
+            break
 
 
 def start() -> None:
     if os.environ.get("CINEMA_HOME") and not os.environ.get("BACKUP_DIR"):
         return                                    # the made-up sample viewer has nothing worth keeping
-    if not _T["thread"]:
-        _T["thread"] = threading.Thread(target=_loop, name="nightly-backup", daemon=True)
+    t = _T.get("thread")
+    if t is None or not t.is_alive():
+        _T["thread"] = register_thread(threading.Thread(target=_loop, name="nightly-backup", daemon=True))
         _T["thread"].start()

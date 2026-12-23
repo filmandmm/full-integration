@@ -24,7 +24,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from .config import PATHS
+from .config import PATHS, SHUTDOWN, register_thread
 
 try:
     import psutil
@@ -441,21 +441,23 @@ def tick() -> dict:
 
 
 def _loop() -> None:
-    while True:
+    while not SHUTDOWN.is_set():
         try:
             tick()
         except Exception as e:
             _STATE["error"] = str(e)[:300]
-        time.sleep(INTERVAL)
+        if SHUTDOWN.wait(INTERVAL):
+            break
 
 
 def start() -> None:
     with _LOCK:
-        if _STATE["thread"]:
+        t = _STATE.get("thread")
+        if t is not None and t.is_alive():
             return
         if psutil:
             psutil.cpu_percent(interval=None)
-        t = threading.Thread(target=_loop, name="plex-health", daemon=True)
+        t = register_thread(threading.Thread(target=_loop, name="plex-health", daemon=True))
         _STATE["thread"] = t
         t.start()
 

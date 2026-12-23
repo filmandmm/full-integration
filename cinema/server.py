@@ -10,11 +10,13 @@ import importlib
 import json
 import logging
 import os
+import signal
 import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .config import PATHS
+from .config import PATHS, SHUTDOWN, background_threads
 from .dataset import append_feedback
 
 STATE = {"running": False, "last": None, "log": []}
@@ -115,8 +117,10 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             self.wfile.write(f"retry: 3000\nevent: hello\ndata: {json.dumps({'seq': seq})}\n\n".encode())
             self.wfile.flush()
-            while _t.time() < end:
+            while _t.time() < end and not SHUTDOWN.is_set():
                 evs = notify.since(seq, timeout=15)
+                if SHUTDOWN.is_set():
+                    break
                 if not evs:
                     self.wfile.write(b": ping\n\n")
                 for n, e in evs:
@@ -258,6 +262,25 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, film_detail(compact_movie(d)) if d else {"error": "not found"})
             except Exception as e:
                 return self._json(502, {"error": str(e)})
+        if u.path == "/api/seeding/legacy-audit":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from .acquire import home
+            audit = home.legacy_audit()
+            fmt = (parse_qs(u.query).get("format") or [""])[0].lower()
+            if fmt in ("csv", "txt", "text"):
+                data = (audit["checklist_csv"] if fmt == "csv" else audit["checklist_text"]).encode("utf-8")
+                ctype = "text/csv; charset=utf-8" if fmt == "csv" else "text/plain; charset=utf-8"
+                ext = "csv" if fmt == "csv" else "txt"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="tracker-checklist.{ext}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            return self._json(200, audit)
         if u.path == "/api/plex/status":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -273,7 +296,7 @@ class Handler(SimpleHTTPRequestHandler):
                 lib, links, unwatched = [], {}, []
             return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
                                     "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(), "home": home.status(),
-                                    "torbox_slots": jobs.slots_why(), "startup_problems": _problems()})
+                                    "torbox_slots": jobs.slots_telemetry(), "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -432,6 +455,17 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/plex/cancel":
             from .acquire import jobs
             return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})
+        if self.path == "/api/seeding/legacy-audit/ack":
+            from .acquire import home
+            hashes = body.get("hashes") if isinstance(body.get("hashes"), list) else None
+            return self._json(200, home.acknowledge_legacy(hashes=hashes, all_items=bool(body.get("all"))))
+        if self.path == "/api/shutdown":
+            peer = (self.client_address[0] if self.client_address else "")
+            if peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return self._json(403, {"error": "shutdown is localhost-only"})
+            self._json(200, {"ok": True, "stopping": True})
+            threading.Thread(target=request_shutdown, args=(self.server,), name="graceful-shutdown", daemon=True).start()
+            return
         if self.path in ("/api/retrain", "/api/sync", "/api/full"):
             kind = {"/api/retrain": "retrain", "/api/sync": "sync", "/api/full": "full"}[self.path]
             if not _start_job(kind):
@@ -478,6 +512,7 @@ def _resume_jobs() -> None:
 # Started in this order, each on its own, so one failing never keeps the next from starting.
 PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # no copying while a film plays in Plex
          ("Add to Plex resume", "cinema.server", "_resume_jobs"),
+         ("TorBox/qBit control plane", "cinema.acquire.jobs", "start_control_plane"),  # 30s slot reconciliation & nudge
          ("private-tracker seed guard", "cinema.acquire.jobs", "start_seed_guard"),
          ("seeding from this PC", "cinema.acquire.home", "start"),          # private trackers through qBittorrent
          ("Add to Plex self-heal", "cinema.acquire.selfheal", "start"),     # failed films are tried again by themselves
@@ -513,14 +548,81 @@ def _log_to_file() -> None:
     root.setLevel(logging.INFO)
 
 
+def _wake_all() -> None:
+    """Wake every cooperative background waiter immediately when shutting down."""
+    SHUTDOWN.set()
+    try:
+        from .acquire import jobs, notify
+        jobs.wake_control_plane()
+        with jobs._TURN:
+            jobs._TURN.notify_all()
+        notify.wake()
+    except Exception:
+        pass
+
+
+def request_shutdown(srv: ThreadingHTTPServer | None = None) -> None:
+    """Signal all cooperative background loops and stop the HTTP server loop cleanly."""
+    _wake_all()
+    if srv is not None:
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+
+
+def join_background(timeout: float = 3.0) -> None:
+    """Join registered background threads with a bounded total timeout so exit stays under 5 s."""
+    deadline = time.time() + timeout
+    for t in background_threads():
+        if t is threading.current_thread():
+            continue
+        left = deadline - time.time()
+        if left <= 0:
+            break
+        t.join(timeout=left)
+
+
 def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+    SHUTDOWN.clear()
     srv = _Server((host, port), Handler)
+    srv.daemon_threads = True
     _log_to_file()
     for name, module, func in PARTS:
         _start_part(name, module, func)
     return srv
 
 
+def _install_signal_handlers(srv: ThreadingHTTPServer) -> None:
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _on_signal(signum, frame):
+        threading.Thread(target=request_shutdown, args=(srv,), name="signal-shutdown", daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (OSError, ValueError):
+                pass
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
-    print(f"Serving {PATHS.web} on http://{host}:{port}")
-    make_server(host, port).serve_forever()
+    print(f"Serving {PATHS.web} on http://{host}:{port}", flush=True)
+    srv = make_server(host, port)
+    _install_signal_handlers(srv)
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _wake_all()
+        join_background(timeout=3.0)
+        srv.server_close()
+        try:
+            from .acquire import store
+            store.close_all()
+        except Exception:
+            pass

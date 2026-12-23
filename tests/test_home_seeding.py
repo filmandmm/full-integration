@@ -308,3 +308,21 @@ def test_a_stopped_worker_is_started_again_and_never_twice(monkeypatch):
     home.start()
     assert home._S["thread"] is not first and home._S["thread"].is_alive() and home._S["recoveries"] == 2
     gate.set()
+
+
+def test_a_checked_film_left_stopped_by_a_failed_takeover_is_started(pc):  # noqa: F811
+    """Live, 2026-12-22: the takeover hash-checked four films, then failed on qBittorrent 5.3's share-limit call before
+    starting them. With no record of them they stayed stopped, so their TorBox slots could never be freed."""
+    data = os.urandom(2000)
+    blob, d = torrent("Orphan 1990.mkv", {"Orphan 1990.mkv": data})
+    pc.c.know(blob, d)
+    film = on_disk(pc, "Orphan (1990)", data)
+    h = home.parse_torrent(blob)["hash"]
+    pc.c.add(blob, pc.seeds)
+    home.link(film, pc.seeds / "Orphan 1990.mkv")
+    pc.c.recheck(h)
+    assert pc.c.one(h)["state"] == "pausedUP" and h not in home._notes()       # complete, stopped, no record
+    home.tend(pc.c, pc.s)
+    assert ("start", h) in pc.c.log and home.status()["torrents"][0]["state"] == "resuming"
+    home.tend(pc.c, pc.s)
+    assert home.status()["seeding"] == 1

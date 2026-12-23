@@ -294,12 +294,25 @@ def diagnose(snap: dict) -> list[dict]:
     if pc.get("mem_pct", 0) > 92:
         out.append(_f("warn", f"Memory almost full ({pc['mem_pct']:.0f}%)", "Windows starts swapping to disk, which slows everything.",
                       "Close programs you aren't using.", "mem"))
+    movies_drive = ""
+    try:
+        from .acquire.settings import load
+        md = load().movies_dir or ""
+        movies_drive = (Path(md).anchor or "").lower()
+    except Exception:
+        pass
     for d in pc.get("drives", []):
         if d["free_gb"] < 60:
-            out.append(_f("bad" if d["free_gb"] < 50 else "warn", f"Drive {d['drive']} is getting full ({d['free_gb']} GB free)",
-                          "You keep at least 50 GB free. Below that, Add to Plex and autopilot stop downloading to this "
-                          "drive, and a full drive can stall Plex's transcoder, which writes temporary files.",
-                          "Free up space or move some films to another drive.", "disk:" + d["drive"]))
+            is_movies = bool(movies_drive) and str(d["drive"]).lower() == movies_drive
+            why = ("You keep at least 50 GB free on the movies drive. Below that, Add to Plex and autopilot stop "
+                   "downloading to this drive, and a full drive can stall Plex's transcoder."
+                   if is_movies else
+                   "This drive isn't your Add to Plex download drive, but low free space here can still stall "
+                   "Plex's metadata, transcoder temp files, or Windows.")
+            fix = ("Free up space or move some films to another drive." if is_movies else
+                   "Clear temporary files or move Plex's transcoder temp folder to a drive with more free space.")
+            out.append(_f("bad" if d["free_gb"] < 50 else "warn",
+                          f"Drive {d['drive']} is getting full ({d['free_gb']} GB free)", why, fix, "disk:" + d["drive"]))
     dls = snap.get("downloads") or []
     if dls and sessions:
         out.append(_f("warn", "A download is running while someone watches",
@@ -440,9 +453,28 @@ def tick() -> dict:
     return snap
 
 
+_PRUNED = [0.0]
+
+
+def _maybe_prune() -> None:
+    if time.time() - _PRUNED[0] < 86400:
+        return
+    _PRUNED[0] = time.time()
+    try:
+        from .acquire import store
+        db = store.db_for(INCIDENTS_FILE)
+        store.ensure_imported(db, "plex_incidents", INCIDENTS_FILE, store.import_incidents_jsonl)
+        dropped = store.prune_incidents(db, keep=500, max_age_days=30)
+        if dropped:
+            store.checkpoint(db)
+    except Exception:
+        pass
+
+
 def _loop() -> None:
     while not SHUTDOWN.is_set():
         try:
+            _maybe_prune()
             tick()
         except Exception as e:
             _STATE["error"] = str(e)[:300]

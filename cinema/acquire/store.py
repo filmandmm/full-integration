@@ -357,6 +357,25 @@ def incidents(db: str | Path, limit: int = 50) -> list[dict]:
     return out
 
 
+def prune_incidents(db: str | Path, keep: int = 500, max_age_days: float = 30.0) -> int:
+    """Keep at most ``keep`` recent Plex incidents (and drop any older than ``max_age_days``) so the database stays
+    compact instead of accumulating thousands of historical rows."""
+    cutoff = time.time() - max(1.0, float(max_age_days)) * 86400
+    with connect(db, write=True) as con:
+        cur = con.execute(
+            "DELETE FROM plex_incidents WHERE (t IS NOT NULL AND t < ?) OR id NOT IN "
+            "(SELECT id FROM plex_incidents ORDER BY t DESC, id DESC LIMIT ?)",
+            (cutoff, max(1, int(keep))),
+        )
+        return int(cur.rowcount or 0)
+
+
+def checkpoint(db: str | Path) -> None:
+    """Ask SQLite to fold the WAL back into the main database file without blocking writers."""
+    with connect(db) as con:
+        con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+
 def import_incidents_jsonl(con, src: Path) -> bool:
     """Line numbers are kept, so importing a file that has grown since only adds its new lines."""
     try:

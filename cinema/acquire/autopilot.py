@@ -723,10 +723,12 @@ def in_flight_lanes(st: dict | None = None, all_jobs: list[dict] | None = None, 
             finishing_local += 1
     tb_limit = min(max_active(S), int(getattr(s, "torbox_slots", 10) or 10))
     priv_limit = int(getattr(s, "max_private_downloads", 4) or 4)
+    priv_backlog_cap = max(priv_limit + 1, 2 * priv_limit)
     tb_used = torbox_dl + pending
     priv_used = private_dl + pending
     home_enabled = home.on(s)
-    torbox_open = tb_used < tb_limit
+    priv_backpressure = home_enabled and private_dl >= priv_backlog_cap
+    torbox_open = tb_used < tb_limit and not priv_backpressure
     private_open = home_enabled and priv_used < priv_limit
     return {
         "pending_dispatch": pending,
@@ -738,6 +740,8 @@ def in_flight_lanes(st: dict | None = None, all_jobs: list[dict] | None = None, 
         "private_downloading": private_dl,
         "private_used": priv_used,
         "private_limit": priv_limit,
+        "private_backlog_cap": priv_backlog_cap,
+        "private_backpressure": priv_backpressure,
         "private_open": private_open,
         "finishing_local": finishing_local,
         "has_capacity": torbox_open or private_open,

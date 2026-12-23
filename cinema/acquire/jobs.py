@@ -1765,20 +1765,31 @@ def _torbox(j: dict, s, tb) -> None:
                 p = float(t.get("progress") or 0)
                 _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
                      speed=t.get("download_speed"))
-                # stall guard: if it gains under 2% in 3 hours (30 minutes when it has no seeds and nothing downloaded),
-                # stop it on TorBox, which frees the slot without deleting anything, and move to the next-best release
-                dead = p < 0.02 and not t.get("seeds") and not t.get("download_speed")
-                limit = min(s.stall_hours, 0.5 if dead else 1) if p < 0.9 else s.stall_hours      # nearly done: give it longer
-                if p >= j.get("_best_p", -1) + 0.02:
-                    j["_best_p"], j["_best_t"], j["_nudged"] = p, time.time(), False
-                elif not j.get("_nudged") and time.time() - j.setdefault("_best_t", time.time()) > 15 * 60:
+                # stall guard: if it gains under 2% in stall_hours (20 min when stuck at <1% with 0 B/s — even with
+                # ghost seeders — or 1 h below 90%), stop it on TorBox (frees the slot without deleting anything) and
+                # swap to the next-best release. Persisted on the job so restarts never reset the stall clock.
+                now_t = time.time()
+                dead = p < 0.01 and not t.get("download_speed")
+                limit = min(s.stall_hours, (20 / 60) if dead else 1) if p < 0.9 else s.stall_hours
+                best_p = j.get("_best_p")
+                if best_p is None:
+                    j["_best_p"] = p
+                    since = float(j.get("stall_since") or now_t)
+                    j["_best_t"] = j["stall_since"] = since
+                elif p >= float(best_p) + 0.02:
+                    j["_best_p"], j["_best_t"], j["_nudged"] = p, now_t, False
+                    j["stall_since"] = since = now_t
+                else:
+                    since = float(j.get("stall_since") or j.get("_best_t") or now_t)
+                    j["_best_t"] = j["stall_since"] = since
+                if not j.get("_nudged") and now_t - since > 10 * 60:
                     j["_nudged"] = True                    # stuck: look for seeds again and start it back up first
                     for op in ("reannounce", "resume"):
                         try:
                             tb.control(j["torbox_id"], op)
                         except Exception as e:
                             LOG.warning("%s %s on TorBox failed: %s", op, j.get("torbox_id"), e)
-                elif time.time() - j.setdefault("_best_t", time.time()) > limit * 3600:
+                elif now_t - since > limit * 3600:
                     h_ = (t.get("hash") or j.get("torbox_hash") or "").lower()
                     try:
                         tb.control(j["torbox_id"], "stop_seeding")
@@ -1788,14 +1799,15 @@ def _torbox(j: dict, s, tb) -> None:
                     if h_:                       # an empty hash would rule out every private release with no hash
                         j.setdefault("stalled", []).append(h_)
                     j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
-                    j.pop("_best_p", None); j.pop("_best_t", None); j.pop("_nudged", None)
+                    for k in ("_best_p", "_best_t", "_nudged", "stall_since"):
+                        j.pop(k, None)
                     bad = _stalled_hashes(j)
                     left = [c for c in j.get("candidates", []) if (c.get("hash") or "").lower() not in bad
                             and c.get("title") not in j["stalled_titles"]]
                     if not left:
-                        raise RuntimeError(f"every release stalled on TorBox (no seeds); stopped there, nothing deleted")
+                        raise RuntimeError("every release stalled on TorBox (no seeds); stopped there, nothing deleted")
                     _upd(j, status="adding", torbox_id=None, torbox_hash=None, torbox_state=None, progress=0.0,
-                         msg=f"stalled for {limit:g} h with almost no seeds; stopped it on TorBox and trying the next-best release")
+                         msg=f"stalled for {limit * 60:.0f} min with no progress; stopped it on TorBox and trying the next-best release")
                     again = True
                     break
                 if time.time() - t0 > s.wait_hours * 3600:

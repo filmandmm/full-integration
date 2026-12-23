@@ -62,6 +62,16 @@ def _copy_db(src: Path, dst: Path) -> None:
         a.close()
 
 
+def _active_db() -> Path | None:
+    """The live state database (honors CINEMA_DB_PATH when moved to an SSD outside data/state/)."""
+    try:
+        from .acquire import store
+        p = store.db_for(PATHS.state / "plex_jobs.json")
+        return p if p.is_file() else None
+    except Exception:
+        return None
+
+
 def _files() -> list[Path]:
     out = [p for p in sorted(PATHS.state.iterdir()) if p.is_file()] if PATHS.state.is_dir() else []
     out += [p for p in sorted(PATHS.export.rglob("*")) if p.is_file()] if PATHS.export.is_dir() else []
@@ -74,23 +84,44 @@ def run(d: Path | None = None, now: float | None = None) -> Path:
     d = d or folder()
     d.mkdir(parents=True, exist_ok=True)
     files = _files()
-    if not files:
+    live_db = _active_db()
+    if live_db:
+        try:
+            from .acquire import store
+            store.prune_incidents(live_db, keep=500, max_age_days=30)
+            store.checkpoint(live_db)
+        except Exception:
+            pass
+    if not files and not live_db:
         raise RuntimeError("nothing to back up yet")
-    if shutil.disk_usage(d).free - sum(p.stat().st_size for p in files) < MIN_FREE:
+    est_bytes = sum(p.stat().st_size for p in files) + (live_db.stat().st_size if live_db and live_db not in files else 0)
+    if shutil.disk_usage(d).free - est_bytes < MIN_FREE:
         raise RuntimeError(f"not enough free space in {d}")
     out = d / time.strftime("cinema-%Y-%m-%d.zip", time.localtime(now))
     part = out.with_suffix(".zip.part")
+    state_db_arc = (PATHS.state / "cinema.db").relative_to(HOME).as_posix()
     with tempfile.TemporaryDirectory(dir=d, prefix="cinema-tmp-") as tmp:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
+            wrote_live_db = False
             for p in files:
+                arc = p.relative_to(HOME).as_posix()
                 src = p
                 if p.suffix == ".db":
-                    src = Path(tmp) / p.name
-                    _copy_db(p, src)
+                    if live_db and p.name == "cinema.db":
+                        src = Path(tmp) / "cinema.db"
+                        _copy_db(live_db, src)    # always archive the LIVE DB, even when CINEMA_DB_PATH moved it
+                        wrote_live_db = True
+                    else:
+                        src = Path(tmp) / p.name
+                        _copy_db(p, src)
                 try:
-                    z.write(src, p.relative_to(HOME).as_posix())
+                    z.write(src, arc)
                 except FileNotFoundError:         # the app replaced it this second
                     continue
+            if live_db and not wrote_live_db:
+                src = Path(tmp) / "cinema.db"
+                _copy_db(live_db, src)
+                z.write(src, state_db_arc)
     with zipfile.ZipFile(part) as z:
         bad = z.testzip()
     if bad:

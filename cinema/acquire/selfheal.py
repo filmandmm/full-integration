@@ -132,6 +132,10 @@ def _loop() -> None:
         except Exception as e:
             LOG.warning("couldn't look for films TorBox has ready: %s", e)
         try:
+            jobs.free_slots_now()                 # films in TorBox's queue may hold no runner to free a slot themselves
+        except Exception as e:
+            LOG.warning("couldn't free TorBox slots: %s", e)
+        try:
             from . import home
             if home.on():
                 home.start()                      # a seeding worker that stopped is started again

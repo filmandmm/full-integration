@@ -249,3 +249,37 @@ def test_torbox_slots_come_from_the_plan_setting(q, monkeypatch):
     assert "late" not in jobs._HOLD and late["msg"] == "queued here: 3 downloads run at a time"
     jobs._end_turn(jobs._JOBS["ess0"]); time.sleep(0.3)
     assert "late" in jobs._HOLD
+
+
+def test_a_slot_is_freed_and_filled_even_when_no_waiting_film_holds_a_runner(q, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(jobs, "_SLOTS", {})
+    monkeypatch.setattr(jobs.hold, "on", lambda: False)
+    monkeypatch.setattr(jobs, "load", lambda: SimpleNamespace(torbox_key="k", torbox_slots=2))
+    q("done", status="done", torbox_id=3)
+
+    class TB:
+        stopped, started = [], []
+
+        def __init__(self, key):
+            pass
+
+        def mylist(self):
+            return [{"id": 3, "active": True, "hash": "y", "download_finished": True, "peers": 0},
+                    {"id": 4, "active": True, "hash": "busy"}]
+
+        def control(self, i, op):
+            self.stopped.append(i)
+
+        def find(self, h):
+            return ({"id": {"a": 71, "b": 72}[h]}, True)
+
+        def start_queued(self, i):
+            self.started.append(i)
+    monkeypatch.setattr(jobs, "TorBox", TB)
+    assert jobs.free_slots_now() == [] and TB.stopped == []          # nothing waits in TorBox's queue: leave it
+    a = q("a", status="torbox", torbox_state="queued", torbox_hash="a", created=1)   # no runner, never looked
+    b = q("b", status="torbox", torbox_state="queued", torbox_hash="b", created=2)
+    assert jobs.free_slots_now() and TB.stopped == [3]
+    assert TB.started == [71]                     # 2 slots, 1 still busy: one free, so only the oldest is started
+    assert a["msg"].startswith("a TorBox slot was free") and b["msg"].startswith("freed a TorBox slot")

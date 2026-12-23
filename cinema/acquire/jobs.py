@@ -999,6 +999,45 @@ def _ready_now(j: dict, finished: set[str], s) -> bool:
     return bool(best and best.get("cached"))
 
 
+def free_slots_now() -> list[str]:
+    """free_slots and the nudge that starts a film in TorBox's queue both run from that film's wait loop, but only a
+    film holding one of the MAX_RUNNERS runners gets there. Films waiting their turn to download to the PC can fill
+    every runner, so after a restart no queued film looked: finished private films held TorBox's slots even once this
+    PC seeded them, and freed slots stayed empty. Self-heal calls this every pass while a film waits in TorBox's
+    queue: free what can be freed (free_slots keeps every rule: only our torrents, never one still owed seeding unless
+    this PC seeds it, confirmed), then nudge the oldest waiting films into the free slots. Returns what was freed."""
+    if hold.on():
+        return []
+    s = load()
+    with _LOCK:
+        queued = sorted((j for j in _JOBS.values() if j.get("status") == "torbox" and not j.get("torbox_id")),
+                        key=lambda j: _pending_key(j["id"]))
+    if not queued or not s.torbox_key:
+        return []
+    tb = TorBox(s.torbox_key)
+    freed = free_slots(tb)
+    if freed:
+        LOG.info("freed a TorBox slot held by: %s", ", ".join(x[:60] for x in freed))
+        for j in queued:
+            _upd(j, msg="freed a TorBox slot held by: " + ", ".join(x[:60] for x in freed))
+    m = dict(_SLOTS)
+    room = int(m.get("slots") or _slots(s)) - int(m.get("active") or 0) + len(freed) if m else 1
+    for j in queued:
+        if room <= 0:
+            break
+        try:
+            t, waiting = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"))
+            if not (t and waiting and t.get("id")):
+                continue
+            tb.start_queued(t["id"])
+        except Exception as e:                    # no slot after all: the rest would be refused too
+            LOG.info("start_queued for %s refused: %s", j.get("title"), e)
+            break
+        room -= 1
+        _upd(j, msg="a TorBox slot was free: started it there")
+    return freed
+
+
 def start_ready() -> list[str]:
     """Films that only wait for a TorBox place fill the MAX_RUNNERS runners for days, so films behind them never got to
     find out that TorBox has their copy ready. This asks for every waiting film at once and lets those through: they

@@ -377,7 +377,7 @@ def resume_unfinished() -> int:
 # Each running film has its own thread. Hundreds of films resumed at start-up, or retried by self-heal, would otherwise
 # each get one at once (most of them only waiting their turn). At most MAX_RUNNERS run; the rest wait here, unstarted,
 # and take the next free runner in the queue's own order. Films you press a button for never wait here.
-MAX_RUNNERS = 16
+MAX_RUNNERS = 32
 _RUNNERS = [0]                                  # threads running _run() now (guarded by _LOCK)
 _PENDING: list[str] = []                        # job ids waiting for a runner
 
@@ -388,7 +388,8 @@ def _pending_key(job_id: str) -> tuple:
     j = _JOBS.get(job_id) or {}
     stage = (0 if j.get("status") in ("scanning", "downloading") else
              1 if j.get("status") == "torbox" and j.get("torbox_id") else 2)
-    return (not j.get("rush"), stage, j.get("origin") == "autopilot", j.get("created", 0), job_id)
+    return (not j.get("rush"), stage, j.get("origin") == "autopilot",
+            bool(j.get("home_hash")), -round(float(j.get("progress") or 0), 2), j.get("created", 0), job_id)
 
 
 def start(job_id: str, now: bool = False) -> bool:
@@ -849,18 +850,65 @@ def free_slots(tb, *, qbit_state: dict[str, dict] | None = None, force: bool = F
     return out
 
 
+def _sync_torbox_jobs(tb) -> list[str]:
+    """Attach live torbox_id / progress to local status='torbox' jobs and promote finished ones to downloading
+    immediately, even when no runner thread is polling them."""
+    try:
+        mylist = tb.mylist() or []
+    except Exception:
+        return []
+    by_id = {str(t.get("id")): t for t in mylist if t.get("id") is not None}
+    by_h = {str(hx).strip().lower(): t for t in mylist
+            for hx in [t.get("hash"), *(t.get("alternative_hashes") or [])] if hx}
+    promoted: list[str] = []
+    to_start: list[str] = []
+    with _LOCK:
+        tb_jobs = [j for j in _JOBS.values() if j.get("status") == "torbox"]
+    for j in tb_jobs:
+        if _stopped(j):
+            continue
+        t = (by_id.get(str(j["torbox_id"])) if j.get("torbox_id") is not None else None)
+        if not t:
+            h_ = str(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash") or "").strip().lower()
+            t = by_h.get(h_) if h_ else None
+        if not t:
+            continue
+        tid = t.get("id")
+        if tid and not j.get("torbox_id"):
+            _upd(j, torbox_id=tid, msg="TorBox started it")
+            _seed_update(j, torbox_id=tid)
+        if TorBox.ready(t):
+            j["files"] = t["files"]
+            _seed_update(j, finished_at=time.time())
+            _upd(j, status="downloading", torbox_id=tid, progress=max(float(j.get("progress") or 0), 0.5),
+                 msg="TorBox finished; downloading to your Plex folder")
+            promoted.append(str(j.get("title") or j["id"]))
+            with _LOCK:
+                if j["id"] not in _ACTIVE_RUN:
+                    to_start.append(j["id"])
+        else:
+            p = round(float(t.get("progress") or 0) * 0.5, 3)
+            st_tb = t.get("download_state")
+            if p != j.get("progress") or st_tb != j.get("torbox_state"):
+                _upd(j, progress=p, torbox_state=st_tb, eta=t.get("eta"), speed=t.get("download_speed"))
+    for jid in to_start:
+        start(jid, now=True)
+    return promoted
+
+
 def control_plane_tick(tb=None, q=None, s=None) -> dict:
     """One pass of the dedicated 30-second Control Plane (independent of runner/copy lanes):
       A. Reconcile TorBox active slots vs live qBittorrent infohashes + trackers.
       B. Reclaim verified private seeds (including orphans), duplicate active infohashes, and verified public torrents.
       C. Nudge oldest queued TorBox items into any free slots until active == limit or first refusal.
-      D. Refresh live torbox_slots telemetry."""
+      D. Sync local 'torbox' jobs with live TorBox progress and promote finished ones to copy immediately."""
     s = s or load()
     if tb is None and not getattr(s, "torbox_key", ""):
-        return {"freed": [], "nudged": [], "telemetry": slots_telemetry()}
+        return {"freed": [], "nudged": [], "promoted": [], "telemetry": slots_telemetry()}
     tb = tb or TorBox(s.torbox_key)
     qbit_state = home.live_qbit_state(s, q) if (q is not None or home.on(s)) else None
     freed = free_slots(tb, qbit_state=qbit_state, force=True)
+    promoted = _sync_torbox_jobs(tb)
     nudged: list[str] = []
     if not hold.on():
         limit = _slots(s)
@@ -919,8 +967,8 @@ def control_plane_tick(tb=None, q=None, s=None) -> dict:
                     room -= 1
                     nudged.append(str(j.get("title") or t["id"]))
                     _upd(j, msg="a TorBox slot was free: started it there")
-    _CONTROL_T["last"] = {"t": time.time(), "freed": freed, "nudged": nudged}
-    return {"freed": freed, "nudged": nudged, "telemetry": slots_telemetry()}
+    _CONTROL_T["last"] = {"t": time.time(), "freed": freed, "nudged": nudged, "promoted": promoted}
+    return {"freed": freed, "nudged": nudged, "promoted": promoted, "telemetry": slots_telemetry()}
 
 
 def _control_loop() -> None:
@@ -1505,8 +1553,7 @@ def _copy_home(j: dict, s) -> None:
     total = sum(f.get("size") or 0 for f in j["files"]) or 1
     if not home.complete(t):
         _claim_room(j, s, float(t.get("amount_left") or total))
-    with _LOCK:
-        _LANES.append(j["id"])
+    _enter_lane(j["id"])
     best, since, told = -1.0, time.time(), None
     busy_cm, last_done = None, None
     try:
@@ -1912,10 +1959,27 @@ def _side_by_side() -> int:
         return min(most, top - 1 if top > 1 and any(gb(i) >= BIG_GB for i in _LANES[:top]) else top)
 
 
+def _lane_key(job_id: str, order: dict[str, int]) -> tuple:
+    """Priority inside _LANES: rushed first, non-stepped-aside before stepped-aside, fast TorBox CDN copies ahead of
+    qBittorrent downloads (to free TorBox slots immediately), then highest progress first so nearly-done films finish."""
+    j = _JOBS.get(job_id) or {}
+    return (not j.get("rush"), int(j.get("_stepped") or 0), bool(j.get("home_hash")),
+            -round(float(j.get("progress") or 0), 2), order.get(job_id, 0))
+
+
+def _enter_lane(job_id: str) -> None:
+    with _LOCK:
+        if job_id not in _LANES:
+            _LANES.append(job_id)
+        order = {jid: idx for idx, jid in enumerate(_LANES)}
+        _LANES.sort(key=lambda jid: _lane_key(jid, order))
+
+
 def _step_aside(j: dict) -> None:
     """A stuck copy goes to the back, so the next film gets its place. It keeps what it has and comes round again."""
     with _LOCK:
         if j["id"] in _LANES and len(_LANES) > 1:
+            j["_stepped"] = int(j.get("_stepped") or 0) + 1
             _LANES.remove(j["id"])
             _LANES.append(j["id"])
 
@@ -1933,8 +1997,7 @@ def _wait_lane(j: dict) -> None:
 
 def _copy(j: dict, s, tb) -> None:
     pc.start()
-    with _LOCK:
-        _LANES.append(j["id"])
+    _enter_lane(j["id"])
     try:
         _copy_files(j, s, tb)
     finally:
@@ -1997,7 +2060,7 @@ def _copy_files(j: dict, s, tb) -> None:
                     with pc.copying():
                         fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
                               should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
-                              connections=8)
+                              connections=12)
                     break
                 except InterruptedError:
                     if _stopped(j):

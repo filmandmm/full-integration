@@ -73,6 +73,14 @@ def test_free_slots_only_stops_our_idle_torrents(q):
 GB = 1e9
 
 
+def _until(cond, secs=10.0):
+    """Wait for a thread to reach the state we check (first SQLite save on a busy drive can take >0.2 s)."""
+    end = time.time() + secs
+    while not cond() and time.time() < end:
+        time.sleep(0.02)
+    return cond()
+
+
 def test_films_that_dont_fit_step_aside_and_start_when_there_is_room(q, monkeypatch):
     room = [30 * GB]
     monkeypatch.setattr(jobs, "_room", lambda s: room[0])
@@ -81,29 +89,32 @@ def test_films_that_dont_fit_step_aside_and_start_when_there_is_room(q, monkeypa
     def go(i, gb, t):
         j = q(i, candidates=[{"size": gb * GB}], created=t)
         threading.Thread(target=lambda: (jobs._take_turn(j), got.append(i)), daemon=True).start()
-        time.sleep(0.2)
-    go("big", 60, 1); go("small", 20, 2); go("also", 15, 3)
+    go("big", 60, 1)
+    assert _until(lambda: "big" in jobs._WAIT)
+    go("small", 20, 2)
+    assert _until(lambda: got == ["small"])
+    go("also", 15, 3)
+    assert _until(lambda: "also" in jobs._WAIT)
     assert got == ["small"]                      # 20 of 30 GB spoken for, so 15 more doesn't fit
     room[0] = 200 * GB
     with jobs._TURN:
         jobs._TURN.notify_all()
-    time.sleep(0.3)
-    assert got == ["small", "big"]
+    assert _until(lambda: got == ["small", "big"])
 
 
 def test_two_copies_at_once_cannot_both_claim_the_same_space(q, monkeypatch):
     monkeypatch.setattr(jobs, "_room", lambda s: 40 * GB)
     got = []
     S = type("S", (), {"min_free_gb": 50})()
-    for i in ("a", "b"):
-        j = q(i)
-        threading.Thread(target=lambda j=j: (jobs._claim_room(j, S, 30 * GB), got.append(j["id"])), daemon=True).start()
-        time.sleep(0.2)
+    ja, jb = q("a"), q("b")
+    threading.Thread(target=lambda: (jobs._claim_room(ja, S, 30 * GB), got.append("a")), daemon=True).start()
+    assert _until(lambda: got == ["a"])
+    threading.Thread(target=lambda: (jobs._claim_room(jb, S, 30 * GB), got.append("b")), daemon=True).start()
+    assert _until(lambda: "b" in jobs._SPACE)
     assert got == ["a"]
     with jobs._TURN:
         jobs._COPYING.discard("a"); jobs._SPACE.pop("a"); jobs._TURN.notify_all()
-    time.sleep(0.2)
-    assert got == ["a", "b"]
+    assert _until(lambda: got == ["a", "b"])
 
 
 def test_upgrade_replaces_the_old_file_only_when_complete(tmp_path):

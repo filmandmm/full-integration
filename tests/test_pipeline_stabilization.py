@@ -440,3 +440,53 @@ def test_legacy_audit_splits_missing_vs_recoverable_and_acks_without_hiding_acti
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ------------------------------------------------------------------ 6. Max-Throughput Fixes
+
+def test_control_plane_syncs_runnerless_torbox_jobs_and_promotes_ready_ones(q, monkeypatch):  # noqa: F811
+    """Even when runners are saturated, control_plane_tick attaches torbox_id/progress to status='torbox' jobs and
+    immediately promotes finished TorBox items to status='downloading' + starts them."""
+    s = AcquireSettings()
+    s.torbox_key = "k"
+    s.torbox_slots = 10
+    monkeypatch.setattr(jobs, "load", lambda: s)
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda jid, now=False: started.append((jid, now)) or True)
+
+    j_dl = q("mars", title="Mars Express", status="torbox", torbox_id=None, torbox_hash="a" * 40, progress=0.0)
+    j_done = q("done1", title="Finished Film", status="torbox", torbox_id=None, torbox_hash="b" * 40, progress=0.0)
+    tb = _FakeTB(active_rows=[
+        {"id": 901, "hash": "a" * 40, "name": "Mars.Express", "active": True, "private": False,
+         "download_finished": False, "progress": 0.80, "download_state": "downloading"},
+        {"id": 902, "hash": "b" * 40, "name": "Finished.Film", "active": True, "private": False,
+         "download_finished": True, "progress": 1.0, "files": [{"id": 1, "name": "f.mkv", "size": 5000}]},
+    ])
+    res = jobs.control_plane_tick(tb=tb, s=s)
+    assert j_dl["torbox_id"] == 901 and j_dl["progress"] == pytest.approx(0.4)
+    assert j_done["status"] == "downloading" and j_done["torbox_id"] == 902 and j_done["files"]
+    assert res["promoted"] == ["Finished Film"]
+    assert started == [("done1", True)]
+
+
+def test_lane_priority_puts_torbox_copies_and_nearly_done_films_first(q, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(jobs, "_LANES", [])
+    q("priv_zero", status="downloading", home_hash="1" * 40, progress=0.0)
+    q("priv_high", status="downloading", home_hash="2" * 40, progress=0.75)
+    q("tb_copy", status="downloading", torbox_id=55, progress=0.5)
+    q("priv_mid", status="downloading", home_hash="3" * 40, progress=0.31)
+    for jid in ("priv_zero", "priv_mid", "priv_high", "tb_copy"):
+        jobs._enter_lane(jid)
+    assert jobs._LANES == ["tb_copy", "priv_high", "priv_mid", "priv_zero"]
+    jobs._step_aside(jobs._JOBS["tb_copy"])
+    assert jobs._LANES[0] == "priv_high" and jobs._LANES[-1] == "tb_copy"
+
+
+def test_tend_restarts_almost_complete_stopped_takeover_seed(pc):  # noqa: F811
+    """Regression: a repay() takeover missing < 5% extras left in stoppedDL (e.g. 99.99% with 1.4 MB left) must be
+    started by home.tend() so it finishes its extra, starts seeding, and frees its TorBox slot."""
+    h = "9" * 40
+    pc.c.t[h] = {"hash": h, "name": "The Night Comes for Us 2018", "state": "stoppedDL",
+                 "progress": 0.99992, "amount_left": 1_426_166, "ratio": 0.0, "seeding_time": 0, "completion_on": 0}
+    home.tend(pc.c, pc.s)
+    assert ("start", h) in pc.c.log

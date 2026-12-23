@@ -1508,6 +1508,7 @@ def _copy_home(j: dict, s) -> None:
     with _LOCK:
         _LANES.append(j["id"])
     best, since, told = -1.0, time.time(), None
+    busy_cm, last_done = None, None
     try:
         while not home.complete(t):
             if _stopped(j):
@@ -1517,10 +1518,22 @@ def _copy_home(j: dict, s) -> None:
                 raise InterruptedError
             go = not _held() and _my_lane(j)
             p = float(t.get("progress") or 0)
-            if go and home.stopped(t):
-                q.start(h)
-                since = time.time()
-            elif not go:
+            done_b = int(t["completed"]) if t.get("completed") is not None else int(p * total)
+            if go:
+                if busy_cm is None:
+                    busy_cm = pc.copying()
+                    busy_cm.__enter__()
+                    last_done = done_b
+                elif last_done is not None and done_b > last_done:
+                    pc.copied(done_b - last_done)
+                    last_done = done_b
+                if home.stopped(t):
+                    q.start(h)
+                    since = time.time()
+            else:
+                if busy_cm is not None:
+                    busy_cm.__exit__(None, None, None)
+                    busy_cm, last_done = None, None
                 since = time.time()
                 if not home.stopped(t):
                     q.stop(h)
@@ -1546,7 +1559,13 @@ def _copy_home(j: dict, s) -> None:
                     _SPACE[j["id"]] = float(t.get("amount_left") or 0)
             SHUTDOWN.wait(2)
             t = q.one(h) or t
+        if busy_cm is not None and last_done is not None:
+            final_b = int(t["completed"]) if t.get("completed") is not None else total
+            if final_b > last_done:
+                pc.copied(final_b - last_done)
     finally:
+        if busy_cm is not None:
+            busy_cm.__exit__(None, None, None)
         with _LOCK:
             if j["id"] in _LANES:
                 _LANES.remove(j["id"])

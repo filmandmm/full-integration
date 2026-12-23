@@ -121,6 +121,7 @@ def wd(monkeypatch, tmp_path):
     for k, f in {"STATE": tmp_path / "s.json", "OFF": tmp_path / "off", "LOG": tmp_path / "w.log"}.items():
         monkeypatch.setattr(m, k, f)
     m.up = {"app": True, "plex": True}
+    monkeypatch.setattr(m, "APP", "http://127.0.0.1:1")        # never touch a live server on 8765 during tests
     monkeypatch.setattr(m, "answers", lambda url, *a, **k: m.up["plex" if url == m.PLEX else "app"])
     monkeypatch.setattr(m, "server_pid", lambda: None)
     monkeypatch.setattr(m, "pids", lambda image: [])

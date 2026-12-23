@@ -745,8 +745,6 @@ def tend(q: Qbit, s) -> None:
     ts, done = q.mine(), 0
     dropped = {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") == "cancelled"} - \
               {j.get("home_hash") for j in list(jobs._JOBS.values()) if j.get("status") != "cancelled"} - {None}
-    ours = {j.get("home_hash") for j in list(jobs._JOBS.values())}
-    checked = {h for h, n in _notes().items() if not n["why"]}
     paused = dict(_kv("home_paused", {}))
     before = set(_kv("home_running", []))
     lost = dict(_kv("home_lost", {}))
@@ -794,7 +792,7 @@ def tend(q: Qbit, s) -> None:
                 paused[h] = str(t.get("name"))       # it was seeding and the app didn't stop it: you did
                 LOG.info("%s was paused in qBittorrent; it stays paused until you start it there", t.get("name"))
                 row(t, "paused")
-            elif h in checked or h in ours:
+            else:   # complete (so every piece hash-checked) and in the app's category: it seeds, record or not
                 if _recover(h, now):
                     q.start(h)
                     row(t, "resuming")

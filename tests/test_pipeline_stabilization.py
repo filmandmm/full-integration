@@ -611,3 +611,67 @@ def test_torbox_stall_guard_persists_stall_since_and_swaps_dead_zero_percent_at_
     jobs._torbox(j, s, TB())
     assert (501, "stop_seeding") in stopped
     assert j["torbox_id"] == 502 and j["status"] == "downloading"
+
+
+def _lost_files_tb(calls, then=None):
+    """TorBox reporting torrent 601 finished but with no files in storage ("stalled (no seeds)"); 602 is ready."""
+    class TB:
+        def mylist(self):
+            return []
+
+        def info(self, tid):
+            if tid == 601:
+                calls.append("info601")
+                if then and len(calls) > 1:
+                    raise then
+                return {"id": 601, "hash": "6" * 40, "progress": 1, "download_speed": 0,
+                        "download_state": "stalled (no seeds)", "download_finished": True,
+                        "download_present": False, "files": []}
+            return {"id": 602, "hash": "7" * 40, "progress": 1.0, "download_finished": True,
+                    "download_present": True, "files": [{"id": 1, "name": "f.mkv", "size": 5000}]}
+
+        def control(self, tid, op):
+            calls.append((tid, op))
+
+        def add(self, **kw):
+            return {"torrent_id": 602, "hash": "7" * 40}
+    return TB()
+
+
+def test_torbox_finished_without_files_swaps_after_grace_without_nudging(q, monkeypatch):  # noqa: F811
+    """TorBox said finished but never stored the files: after LOST_FILES_MIN it is swapped to the next release
+    instead of waiting stall_hours, and the pointless reannounce/resume is skipped."""
+    monkeypatch.setattr(jobs, "_upd", lambda job, **k: job.update(k))
+    c1 = {"title": "Lost.Release", "hash": "6" * 40, "magnet": "magnet:?xt=urn:btih:" + "6" * 40}
+    c2 = {"title": "Good.Release", "hash": "7" * 40, "magnet": "magnet:?xt=urn:btih:" + "7" * 40}
+    j = q("lf1", status="torbox", torbox_id=601, torbox_hash="6" * 40, chosen=c1, candidates=[c1, c2],
+          stall_since=time.time() - (jobs.LOST_FILES_MIN + 5) * 60)
+    calls = []
+    s = AcquireSettings()
+    s.stall_hours = 6.0
+    s.wait_hours = 24.0
+    jobs._torbox(j, s, _lost_files_tb(calls))
+    assert (601, "stop_seeding") in calls
+    assert not any(isinstance(c, tuple) and c[1] in ("reannounce", "resume") for c in calls)
+    assert "6" * 40 in j["stalled"]
+    assert j["torbox_id"] == 602 and j["status"] == "downloading"
+
+
+def test_torbox_finished_without_files_waits_out_grace_and_says_why(q, monkeypatch):  # noqa: F811
+    """Inside the grace period it is neither nudged nor swapped, and the queue says what TorBox is doing."""
+    monkeypatch.setattr(jobs, "_upd", lambda job, **k: job.update(k))
+    monkeypatch.setattr(jobs, "SHUTDOWN", SimpleNamespace(wait=lambda *_: False, is_set=lambda: False))
+    c1 = {"title": "Lost.Release", "hash": "6" * 40, "magnet": "magnet:?xt=urn:btih:" + "6" * 40}
+    j = q("lf2", status="torbox", torbox_id=601, torbox_hash="6" * 40, chosen=c1, candidates=[c1],
+          stall_since=time.time() - 12 * 60)
+
+    class Done(Exception):
+        pass
+    calls = []
+    s = AcquireSettings()
+    s.stall_hours = 6.0
+    s.wait_hours = 24.0
+    with pytest.raises(Done):
+        jobs._torbox(j, s, _lost_files_tb(calls, then=Done()))
+    assert calls == ["info601", "info601"]          # polled again, nothing stopped or nudged
+    assert j["msg"] == jobs.LOST_FILES_MSG and j["status"] == "torbox"

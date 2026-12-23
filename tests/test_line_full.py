@@ -110,3 +110,58 @@ def test_autopilot_daytime_number_reaches_the_copy_lanes_and_caps_at_ten(monkeyp
     assert S["max_active"] == 6 and pc.DAY == {"most": 6}
     S = A.update_settings({"max_active": 50, "night_max_active": 0})["settings"]
     assert S["max_active"] == 10 and S["night_max_active"] == 1
+
+
+def test_qbittorrent_downloads_report_busy_and_bytes_so_lanes_climb_back_up(q, monkeypatch, tmp_path):  # noqa: F811
+    """Regression: _copy_home previously never called pc.copying()/pc.copied(), so after a single disk spike dropped
+    lanes to 1, qBittorrent downloads stayed pinned at 1 lane forever."""
+    from cinema.acquire import home
+    _fresh(monkeypatch, lanes=1, busy=0, t=1000 - pc.EVERY)
+    monkeypatch.setattr(pc, "start", lambda: None)
+    monkeypatch.setattr(jobs.watching, "holding", lambda now=None: "")
+    monkeypatch.setattr(jobs, "_LANES", [])
+    monkeypatch.setattr(jobs, "_claim_room", lambda *a: None)
+    monkeypatch.setattr(jobs, "_saved", lambda j, *a: jobs._upd(j, status="scanning"))
+    monkeypatch.setattr(jobs.SHUTDOWN, "wait", lambda s: False)
+
+    h = "a" * 40
+    film = tmp_path / "seed" / "Film.mkv"
+    film.parent.mkdir()
+    film.write_bytes(b"x" * 6000)
+    steps = [
+        {"hash": h, "state": "pausedDL", "progress": 0.0, "completed": 0, "amount_left": 6000, "dlspeed": 0, "eta": 10},
+        {"hash": h, "state": "downloading", "progress": 0.5, "completed": 3000, "amount_left": 3000, "dlspeed": 3000, "eta": 1},
+        {"hash": h, "state": "stalledUP", "progress": 1.0, "completed": 6000, "amount_left": 0, "dlspeed": 0, "eta": 0},
+    ]
+    busy_seen = []
+
+    class FakeQ:
+        def __init__(self):
+            self.i = 0
+
+        def one(self, _h):
+            r = steps[min(self.i, len(steps) - 1)]
+            if self.i > 0:
+                busy_seen.append(pc._S["busy"])
+            self.i += 1
+            return dict(r)
+
+        def start(self, _h):
+            pass
+
+        def stop(self, _h):
+            pass
+
+    fq = FakeQ()
+    monkeypatch.setattr(home, "client", lambda s=None: fq)
+    monkeypatch.setattr(home, "paths", lambda _q, _h: [film])
+    S = type("S", (), {"movies_dir": str(tmp_path / "Movies"), "download_subtitles": False, "stall_hours": 3})()
+    j = q("H", title="Film", year=1990, status="downloading", home_hash=h,
+          files=[{"name": "Film.mkv", "size": 6000}], chosen={"title": "Film.1990"})
+    jobs._copy_home(j, S)
+    assert busy_seen and all(b == 1 for b in busy_seen)       # busy lane reported while downloading
+    assert pc._S["busy"] == 0                                 # released cleanly on finish
+    assert pc._S["bytes"] == 6000                             # bytes credited so load.step() can climb 1 -> 2+
+    # Confirm load.step() climbs back from 1 -> 2 when calm with a busy home download
+    pc._S["busy"] = 1
+    assert _run(1000, 1000 + pc.CALM + 1, 10) == 2

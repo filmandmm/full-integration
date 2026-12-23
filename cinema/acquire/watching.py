@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from ..config import PATHS
+from ..config import PATHS, SHUTDOWN, register_thread
 from . import store
 from .plex import Plex
 from .settings import load
@@ -53,9 +53,10 @@ def check(sessions: list[dict] | None = None, now: float | None = None) -> None:
 
 
 def _loop() -> None:
-    while True:
+    while not SHUTDOWN.is_set():
         _check_logged()
-        time.sleep(EVERY)
+        if SHUTDOWN.wait(EVERY):
+            break
 
 
 def _check_logged() -> None:
@@ -72,10 +73,11 @@ def _check_logged() -> None:
 def start() -> None:
     """The first look happens before any copy starts."""
     with _LOCK:
-        if _S["thread"]:
+        t = _S.get("thread")
+        if t is not None and t.is_alive():
             return
         _check_logged()
-        _S["thread"] = threading.Thread(target=_loop, name="plex-watching", daemon=True)
+        _S["thread"] = register_thread(threading.Thread(target=_loop, name="plex-watching", daemon=True))
         _S["thread"].start()
 
 

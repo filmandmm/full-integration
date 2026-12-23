@@ -613,3 +613,18 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .dnav .pill.owned, .section .pill.owned, .hero .pill.owned { color: inherit; background: transparent; border: 1px solid var(--line, rgba(127,127,127,.4)); padding: 6px 12px; }
 .dnav .pill.owned.on, .section .pill.owned.on, .hero .pill.owned.on { background: var(--good, #6c6); color: #111; border-color: transparent; }
 .plexbtn.plexplay { border-color: var(--good); color: var(--good); }
+
+/* Pipeline stabilization: live TorBox 10-slot telemetry and legacy seeding audit */
+.tb-slots { margin: 10px 0; display: flex; flex-direction: column; gap: 8px; }
+.tb-slots-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.slot-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.slot-pill { display: inline-flex; align-items: center; gap: 5px; font: 500 12px var(--body); padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel-2); color: var(--fg); }
+.slot-pill b { font: 700 11px var(--mono); opacity: .75; }
+.slot-pill em { font: 600 11px var(--mono); font-style: normal; opacity: .85; }
+.slot-pill[data-cls="free"] { opacity: .55; border-style: dashed; }
+.slot-pill[data-cls="downloading"] { border-color: var(--accent); }
+.slot-pill[data-cls="public_finishing"], .slot-pill[data-cls="verified_reclaimable"] { border-color: var(--good); }
+.slot-pill[data-cls="legacy_private_seed"] { border-color: var(--cool); }
+.slot-pill[data-cls="duplicate"] { border-color: var(--bad); color: var(--bad); }
+.audit-box { margin: 10px 0; }
+.audit-actions { margin-top: 8px; gap: 8px; flex-wrap: wrap; }

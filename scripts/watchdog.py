@@ -119,6 +119,26 @@ def kill(pid: int) -> None:
     run("taskkill", "/F", "/PID", str(pid))
 
 
+def stop_app(pid: int) -> None:
+    """Try localhost graceful shutdown first (up to 5 s); only fall back to taskkill /F if hung."""
+    headers = {"Content-Type": "application/json", "Origin": APP}
+    tok = os.environ.get("CINEMA_TOKEN")
+    if tok:
+        headers["X-Cinema-Token"] = tok
+    try:
+        req = urllib.request.Request(APP + "/api/shutdown", data=b"{}", headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=3):
+            pass
+        end = time.time() + 5.0
+        while time.time() < end:
+            if not answers(APP + "/api/status", timeout=1, tries=1):
+                return
+            time.sleep(0.25)
+    except Exception:
+        pass
+    kill(pid)
+
+
 def wait_up(url: str, seconds: int) -> bool:
     end = time.time() + seconds
     while time.time() < end:
@@ -151,7 +171,7 @@ def check_app(st: dict, act: bool) -> None:
         if autopilot_stale(time.time()) and (pid := server_pid()):
             log("app: the server answers but its download loop has stopped; restarting it")
             if act:
-                kill(pid)
+                stop_app(pid)
                 start_app()
                 log("app: " + ("back up" if wait_up(APP + "/api/status", 60) else "not answering yet"))
         return
@@ -163,7 +183,7 @@ def check_app(st: dict, act: bool) -> None:
     if not act:
         return
     if pid:
-        kill(pid)
+        stop_app(pid)
     start_app()
     if wait_up(APP + "/api/status", 60):
         st["app_bad"] = 0

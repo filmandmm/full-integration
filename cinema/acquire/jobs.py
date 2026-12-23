@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -18,7 +19,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from ..config import PATHS
+from ..config import PATHS, SHUTDOWN, register_thread
 from . import load as pc
 from . import hold, home, release, sources, store, watching
 from .http import HTTPError, fetch, request
@@ -122,6 +123,8 @@ def _upd(j: dict, **kw) -> None:
             del j["log"][:-40]
         if j.get("id"):               # a status change or log line is forced to disk; a bare progress tick isn't
             _save_one(j, durable=j.get("status") != before or "msg" in kw)
+    if j.get("status") != before:
+        wake_control_plane()
     try:                              # live updates to open browsers, and a phone alert on asking / done / failed
         from . import notify
         notify.job_event(j, before)
@@ -129,11 +132,43 @@ def _upd(j: dict, **kw) -> None:
         LOG.debug("job event for %s not sent: %s", j.get("id"), e)
 
 
+_STALE_QUEUE_RE = re.compile(r"^queued here: \d+ downloads run at a time$", re.I)
+
+
+def _live_msg(j: dict, s=None) -> str:
+    """Compute a fresh status message at API/render time instead of displaying stale frozen concurrency strings."""
+    last = (j.get("log") or [""])[-1]
+    raw = last[9:] if len(last) > 9 and last[2:3] == ":" and last[5:6] == ":" and last[8:9] == " " else (j.get("msg") or "")
+    if _STALE_QUEUE_RE.match(raw.strip()):
+        st = j.get("status")
+        if st in ("queued", "adding"):
+            return f"queued here: {_slots(s or load())} TorBox downloads run at a time"
+        if st == "torbox":
+            return "waiting in TorBox's queue for a free download slot" if not j.get("torbox_id") else "TorBox is downloading"
+        if st == "downloading":
+            return "downloading to your PC" if j.get("home_hash") else "copying to your PC"
+        if st == "scanning":
+            return "Plex is scanning the folder"
+        if st == "done":
+            return "done: it's in Plex"
+    return raw
+
+
 def list_jobs() -> list[dict]:
+    s = load()
     with _LOCK:
         _load()
-        return sorted(({**{k: v for k, v in j.items() if k not in ("candidates", "small", "trace")}, "where": where(j)} for j in _JOBS.values()),
-                      key=lambda j: j.get("created", 0), reverse=True)
+        out = []
+        for j in _JOBS.values():
+            d = {k: v for k, v in j.items() if k not in ("candidates", "small", "trace")}
+            d["where"] = where(j)
+            d["lane"] = "private" if (j.get("home_hash") or home.owns(j.get("chosen") or {}, s)) else "public"
+            live = _live_msg(j, s)
+            d["live_msg"] = live
+            if _STALE_QUEUE_RE.match(str(d.get("msg") or "").strip()):
+                d["msg"] = live
+            out.append(d)
+        return sorted(out, key=lambda j: j.get("created", 0), reverse=True)
 
 
 def get(job_id: str) -> dict | None:
@@ -561,7 +596,16 @@ def _end_turn(j: dict) -> None:
 
 
 _SLOTS: dict = {}            # what TorBox's active torrents were at the last look (free_slots), shared by every waiting film
+_SLOTS_TELEMETRY: dict = {}  # live per-slot breakdown populated by free_slots / control_plane_tick
 SLOTS_LOOK = 60              # waiting films share one look at TorBox's list this often, not one each every 30 seconds
+CONTROL_EVERY = 30           # dedicated 30-second control plane loop (never starved by copy workers)
+_CONTROL_WAKE = threading.Event()
+_CONTROL_T: dict = {"thread": None, "last": None}
+
+
+def wake_control_plane() -> None:
+    """Wake the 30-second control plane immediately on job state or seed verification changes."""
+    _CONTROL_WAKE.set()
 
 
 def slots_why(now: float | None = None) -> str:
@@ -580,12 +624,57 @@ def slots_why(now: float | None = None) -> str:
     return why
 
 
-def free_slots(tb) -> list[str]:
-    """TorBox runs as many torrents at a time as the plan has slots (3 on Essential, 10 on Pro), and its queue only
-    moves when one ends. Called when a film is waiting there:
-    stop torrents that hold a place for nothing. Nothing is deleted. Only touches torrents this app added:
-      * unfinished ones no running job wants any more (stalled and swapped out, cancelled, or the film is done)
-      * finished ones seeding to nobody, whose film is already on the PC or was cancelled."""
+def slots_telemetry(now: float | None = None) -> dict:
+    """Live TorBox slot telemetry for /api/plex/status and the UI (never returns an empty string)."""
+    s = load()
+    limit = _slots(s)
+    snap = dict(_SLOTS_TELEMETRY)
+    return {
+        "active_count": int(snap.get("active_count", 0)),
+        "limit": int(snap.get("limit") or limit),
+        "queued_count": int(snap.get("queued_count", 0)),
+        "freed_last": int(snap.get("freed_last", 0)),
+        "updated": snap.get("updated"),
+        "why": slots_why(now),
+        "slots": list(snap.get("slots") or []),
+    }
+
+
+def _public_on_disk(t: dict, s, sizes_cache: dict[str, set[int]]) -> bool:
+    """True when a finished public torrent's main video file already exists on the configured movies drive."""
+    root = getattr(s, "movies_dir", "") or ""
+    if not root or not os.path.isdir(root):
+        return False
+    files = t.get("files") or []
+    vids = [f for f in files if str(f.get("name") or "").lower().endswith(release.VIDEO_EXT) and (f.get("size") or 0) > 0]
+    if not vids:
+        return False
+    want_size = int(max(vids, key=lambda f: f.get("size") or 0)["size"])
+    if root not in sizes_cache:
+        found: set[int] = set()
+        try:
+            for folder, _, names in os.walk(root):
+                for fn in names:
+                    if fn.lower().endswith(release.VIDEO_EXT) and ".upgrade" not in fn:
+                        try:
+                            found.add(os.path.getsize(os.path.join(folder, fn)))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        sizes_cache[root] = found
+    return want_size in sizes_cache[root]
+
+
+def free_slots(tb, *, qbit_state: dict[str, dict] | None = None, force: bool = False) -> list[str]:
+    """Reconcile TorBox's active slots against local qBittorrent by normalized lowercase infohash (including orphans
+    and duplicate active entries) and stop torrents that no longer need a slot.
+
+    Private Tracker Safety Law (non-negotiable): NEVER stop a private torrent unless:
+      (a) local qBittorrent confirms that exact lowercase infohash at progress >= 0.9999, seeding state
+          (uploading/stalledUP/forcedUP), AND tracker status "working", OR
+      (b) its PRIVATE_SEED_HOURS / PRIVATE_MIN_RATIO obligation is already satisfied."""
+    s = load()
     with _LOCK:
         js = [dict(j) for j in _JOBS.values()]
     live_ids, live_h, old_ids, old_h = set(), set(), set(), set()
@@ -599,38 +688,267 @@ def free_slots(tb) -> list[str]:
         old_ids.update(j.get("stalled_ids") or [])
         old_h.update(str(x).lower() for x in j.get("stalled") or [] if x)
     now = time.time()
-    if _SLOTS and now - _SLOTS["t"] < SLOTS_LOOK and not _SLOTS["freed"]:
+    if not force and _SLOTS and now - _SLOTS["t"] < SLOTS_LOOK and not _SLOTS["freed"]:
         return []                                     # another waiting film just looked, and nothing could go
-    out = []
+    mylist = tb.mylist() or []
+    queued_list: list[dict] = []
+    if hasattr(tb, "queued"):
+        try:
+            queued_list = tb.queued() or []
+        except Exception:
+            queued_list = []
+    active_list = [t for t in mylist if t.get("active")]
+
+    # Identify exact duplicate active TorBox infohashes (keep 1 survivor, stop duplicates immediately)
+    by_hash: dict[str, list[dict]] = {}
+    for t in active_list:
+        h0 = str(t.get("hash") or "").strip().lower()
+        if h0:
+            by_hash.setdefault(h0, []).append(t)
+    dup_ids: set = set()
+    for h0, grp in by_hash.items():
+        if len(grp) > 1:
+            ranked = sorted(grp, key=lambda x: (
+                x.get("id") not in live_ids,
+                not bool(x.get("download_finished")),
+                -float(x.get("progress") or 0.0),
+                str(x.get("id") or ""),
+            ))
+            for extra in ranked[1:]:
+                dup_ids.add(extra.get("id"))
+
+    out: list[str] = []
+    slot_rows: list[dict] = []
     n = dict.fromkeys(("active", "downloading", "copying", "busy", "owed", "foreign"), 0)
     owed, seen = _owed_seeding(js), _torbox_seen()
-    for t in tb.mylist():
-        h = {str(x).lower() for x in [t.get("hash"), *(t.get("alternative_hashes") or [])] if x}
-        if not t.get("active"):
-            continue
-        n["active"] += 1
-        if not t.get("download_finished"):
-            n["downloading"] += 1
-        if t.get("id") in live_ids or h & live_h:
-            n["copying"] += bool(t.get("download_finished"))
-            continue
-        if t.get("id") not in old_ids and not h & old_h:
-            n["foreign"] += bool(t.get("download_finished"))
-            continue                                  # not ours: leave it alone
-        if t.get("download_finished") and (t.get("peers") or t.get("upload_speed")):
-            n["busy"] += 1
-            continue                                  # someone is downloading from it
-        if t.get("download_finished") and _still_owed(t, h, owed, seen):
-            n["owed"] += 1
-            continue                                  # private tracker: stopping now would be a hit-and-run
+    sizes_cache: dict[str, set[int]] = {}
+    min_ratio = float(getattr(s, "private_min_ratio", 1.0))
+
+    def qbit_check(hs: set[str]) -> tuple[bool, bool]:
+        if qbit_state is not None:
+            for hx in hs:
+                ent = qbit_state.get(hx)
+                if ent is not None:
+                    ok = (float(ent.get("progress") or 0.0) >= 0.9999
+                          and str(ent.get("state") or "") in home.SEEDING_STATES
+                          and bool(ent.get("working")))
+                    return True, ok
+            return False, False
+        ok = any(home.verified(hx) for hx in hs)
+        return ok, ok
+
+    def _stop(t: dict, reason: str) -> bool:
         try:
             tb.control(t["id"], "stop_seeding")
             out.append(str(t.get("name")))
+            LOG.info("freed TorBox slot %s (%s)", (str(t.get("hash") or "")[:12] or t.get("id")), reason)
+            return True
         except Exception as e:
             LOG.warning("free_slots: couldn't stop torrent %s on TorBox: %s", t.get("id"), e)
+            return False
+
+    for t in active_list:
+        tid = t.get("id")
+        h0 = str(t.get("hash") or "").strip().lower()
+        hs = {str(x).strip().lower() for x in [t.get("hash"), *(t.get("alternative_hashes") or [])] if x}
+        n["active"] += 1
+        owed_row = owed.get("id:" + str(tid)) or next((owed["h:" + hx] for hx in hs if "h:" + hx in owed), None)
+        is_private = bool(t.get("private")) or bool(owed_row)
+        matched_qbit, qbit_working = qbit_check(hs)
+        prog = round(float(t.get("progress") if t.get("progress") is not None else (1.0 if t.get("download_finished") else 0.0)), 4)
+        rec = {"id": tid, "infohash": h0, "title": str(t.get("name") or ""), "is_private": is_private,
+               "classification": "downloading", "progress": prog, "matched_in_qbit": matched_qbit,
+               "qbit_working": qbit_working, "active": True}
+
+        # 1. Duplicate active TorBox entry for the exact same infohash (survivor keeps its safety rule)
+        if tid in dup_ids:
+            rec["classification"] = "duplicate"
+            if _stop(t, f"duplicate active torrent: {t.get('name')}"):
+                rec["active"] = False
+            slot_rows.append(rec)
+            continue
+
+        # 2. Still downloading on TorBox
+        if not t.get("download_finished"):
+            n["downloading"] += 1
+            if tid in old_ids or hs & old_h:
+                rec["classification"] = "verified_reclaimable"
+                if _stop(t, "unfinished torrent no longer wanted"):
+                    rec["active"] = False
+            else:
+                rec["classification"] = "downloading"
+            slot_rows.append(rec)
+            continue
+
+        # 3. Finished on TorBox: actively copying to this PC
+        if tid in live_ids or hs & live_h:
+            n["copying"] += 1
+            rec["classification"] = "legacy_private_seed" if is_private else "public_finishing"
+            slot_rows.append(rec)
+            continue
+
+        # 4. Finished private torrent (matched OR orphan with no local job row)
+        if is_private:
+            if qbit_working:
+                rec["classification"] = "verified_reclaimable"
+                if _stop(t, "verified seeding in qBittorrent"):
+                    rec["active"] = False
+            elif owed_row and not (t.get("peers") or t.get("upload_speed")) and not seed_protected(
+                    owed_row, t, now, min_ratio, float(seen.get(owed_row.get("key"), 0.0))):
+                rec["classification"] = "verified_reclaimable"
+                if _stop(t, "private seeding obligation satisfied"):
+                    rec["active"] = False
+            elif not owed_row and float(t.get("ratio") or 0.0) >= min_ratio and not (t.get("peers") or t.get("upload_speed")):
+                rec["classification"] = "verified_reclaimable"
+                if _stop(t, f"ratio {float(t.get('ratio') or 0.0):.2f} met"):
+                    rec["active"] = False
+            else:
+                n["owed"] += 1
+                rec["classification"] = "legacy_private_seed"
+            slot_rows.append(rec)
+            continue
+
+        # 5. Finished public torrent (matched OR orphan verified on disk)
+        if tid in old_ids or hs & old_h:
+            if t.get("peers") or t.get("upload_speed"):
+                n["busy"] += 1
+                rec["classification"] = "public_finishing"
+            else:
+                rec["classification"] = "verified_reclaimable"
+                if _stop(t, "finished public torrent"):
+                    rec["active"] = False
+        elif _public_on_disk(t, s, sizes_cache):
+            rec["classification"] = "verified_reclaimable"
+            if _stop(t, "finished public torrent verified on disk"):
+                rec["active"] = False
+        else:
+            n["foreign"] += 1
+            rec["classification"] = "public_finishing"
+        slot_rows.append(rec)
+
+    for qt in queued_list:
+        qh = str(qt.get("hash") or "").strip().lower()
+        slot_rows.append({
+            "id": qt.get("id"), "infohash": qh, "title": str(qt.get("name") or ""),
+            "is_private": bool(qt.get("private")), "classification": "queued", "progress": 0.0,
+            "matched_in_qbit": bool(qbit_state and qh in qbit_state), "qbit_working": False, "active": False,
+        })
+
+    limit = _slots(s)
     _SLOTS.clear()
-    _SLOTS.update(n, t=now, freed=len(out), slots=_slots(load()))
+    _SLOTS.update(n, t=now, freed=len(out), slots=limit)
+    _SLOTS_TELEMETRY.clear()
+    _SLOTS_TELEMETRY.update(
+        active_count=sum(1 for r in slot_rows if r["active"]),
+        limit=limit,
+        queued_count=len(queued_list),
+        freed_last=len(out),
+        updated=now,
+        slots=slot_rows,
+    )
     return out
+
+
+def control_plane_tick(tb=None, q=None, s=None) -> dict:
+    """One pass of the dedicated 30-second Control Plane (independent of runner/copy lanes):
+      A. Reconcile TorBox active slots vs live qBittorrent infohashes + trackers.
+      B. Reclaim verified private seeds (including orphans), duplicate active infohashes, and verified public torrents.
+      C. Nudge oldest queued TorBox items into any free slots until active == limit or first refusal.
+      D. Refresh live torbox_slots telemetry."""
+    s = s or load()
+    if tb is None and not getattr(s, "torbox_key", ""):
+        return {"freed": [], "nudged": [], "telemetry": slots_telemetry()}
+    tb = tb or TorBox(s.torbox_key)
+    qbit_state = home.live_qbit_state(s, q) if (q is not None or home.on(s)) else None
+    freed = free_slots(tb, qbit_state=qbit_state, force=True)
+    nudged: list[str] = []
+    if not hold.on():
+        limit = _slots(s)
+        active_now = int(_SLOTS_TELEMETRY.get("active_count", 0))
+        room = max(0, limit - active_now)
+        if room > 0:
+            with _LOCK:
+                queued_jobs = sorted((j for j in _JOBS.values() if j.get("status") == "torbox" and not j.get("torbox_id")),
+                                     key=lambda j: _pending_key(j["id"]))
+            if freed and queued_jobs:
+                for j in queued_jobs:
+                    _upd(j, msg="freed a TorBox slot held by: " + ", ".join(x[:60] for x in freed))
+            # Build ordered list of queued TorBox entries: oldest queued on TorBox first, matched with local jobs
+            tb_queued: list[dict] = []
+            if hasattr(tb, "queued"):
+                try:
+                    tb_queued = sorted(tb.queued() or [], key=lambda x: (str(x.get("created_at") or ""), int(x.get("id") or 0)))
+                except Exception:
+                    tb_queued = []
+            started_qids: set = set()
+            by_hash = {str(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash") or "").lower(): j for j in queued_jobs}
+            by_qid = {j.get("torbox_queued"): j for j in queued_jobs if j.get("torbox_queued")}
+            refused = False
+            for qt in tb_queued:
+                if room <= 0:
+                    break
+                qid = qt.get("id")
+                if not qid or qid in started_qids:
+                    continue
+                try:
+                    tb.start_queued(qid)
+                except Exception as e:
+                    LOG.debug("control_plane: start_queued %s refused: %s", qid, e)
+                    refused = True
+                    break
+                started_qids.add(qid)
+                room -= 1
+                name = str(qt.get("name") or qid)
+                nudged.append(name)
+                j = by_qid.get(qid) or by_hash.get(str(qt.get("hash") or "").lower())
+                if j:
+                    _upd(j, msg="a TorBox slot was free: started it there")
+            if not refused and room > 0 and not tb_queued:
+                for j in queued_jobs:
+                    if room <= 0:
+                        break
+                    try:
+                        t, waiting = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"))
+                        if not (t and waiting and t.get("id")) or t["id"] in started_qids:
+                            continue
+                        tb.start_queued(t["id"])
+                    except Exception as e:
+                        LOG.debug("control_plane: start_queued for %s refused: %s", j.get("title"), e)
+                        break
+                    started_qids.add(t["id"])
+                    room -= 1
+                    nudged.append(str(j.get("title") or t["id"]))
+                    _upd(j, msg="a TorBox slot was free: started it there")
+    _CONTROL_T["last"] = {"t": time.time(), "freed": freed, "nudged": nudged}
+    return {"freed": freed, "nudged": nudged, "telemetry": slots_telemetry()}
+
+
+def _control_loop() -> None:
+    while not SHUTDOWN.is_set():
+        _CONTROL_WAKE.clear()
+        try:
+            control_plane_tick()
+        except Exception as e:
+            LOG.warning("control plane tick failed: %s", e)
+        # Wait up to CONTROL_EVERY seconds, waking immediately on job change or graceful shutdown
+        deadline = time.time() + CONTROL_EVERY
+        while not SHUTDOWN.is_set() and not _CONTROL_WAKE.is_set():
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            if SHUTDOWN.wait(min(left, 0.5)):
+                return
+
+
+def start_control_plane() -> None:
+    """Start the dedicated 30-second TorBox/qBittorrent Control Plane thread."""
+    with _LOCK:
+        t = _CONTROL_T.get("thread")
+        if t is not None and t.is_alive():
+            return
+        t = register_thread(threading.Thread(target=_control_loop, name="control-plane", daemon=True))
+        _CONTROL_T["thread"] = t
+        t.start()
 
 
 def _superseded(job_id: str, token: str | None = None) -> bool:
@@ -640,7 +958,7 @@ def _superseded(job_id: str, token: str | None = None) -> bool:
 
 
 def _stopped(j: dict, token: str | None = None) -> bool:
-    return j["id"] in _STOP or j["id"] in _PAUSE or _superseded(j["id"], token)
+    return j["id"] in _STOP or j["id"] in _PAUSE or _superseded(j["id"], token) or SHUTDOWN.is_set()
 
 
 def remaining_bytes(j: dict) -> float | None:
@@ -701,7 +1019,7 @@ def _run(job_id: str) -> None:
                 _pipeline(j)
             except InterruptedError:
                 current = not _superseded(job_id, token)
-                if current and j["id"] not in _PAUSE:
+                if current and j["id"] not in _PAUSE and not SHUTDOWN.is_set():
                     _upd(j, status="cancelled")
             except Exception as e:
                 if "ITEM_NOT_FOUND" in str(e) and j.get("torbox_id") and j.get("regrabs", 0) < 2:
@@ -724,8 +1042,8 @@ def _run(job_id: str) -> None:
                 return
             end = time.time() + wait
             while time.time() < end and not _stopped(j, token):
-                time.sleep(1)
-            if _superseded(job_id, token):
+                SHUTDOWN.wait(min(1.0, max(0.0, end - time.time())))
+            if _superseded(job_id, token) or SHUTDOWN.is_set():
                 return
     finally:
         _TLS.token = None
@@ -850,7 +1168,7 @@ def _sleep_unless_stopped(j: dict, secs: float) -> None:
     while time.time() < end:
         if _stopped(j):
             raise InterruptedError
-        time.sleep(min(1.0, max(0.0, end - time.time())))
+        SHUTDOWN.wait(min(1.0, max(0.0, end - time.time())))
 
 
 def _video_in(folder: Path) -> Path | None:
@@ -997,6 +1315,45 @@ def _ready_now(j: dict, finished: set[str], s) -> bool:
     tried = [cur, *j.get("switched", [])]
     best = release.easier([c for c in ok if not any(_same_release(c, x) for x in tried)], cur)
     return bool(best and best.get("cached"))
+
+
+def free_slots_now() -> list[str]:
+    """free_slots and the nudge that starts a film in TorBox's queue both run from that film's wait loop, but only a
+    film holding one of the MAX_RUNNERS runners gets there. Films waiting their turn to download to the PC can fill
+    every runner, so after a restart no queued film looked: finished private films held TorBox's slots even once this
+    PC seeded them, and freed slots stayed empty. Self-heal calls this every pass while a film waits in TorBox's
+    queue: free what can be freed (free_slots keeps every rule: only our torrents, never one still owed seeding unless
+    this PC seeds it, confirmed), then nudge the oldest waiting films into the free slots. Returns what was freed."""
+    if hold.on():
+        return []
+    s = load()
+    with _LOCK:
+        queued = sorted((j for j in _JOBS.values() if j.get("status") == "torbox" and not j.get("torbox_id")),
+                        key=lambda j: _pending_key(j["id"]))
+    if not queued or not s.torbox_key:
+        return []
+    tb = TorBox(s.torbox_key)
+    freed = free_slots(tb)
+    if freed:
+        LOG.info("freed a TorBox slot held by: %s", ", ".join(x[:60] for x in freed))
+        for j in queued:
+            _upd(j, msg="freed a TorBox slot held by: " + ", ".join(x[:60] for x in freed))
+    m = dict(_SLOTS)
+    room = int(m.get("slots") or _slots(s)) - int(m.get("active") or 0) + len(freed) if m else 1
+    for j in queued:
+        if room <= 0:
+            break
+        try:
+            t, waiting = tb.find(j.get("torbox_hash") or (j.get("chosen") or {}).get("hash"))
+            if not (t and waiting and t.get("id")):
+                continue
+            tb.start_queued(t["id"])
+        except Exception as e:                    # no slot after all: the rest would be refused too
+            LOG.info("start_queued for %s refused: %s", j.get("title"), e)
+            break
+        room -= 1
+        _upd(j, msg="a TorBox slot was free: started it there")
+    return freed
 
 
 def start_ready() -> list[str]:
@@ -1187,7 +1544,7 @@ def _copy_home(j: dict, s) -> None:
             with _TURN:
                 if j["id"] in _SPACE:
                     _SPACE[j["id"]] = float(t.get("amount_left") or 0)
-            time.sleep(2)
+            SHUTDOWN.wait(2)
             t = q.one(h) or t
     finally:
         with _LOCK:
@@ -1264,7 +1621,9 @@ def _torbox(j: dict, s, tb) -> None:
                 except HTTPError as e:
                     if e.code in (401, 403):
                         _upd(j, msg="TorBox rejected the API key. Put a fresh key in .env (TORBOX_API_KEY); it resumes on its own")
-                        time.sleep(60)
+                        SHUTDOWN.wait(60)
+                        if _stopped(j):
+                            raise InterruptedError
                         try:
                             for line in (PATHS.root / ".env").read_text(encoding="utf-8").splitlines():
                                 if line.strip().startswith("TORBOX_API_KEY="):
@@ -1281,7 +1640,7 @@ def _torbox(j: dict, s, tb) -> None:
                         if not t and not h_:   # old jobs and private torrents with no known hash: match the film's title
                             t, q = tb.find(None, j.get("title"))
                     except HTTPError:
-                        time.sleep(30)
+                        SHUTDOWN.wait(30)
                         continue
                     if t and not q:
                         _upd(j, torbox_id=t["id"], msg="TorBox started it")
@@ -1324,14 +1683,14 @@ def _torbox(j: dict, s, tb) -> None:
                                 tb.start_queued(t["id"])
                             except Exception as e:
                                 LOG.info("start_queued %s refused: %s", t.get("id"), e)
-                        time.sleep(30)
+                        SHUTDOWN.wait(30)
                         continue
                 try:
                     t = tb.info(j["torbox_id"])
                 except HTTPError as e:
                     if e.code and 400 <= e.code < 500 and e.code not in (408, 429):
                         raise
-                    time.sleep(30)            # network blip or TorBox hiccup: try again, don't fail the film
+                    SHUTDOWN.wait(30)            # network blip or TorBox hiccup: try again, don't fail the film
                     continue
                 if TorBox.ready(t):
                     j["files"] = t["files"]
@@ -1375,7 +1734,7 @@ def _torbox(j: dict, s, tb) -> None:
                     break
                 if time.time() - t0 > s.wait_hours * 3600:
                     raise RuntimeError(f"TorBox hasn't finished after {s.wait_hours:g} h ({t.get('download_state')})")
-                time.sleep(15 if p < 0.98 else 5)
+                SHUTDOWN.wait(15 if p < 0.98 else 5)
             if again:
                 continue
             _upd(j, status="downloading", msg="TorBox finished; downloading to your Plex folder")
@@ -1495,7 +1854,7 @@ def _wait_for_resume(j: dict) -> None:
         if not told:
             told = True
             _upd(j, msg=hold.MSG)
-        time.sleep(1)
+        SHUTDOWN.wait(1)
 
 
 def _held() -> bool:
@@ -1512,7 +1871,7 @@ def _wait_for_film(j: dict) -> None:
         if t != told:
             told = t
             _upd(j, msg=f"on hold while {t} plays in Plex: carries on {watching.IDLE // 60} minutes after it stops")
-        time.sleep(2)
+        SHUTDOWN.wait(2)
 
 
 def _my_lane(j: dict) -> bool:
@@ -1550,7 +1909,7 @@ def _wait_lane(j: dict) -> None:
         if not told:
             told = True
             _upd(j, msg="waiting its turn to copy to your PC" + (f" (going easier while {pc._S['why']})" if pc._S["why"] else ""))
-        time.sleep(1)
+        SHUTDOWN.wait(1)
 
 
 def _copy(j: dict, s, tb) -> None:
@@ -1684,7 +2043,7 @@ def _plex_up(j: dict, plex, tries: int = 240) -> None:
                 _upd(j, msg="copied to your PC; waiting for Plex to start")
             if _stopped(j):
                 raise InterruptedError
-            time.sleep(15)
+            SHUTDOWN.wait(15)
     raise RuntimeError("the film is on your PC, but Plex isn't running; start Plex and press retry")
 
 
@@ -1953,7 +2312,7 @@ def release_seeds(tb=None, now: float | None = None) -> list[str]:
 
 
 def _seed_loop() -> None:
-    while True:
+    while not SHUTDOWN.is_set():
         try:
             freed = release_seeds()
             _SEED_T["last"] = {"t": time.time(), "freed": freed}
@@ -1961,13 +2320,15 @@ def _seed_loop() -> None:
                 LOG.info("private torrents done seeding, stopped on TorBox: %s", ", ".join(freed))
         except Exception as e:
             _SEED_T["last"] = {"t": time.time(), "error": str(e)[:200]}
-        time.sleep(SEED_EVERY)
+        if SHUTDOWN.wait(SEED_EVERY):
+            break
 
 
 def start_seed_guard() -> None:
     """Checks every 30 minutes which private torrents have done their duty."""
     with _LOCK:
-        if _SEED_T["thread"]:
+        t = _SEED_T.get("thread")
+        if t is not None and t.is_alive():
             return
-        _SEED_T["thread"] = threading.Thread(target=_seed_loop, name="seed-guard", daemon=True)
+        _SEED_T["thread"] = register_thread(threading.Thread(target=_seed_loop, name="seed-guard", daemon=True))
         _SEED_T["thread"].start()

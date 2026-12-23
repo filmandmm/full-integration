@@ -8,6 +8,14 @@ from tests.test_queue import q  # noqa: F401
 CALM = {"cpu": 20, "free_gb": 5, "disk_ms": 10}
 
 
+def _until(cond, secs=10.0):
+    """Wait for the copy threads to get there: the first save of a job can take a second on a busy drive."""
+    end = time.time() + secs
+    while not cond() and time.time() < end:
+        time.sleep(0.02)
+    return cond()
+
+
 def test_steps_down_under_strain_and_back_up_after_calm(monkeypatch):
     monkeypatch.setattr(pc, "_S", {"lanes": 3, "why": "", "ok_since": 0.0, "thread": None, "disk": None, "busy": 9})
     monkeypatch.setattr(pc, "DAY", {"most": 3})
@@ -44,11 +52,11 @@ def test_a_copy_gives_up_its_lane_when_the_pc_strains(q, monkeypatch, tmp_path):
     ts = [threading.Thread(target=jobs._copy, args=(j, S, None), daemon=True) for j in js]
     for t in ts:
         t.start()
-    time.sleep(0.5)
+    assert _until(lambda: len(running) == 2)
+    time.sleep(0.3)                                         # the third would have started by now if it could
     assert len(running) == 2 and max(peak) == 2
     lanes[0] = 1
-    time.sleep(0.5)
-    assert len(running) == 1
+    assert _until(lambda: len(running) == 1)
     go.set()
     for t in ts:
         t.join(5)
@@ -83,9 +91,9 @@ def test_a_broken_copy_lets_the_next_go_then_finishes(q, monkeypatch, tmp_path):
     S = type("S", (), {"movies_dir": str(tmp_path), "download_subtitles": False})()
     js = [q(t, year=1990, status="downloading", torbox_id=1, files=[{"id": 1, "name": f"{t}.mkv", "size": 9 * 10 ** 9}]) for t in "AB"]
     ts = [threading.Thread(target=jobs._copy, args=(j, S, None), daemon=True) for j in js]
+    ts[0].start()
+    assert _until(lambda: calls)                            # A takes the lane first
+    ts[1].start()
     for t in ts:
-        t.start()
-        time.sleep(0.05)
-    for t in ts:
-        t.join(8)
+        t.join(10)
     assert calls == ["A", "B", "A"] and all(j["status"] == "scanning" for j in js)

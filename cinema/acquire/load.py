@@ -17,6 +17,8 @@ import threading
 import time
 from contextlib import contextmanager
 
+from ..config import SHUTDOWN, register_thread
+
 DAY = {"most": 4}                          # films copying side by side by day, at most
 NIGHT = {"from": 0, "to": 8, "most": 4}    # hours on the PC's clock, [from, to); from == to turns it off
 CPU, FREE_GB, DISK_MS = 85, 1.2, 250       # processor %, memory left, average wait for one read or write
@@ -161,7 +163,7 @@ def _judge(got: tuple[float, float] | None, now: float) -> None:
 
 
 def _loop() -> None:
-    while True:
+    while not SHUTDOWN.is_set():
         try:
             step(measure())
             _S["err"] = ""
@@ -169,13 +171,15 @@ def _loop() -> None:
             if str(e) != _S.get("err"):
                 _S["err"] = str(e)
                 LOG.warning("PC load check failed (copy lanes stay at %s): %s", _S["lanes"], e)
-        time.sleep(EVERY)
+        if SHUTDOWN.wait(EVERY):
+            break
 
 
 def start() -> None:
     with _LOCK:
-        if not _S["thread"]:
-            _S["thread"] = threading.Thread(target=_loop, name="pc-load", daemon=True)
+        t = _S.get("thread")
+        if t is None or not t.is_alive():
+            _S["thread"] = register_thread(threading.Thread(target=_loop, name="pc-load", daemon=True))
             _S["thread"].start()
 
 

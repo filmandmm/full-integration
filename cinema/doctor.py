@@ -56,6 +56,45 @@ def autostart_problems(root: Path = ROOT) -> list[str]:
     return out
 
 
+def media_type(path: str | Path) -> str:
+    """NVMe, SSD, HDD or unknown, for the drive ``path`` is on (Windows only; asks PowerShell, never on a hot path)."""
+    drive = Path(path).drive.rstrip(":")
+    if os.name != "nt" or len(drive) != 1 or not drive.isalpha():
+        return "unknown"
+    cmd = (f"$d = Get-Partition -DriveLetter {drive} | Get-Disk | Get-PhysicalDisk | Select-Object -First 1; "
+           "if ($d.BusType -eq 'NVMe') { 'NVMe' } else { $d.MediaType }")
+    try:
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", cmd], capture_output=True, text=True,
+                             timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return out if out in ("NVMe", "SSD", "HDD", "SCM") else "unknown"
+
+
+def database_lines() -> list[str]:
+    """Where the app's state database is, its journal mode, and the physical media types of local drives."""
+    from .acquire import jobs, store
+    from .acquire.settings import load
+    lines: list[str] = []
+    try:
+        i = store.info(jobs._db())
+        lines.append(f"state database: {i['path']} (journal {i['journal_mode']}, busy timeout {i['busy_timeout_ms']} ms, "
+                     f"drive {media_type(i['path'])})")
+    except Exception as e:
+        lines.append(f"state database couldn't be opened: {e}")
+    if os.name == "nt":
+        seen_drives: list[str] = []
+        s = load()
+        for candidate in ("C:\\", "D:\\", s.movies_dir or ""):
+            drv = Path(candidate).drive.upper()
+            if len(drv) == 2 and drv[1] == ":" and drv not in seen_drives and Path(drv + "\\").exists():
+                seen_drives.append(drv)
+        if seen_drives:
+            parts = [f"{drv} {media_type(drv + '\\')}" for drv in seen_drives]
+            lines.append("drive media types: " + ", ".join(parts))
+    return lines
+
+
 def run() -> int:
     problems = 0
     print(f"Repository folder: {ROOT}")
@@ -130,6 +169,8 @@ def run() -> int:
             print(WARN, p)
         print(*((WARN, "Run scripts\\windows-schedule.bat once from this folder to set these up again.") if late
                 else (OK, "scheduled tasks and logon launcher point to this folder")))
+    for line in database_lines():
+        print(OK, line)
     print()
     print("All good." if not problems else f"{problems} thing(s) to fix above.")
     return 1 if problems else 0

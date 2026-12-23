@@ -43,15 +43,22 @@ def current_seq() -> int:
     return _SEQ[0]
 
 
+def wake() -> None:
+    """Wake any SSE listener waiting in since() (e.g. during graceful shutdown)."""
+    with _COND:
+        _COND.notify_all()
+
+
 def since(seq: int, timeout: float = 15.0) -> list[tuple[int, dict]]:
     """Events newer than ``seq``, waiting up to ``timeout`` seconds for the first one."""
+    from ..config import SHUTDOWN
     end = time.time() + timeout
     with _COND:
-        while _SEQ[0] <= seq:
+        while _SEQ[0] <= seq and not SHUTDOWN.is_set():
             left = end - time.time()
             if left <= 0:
                 return []
-            _COND.wait(left)
+            _COND.wait(min(left, 1.0))
         return [(n, e) for n, e in _EVENTS if n > seq]
 
 

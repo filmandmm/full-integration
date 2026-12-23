@@ -254,7 +254,6 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
                             if progress:
                                 progress(done[0], total)
                 f.flush()
-                os.fsync(f.fileno())             # only list a piece once it's really on the disk
                 with lock:
                     have.add(i)
                     keep()
@@ -291,6 +290,8 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
         raise next((e for e in bad if not isinstance(e, InterruptedError)), bad[0])
     if len(have) != n or part.stat().st_size != total:
         raise HTTPError(0, "download failed: the file is incomplete")
+    with open(part, "r+b") as f:         # one final fsync before atomic rename (avoids 1,000+ HDD flushes mid-copy)
+        os.fsync(f.fileno())
     os.replace(part, dest)
     book.unlink(missing_ok=True)
     return dest

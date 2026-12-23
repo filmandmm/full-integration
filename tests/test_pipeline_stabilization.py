@@ -490,3 +490,124 @@ def test_tend_restarts_almost_complete_stopped_takeover_seed(pc):  # noqa: F811
                  "progress": 0.99992, "amount_left": 1_426_166, "ratio": 0.0, "seeding_time": 0, "completion_on": 0}
     home.tend(pc.c, pc.s)
     assert ("start", h) in pc.c.log
+
+
+# ------------------------------------------------------------------ 7. Whole-System Efficiency Upgrades
+
+def test_autopilot_applies_backpressure_when_private_backlog_reaches_2x_limit(monkeypatch, tmp_path):
+    """When private downloads pile up to >= 2x max_private_downloads (e.g. 8/4), Autopilot pauses admission even if
+    TorBox has open slots, preventing unbounded overnight private backlog growth."""
+    _ap_env(monkeypatch, tmp_path)
+    s = AcquireSettings()
+    s.torbox_key = s.plex_token = "x"
+    s.qbit_url = "http://127.0.0.1:8080"
+    s.movies_dir = str(tmp_path / "Movies")
+    s.torbox_slots = 10
+    s.max_private_downloads = 4
+    Path(s.movies_dir).mkdir()
+    monkeypatch.setattr(autopilot, "load", lambda: s)
+
+    st = autopilot.update_settings({"enabled": True, "shelf": 100, "max_active": 10})
+    seven_priv = [{"id": f"p{i}", "tmdb": 10 + i, "status": "downloading", "home_hash": f"{i:040x}"} for i in range(7)]
+    st["history"] = [{"tmdb": j["tmdb"], "job": j["id"], "t": time.time()} for j in seven_priv]
+    lanes7 = autopilot.in_flight_lanes(st, seven_priv, s)
+    assert lanes7["private_backpressure"] is False and lanes7["torbox_open"] is True and lanes7["has_capacity"] is True
+
+    eight_priv = seven_priv + [{"id": "p7", "tmdb": 17, "status": "downloading", "home_hash": "7" * 40}]
+    st["history"] = [{"tmdb": j["tmdb"], "job": j["id"], "t": time.time()} for j in eight_priv]
+    lanes8 = autopilot.in_flight_lanes(st, eight_priv, s)
+    assert lanes8["private_backpressure"] is True and lanes8["has_capacity"] is False
+
+
+def test_store_prune_incidents_bounds_table_size(tmp_path):
+    db = tmp_path / "cinema.db"
+    now = time.time()
+    for i in range(30):
+        store.add_incident(db, {"t": now - i * 60, "findings": [{"key": "down"}]})
+    store.add_incident(db, {"t": now - 60 * 86400, "findings": [{"key": "ancient"}]})
+    dropped = store.prune_incidents(db, keep=10, max_age_days=30)
+    assert dropped == 21
+    remaining = store.incidents(db, limit=100)
+    assert len(remaining) == 10 and all(r["findings"][0]["key"] != "ancient" for r in remaining)
+    store.checkpoint(db)
+
+
+def test_backup_archives_live_db_when_cinema_db_path_is_set(tmp_path, monkeypatch):
+    import zipfile
+    from cinema import backup
+    home_dir = tmp_path / "app"
+    state_dir = home_dir / "data" / "state"
+    export_dir = home_dir / "data" / "raw" / "export"
+    ssd_db = tmp_path / "ssd" / "cinema.db"
+    state_dir.mkdir(parents=True)
+    export_dir.mkdir(parents=True)
+    # Seed stale DB on D: (1 job) and live DB on SSD (2 jobs)
+    stale_db = state_dir / "cinema.db"
+    store.save_job(stale_db, {"id": "old", "tmdb": 1, "status": "done", "created": 1, "updated": 1})
+    store.save_job(ssd_db, {"id": "old", "tmdb": 1, "status": "done", "created": 1, "updated": 1})
+    store.save_job(ssd_db, {"id": "fresh", "tmdb": 2, "status": "done", "created": 2, "updated": 2})
+    store.close_all()
+
+    monkeypatch.setattr(config, "PATHS", SimpleNamespace(state=state_dir, export=export_dir))
+    monkeypatch.setattr(backup, "PATHS", config.PATHS)
+    monkeypatch.setattr(backup, "HOME", home_dir)
+    monkeypatch.setenv("CINEMA_DB_PATH", str(ssd_db))
+
+    out_dir = tmp_path / "backups"
+    zpath = backup.run(d=out_dir)
+    with zipfile.ZipFile(zpath) as z:
+        extracted = tmp_path / "restored.db"
+        extracted.write_bytes(z.read("data/state/cinema.db"))
+    import sqlite3
+    con = sqlite3.connect(str(extracted))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+def test_plexhealth_distinguishes_system_drive_from_movies_drive(monkeypatch):
+    from cinema import plexhealth
+    s = AcquireSettings()
+    s.movies_dir = r"D:\Movies"
+    monkeypatch.setattr("cinema.acquire.settings.load", lambda: s)
+    snap = {"plex_up": True, "sessions": [], "server": {}, "tailscale": [], "downloads": [],
+            "pc": {"drives": [{"drive": "C:\\", "free_gb": 25.0}, {"drive": "D:\\", "free_gb": 40.0}]}}
+    findings = {f["key"]: f for f in plexhealth.diagnose(snap)}
+    assert "isn't your Add to Plex download drive" in findings["disk:C:\\"]["why"]
+    assert "Add to Plex and autopilot stop downloading" in findings["disk:D:\\"]["why"]
+
+
+def test_torbox_stall_guard_persists_stall_since_and_swaps_dead_zero_percent_at_20_min(q, monkeypatch):  # noqa: F811
+    """A zero-progress TorBox torrent whose stall_since predates a restart (>20 min) swaps immediately even if it
+    reports a ghost seeder with 0 B/s."""
+    monkeypatch.setattr(jobs, "_upd", lambda job, **k: job.update(k))
+    c1 = {"title": "Dead.Release", "hash": "1" * 40, "magnet": "magnet:?xt=urn:btih:" + "1" * 40}
+    c2 = {"title": "Good.Release", "hash": "2" * 40, "magnet": "magnet:?xt=urn:btih:" + "2" * 40}
+    j = q("st1", status="torbox", torbox_id=501, torbox_hash="1" * 40, chosen=c1, candidates=[c1, c2],
+          stall_since=time.time() - 25 * 60, _nudged=True)
+    stopped = []
+
+    class TB:
+        def mylist(self):
+            return []
+
+        def info(self, tid):
+            if tid == 501:
+                return {"id": 501, "hash": "1" * 40, "progress": 0.0, "seeds": 2, "download_speed": 0,
+                        "download_state": "metaDL", "download_finished": False}
+            return {"id": 502, "hash": "2" * 40, "progress": 1.0, "download_finished": True,
+                    "download_present": True, "files": [{"id": 1, "name": "f.mkv", "size": 5000}]}
+
+        def control(self, tid, op):
+            stopped.append((tid, op))
+
+        def add(self, **kw):
+            return {"torrent_id": 502, "hash": "2" * 40}
+
+    s = AcquireSettings()
+    s.stall_hours = 3.0
+    s.wait_hours = 24.0
+    jobs._torbox(j, s, TB())
+    assert (501, "stop_seeding") in stopped
+    assert j["torbox_id"] == 502 and j["status"] == "downloading"

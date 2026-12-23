@@ -67,3 +67,17 @@ Branch: `claude/pipeline-stabilization` (branched from `claude/free-slots-withou
 ## Outstanding / Awaiting Owner Approval
 - Live server has NOT been restarted or modified.
 - Once PR is merged into `main`, owner can optionally set `CINEMA_DB_PATH=%LOCALAPPDATA%\Cinema\cinema.db` in `.env` (since `C:` is NVMe SSD and `D:` is SATA HDD) and run a single clean restart using `python -m cinema stop` followed by `scripts\windows-serve.bat`.
+
+## Later sessions (PRs #28–#32)
+The "Outstanding" items above are done: those workstreams merged, and the owner set `CINEMA_DB_PATH` (the DB now lives
+on the NVMe system drive; `doctor` confirms it) and acknowledged the 54 legacy audit items.
+
+- #28 Variety alternation in autopilot (`fill_list.json` 1-for-1 with `plan()` at `variety=0.85`); watchdog/test isolation from the live port.
+- #29 `_copy_home()` reports `load.copying()`/`load.copied()` so the copy-lane controller can ramp past 1 lane for qBittorrent downloads.
+- #30 `MAX_RUNNERS` 32, Control Plane `_sync_torbox_jobs()`, lane priority (TorBox CDN copies, then highest progress), resume stopped >=95% takeover seeds, repay hash-checks spaced while downloading.
+- #31 Private-backlog backpressure, persistent `stall_since` (nudge 10 min, swap dead <1% at 20 min), single final fsync per copy, `plex_incidents` pruning + WAL checkpoint, backups follow the live DB, Plex Health drive wording.
+- #32 TorBox "finished without files" (`download_finished`, no `files`, `stalled (no seeds)`) is no longer treated as a >=90% torrent waiting `stall_hours`: no nudge, swapped after `LOST_FILES_MIN` (20). Fixed a flaky `test_line_full` byte-counter race with a leftover `pc-load` thread.
+
+### Throughput notes (measured live, 2026-12-22)
+- The PC's line saturates at about 17–20 MB/s. `load.py` trials of 2, 3 and 4 lanes all land in that band, so more lanes won't add speed. TorBox CDN copies get ~2–3 MB/s each while qBittorrent takes the rest.
+- Next things worth watching: whether TorBox "lost files" recurs for particular releases, and the qBittorrent backlog (backpressure caps admissions at 8).

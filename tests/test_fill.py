@@ -51,3 +51,34 @@ def test_mix_holds_back_a_kind_that_already_had_its_share():
     assert A._owed("Action", []) == 1
     assert A._owed("Slow cinema", ["Slow cinema"]) < 0 < A._owed("Action", ["Action"])
     assert abs(sum(A.MIX.values()) - 1) < 0.05
+
+
+def test_autopilot_alternates_between_fill_list_and_variety_plan(monkeypatch, tmp_path):
+    (tmp_path / "fill.json").write_text(json.dumps([
+        {"id": 10, "t": "List A", "y": 1990, "why": "on your list"},
+        {"id": 11, "t": "List B", "y": 1991, "why": "on your list"},
+    ]))
+    monkeypatch.setattr(A, "FILL", tmp_path / "fill.json")
+    monkeypatch.setattr(A, "OLD", tmp_path / "old.json")
+    monkeypatch.setattr(A, "STATE", tmp_path / "ap.json")
+    from cinema import nextup
+    monkeypatch.setattr(nextup, "seen_strict", lambda: set())
+    monkeypatch.setattr(A, "library", lambda force=False: {"tmdb": set(), "watched": set(), "watched_keys": {}})
+    monkeypatch.setattr(A, "_excluded_ids", lambda: set())
+    monkeypatch.setattr(A, "load", lambda: type("S", (), {"missing": lambda s: []})())
+    monkeypatch.setattr(A, "_free_gb", lambda: 9000.0)
+    monkeypatch.setattr(A, "_used_tb", lambda: 1.0)
+    monkeypatch.setattr(A.jobs, "list_jobs", lambda: [])
+    plan_picks = [
+        {"id": 90, "t": "Plan Variety A", "y": 1972, "why": "variety pick"},
+        {"id": 91, "t": "Plan Variety B", "y": 1985, "why": "variety pick"},
+    ]
+    monkeypatch.setattr(A, "plan", lambda n=1, settings=None: [plan_picks.pop(0)] if plan_picks else [])
+    got = []
+    monkeypatch.setattr(A.jobs, "submit", lambda i, t, y, **k: got.append((i, k["max_gb"])) or {"id": str(i)})
+    A.update_settings({"enabled": True, "shelf": 50, "max_active": 10, "variety": 0.85, "max_gb": 35.0})
+
+    for _ in range(4):
+        A.step()
+    assert got == [(10, None), (90, 35.0), (11, None), (91, 35.0)]
+    assert [h["source"] for h in A.state()["history"]] == ["list", "plan", "list", "plan"]

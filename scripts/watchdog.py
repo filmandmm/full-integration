@@ -120,22 +120,23 @@ def kill(pid: int) -> None:
 
 
 def stop_app(pid: int) -> None:
-    """Try localhost graceful shutdown first (up to 5 s); only fall back to taskkill /F if hung."""
-    headers = {"Content-Type": "application/json", "Origin": APP}
-    tok = os.environ.get("CINEMA_TOKEN")
-    if tok:
-        headers["X-Cinema-Token"] = tok
-    try:
-        req = urllib.request.Request(APP + "/api/shutdown", data=b"{}", headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=3):
+    """Try localhost graceful shutdown first when the server still answers (up to 5 s); else fall back to taskkill /F."""
+    if answers(APP + "/api/status", timeout=1, tries=1):
+        headers = {"Content-Type": "application/json", "Origin": APP}
+        tok = os.environ.get("CINEMA_TOKEN")
+        if tok:
+            headers["X-Cinema-Token"] = tok
+        try:
+            req = urllib.request.Request(APP + "/api/shutdown", data=b"{}", headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=3):
+                pass
+            end = time.time() + 5.0
+            while time.time() < end:
+                if not answers(APP + "/api/status", timeout=1, tries=1):
+                    return
+                time.sleep(0.25)
+        except Exception:
             pass
-        end = time.time() + 5.0
-        while time.time() < end:
-            if not answers(APP + "/api/status", timeout=1, tries=1):
-                return
-            time.sleep(0.25)
-    except Exception:
-        pass
     kill(pid)
 
 

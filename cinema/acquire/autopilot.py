@@ -274,6 +274,21 @@ def _old_drive(strict: bool = False) -> set[int]:
         return set()
 
 
+def _last_was_listed(st: dict) -> bool:
+    """True when the most recent autopilot pick came from fill_list.json, so the next pick alternates to plan()."""
+    hist = st.get("history") or []
+    if not hist:
+        return False
+    last = hist[-1]
+    if last.get("source"):
+        return last["source"] == "list"
+    try:
+        films = json.loads(FILL.read_text(encoding="utf-8"))
+        return last.get("tmdb") in {f.get("id") for f in films if isinstance(f, dict)}
+    except (OSError, ValueError):
+        return False
+
+
 def _next_listed(st: dict) -> dict | None:
     """The next film on your list that isn't in Plex, watched, on the old drive or already tried."""
     try:
@@ -785,14 +800,19 @@ def step(force: bool = False) -> str:
                         f"of it (keeping {S['min_free_gb']:.0f} GB free)")
         if S["target_tb"] and S["target_tb"] - used - coming < BIG_TB:
             return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
-        try:
-            f = _next_listed(st)
-        except RuntimeError as e:          # can't tell which films you've seen: add nothing rather than guess
-            return _msg(f"waiting: {e}")
-        listed = f is not None
-        big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
-        if not f:
+        prefer_plan = _last_was_listed(st)
+        f, listed = None, False
+        if prefer_plan:
             f = next(iter(plan(1, S)), None)
+        if not f:
+            try:
+                f = _next_listed(st)
+            except RuntimeError as e:          # can't tell which films you've seen: add nothing rather than guess
+                return _msg(f"waiting: {e}")
+            listed = f is not None
+        if not f and not prefer_plan:
+            f = next(iter(plan(1, S)), None)
+        big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
         if not f and _T.get("blind"):
             return _msg(f"waiting: {_T['blind']}")
         if not f:
@@ -801,6 +821,7 @@ def step(force: bool = False) -> str:
         j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"],
                         compact=not big)
         st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
+                              "source": "list" if listed else "plan",
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),
                               "l": f.get("l"), "y": f.get("y"), "p": f.get("p"), "mu": f.get("mu")})
         _write(st)

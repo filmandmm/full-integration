@@ -52,8 +52,59 @@ CREATE TABLE IF NOT EXISTS shown (
 
 
 def db_for(anchor: str | Path) -> Path:
-    """The database that sits beside ``anchor`` (a state file path)."""
-    return Path(anchor).parent / DB_NAME
+    """The database that sits beside ``anchor`` (a state file path). For the app's own state folder, CINEMA_DB_PATH
+    can put it elsewhere (a few MB on the SSD, away from the films copying onto the media drive); the first time,
+    the existing database is copied there (migrate). Anything else, such as a test's temp folder, keeps its own."""
+    here = Path(anchor).parent / DB_NAME
+    target = _override(here)
+    if target is None:
+        return here
+    with _LOCK:
+        if not target.exists() and here.exists():
+            migrate(here, target)
+    return target
+
+
+def _override(here: Path) -> Path | None:
+    from ..config import PATHS
+    from .settings import db_path
+    want = db_path()
+    if not want:
+        return None
+    try:
+        if here.parent.resolve() != Path(PATHS.state).resolve():
+            return None
+    except OSError:
+        return None
+    return Path(want)
+
+
+def migrate(src: Path, dst: Path) -> dict[str, int]:
+    """Copy the database at ``src`` to ``dst`` once, safely: SQLite's online backup into a temp file beside ``dst``,
+    every table's row count checked, then renamed into place. ``src`` is left exactly as it was (a fallback if
+    CINEMA_DB_PATH is removed again). Returns the row counts. Raises, leaving ``dst`` absent, if anything differs."""
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".migrating")
+    tmp.unlink(missing_ok=True)
+
+    def counts(con: sqlite3.Connection) -> dict[str, int]:
+        names = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        return {n: con.execute(f'SELECT COUNT(*) FROM "{n}"').fetchone()[0] for n in names}
+    a = sqlite3.connect(str(src), timeout=30)
+    b = sqlite3.connect(str(tmp))
+    try:
+        a.backup(b)
+        before, after = counts(a), counts(b)
+    finally:
+        b.close()
+        a.close()
+    if before != after:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"database copy to {dst} didn't match ({before} vs {after}); left where it was")
+    tmp.replace(dst)
+    LOG.info("moved the app's database to %s (%d tables, original kept at %s)", dst, len(after), src)
+    return after
 
 
 _CONNS: dict[str, sqlite3.Connection] = {}
@@ -68,7 +119,9 @@ def _open(db: Path) -> sqlite3.Connection:
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")    # WAL + NORMAL never corrupts; durable=True commits are forced to disk
-        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA busy_timeout=30000")    # wait out another process's write rather than fail
+        con.execute("PRAGMA temp_store=MEMORY")     # sorts and temp tables never touch the (busy) drive
+        con.execute("PRAGMA foreign_keys=ON")
         con.executescript(SCHEMA)
         _CONNS[key] = con
     return con
@@ -100,6 +153,14 @@ def connect(db: str | Path, write: bool = False, durable: bool = False):
         finally:
             if durable:
                 con.execute("PRAGMA synchronous=NORMAL")
+
+
+def info(db: str | Path) -> dict:
+    """For cinema doctor: where the database is and how it's set up."""
+    with _LOCK:
+        con = _open(Path(db))
+        return {"path": str(Path(db)), "journal_mode": con.execute("PRAGMA journal_mode").fetchone()[0],
+                "busy_timeout_ms": con.execute("PRAGMA busy_timeout").fetchone()[0]}
 
 
 def close_all() -> None:

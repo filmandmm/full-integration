@@ -29,6 +29,11 @@ def _s(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
+def db_path() -> str:
+    """CINEMA_DB_PATH: where the app's small state database lives, if not beside data/state's files (store.db_for)."""
+    return os.path.expandvars(_s("CINEMA_DB_PATH"))
+
+
 @dataclass
 class AcquireSettings:
     # --- TorBox (required) ---
@@ -78,6 +83,8 @@ class AcquireSettings:
     home_trackers: str = field(default_factory=lambda: _s("HOME_TRACKERS", "torrentleech"))
     home_upload_kbps: float = field(default_factory=lambda: _f("HOME_UPLOAD_KBPS", 1500))   # kilobytes a second, all films together
     home_seed_dir: str = field(default_factory=lambda: _s("HOME_SEED_DIR"))                # blank = CinemaSeeding on each film's drive
+    max_private_downloads: int = field(default_factory=lambda: max(1, int(_f("MAX_CONCURRENT_PRIVATE_DOWNLOADS", 4))))
+    max_local_copies: int = field(default_factory=lambda: max(1, int(_f("MAX_CONCURRENT_LOCAL_COPIES", 3))))
     # --- Phone alerts via ntfy (free; off unless NTFY_TOPIC is set). Pick a long, unguessable topic name.
     ntfy_topic: str = field(default_factory=lambda: _s("NTFY_TOPIC"))
     ntfy_url: str = field(default_factory=lambda: _s("NTFY_URL", "https://ntfy.sh").rstrip("/"))

@@ -7,8 +7,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolated_state(tmp_path_factory, monkeypatch):
     state = tmp_path_factory.mktemp("state")          # its own folder: tests that list tmp_path see only their files
-    from cinema import plexhealth
+    from cinema import config, plexhealth
     from cinema.acquire import autopilot, hold, home, jobs, notify, store, watching
+    config.SHUTDOWN.clear()
     monkeypatch.setattr(jobs, "FILE", state / "plex_jobs.json")
     monkeypatch.setattr(jobs, "_JOBS", {})
     monkeypatch.setattr(jobs, "_RUNNERS", [0])
@@ -21,12 +22,16 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(home, "_S", home._fresh())
     monkeypatch.setattr(home, "_STOPPED_HERE", {})
     monkeypatch.setenv("QBIT_URL", "")                         # the owner's own qBittorrent is never touched
+    monkeypatch.delenv("CINEMA_DB_PATH", raising=False)        # the real database is never moved by a test
     monkeypatch.setattr(plexhealth, "INCIDENTS_FILE", state / "plex_incidents.jsonl")
     monkeypatch.delenv("NTFY_TOPIC", raising=False)            # a real topic in .env must never get test alerts
     monkeypatch.setattr(notify, "_SENT", set())
     monkeypatch.setattr(notify, "_LAST", {})
     monkeypatch.setattr(jobs, "_MISSED", {})
     monkeypatch.setattr(jobs, "_SLOTS", {})
+    monkeypatch.setattr(jobs, "_SLOTS_TELEMETRY", {})
+    jobs._CONTROL_WAKE.clear()
     monkeypatch.setenv("BACKUP_DIR", str(state / "backups"))   # never the real backup folder
     yield
+    config.SHUTDOWN.clear()
     store.close_all()

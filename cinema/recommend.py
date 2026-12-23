@@ -67,13 +67,18 @@ def mmr(scores: np.ndarray, E: np.ndarray, k: int, lam: float = 0.75, exclude: s
 
 def recommend(engine, fs, cols, X_r, E_r, y_r, films_r, pool: list[dict], b_now: float, crowd_model,
               boot: np.ndarray, hyps: list[dict], watchlist_ids: set[int], curated_ids: dict[int, list[str]],
-              model_version: str, log=print) -> dict:
+              model_version: str, log=print, genre_offsets: dict[str, float] | None = None) -> dict:
+    """``genre_offsets``: genrebias' correction for where the model has lately missed by genre."""
     n = len(pool)
     log(f"scoring {n} candidate films")
     vy = np.full(n, (pd.Timestamp.now() - pd.Timestamp("2022-01-01")).days / 365.25)
     Xc, _ = fs.transform(pool, vy, np.zeros(n))
     Ec = fs.embed(pool)
     out = engine.predict(Xc, Ec)
+    if genre_offsets:
+        from . import genrebias
+        sh = genrebias.shift([f.get("genres") or [] for f in pool], genre_offsets)
+        out = {**out, "mu": out["mu"] + sh, "lo80": out["lo80"] + sh, "hi80": out["hi80"] + sh}
     mu, sig, fam = out["mu"], out["sigma"], out["fam"]
     mean_x = np.asarray(X_r.mean(axis=0)).ravel()
     coef = engine.ridge.coef_

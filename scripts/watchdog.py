@@ -111,6 +111,20 @@ def start_app() -> None:
                      creationflags=NEW_CONSOLE | NORMAL_PRIORITY, close_fds=True)
 
 
+def qbit_exe() -> Path | None:
+    """qBittorrent, which downloads and seeds the private-tracker films. QBITTORRENT_EXE overrides the usual place."""
+    if (o := os.environ.get("QBITTORRENT_EXE")) and Path(o).exists():
+        return Path(o)
+    for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMW6432"), os.environ.get("PROGRAMFILES(X86)")):
+        if base and (p := Path(base) / "qBittorrent" / "qbittorrent.exe").exists():
+            return p
+    return None
+
+
+def start_qbit() -> None:
+    subprocess.Popen([str(qbit_exe())], creationflags=DETACHED | NORMAL_PRIORITY, close_fds=True)
+
+
 def start_plex() -> None:
     subprocess.Popen([str(plex_exe())], creationflags=DETACHED | NORMAL_PRIORITY, close_fds=True)
 
@@ -218,6 +232,21 @@ def check_plex(st: dict, act: bool) -> None:
         log("plex: not answering yet, will check again in 5 minutes")
 
 
+def check_qbit(st: dict, act: bool) -> None:
+    """Start qBittorrent when it isn't running (after a restart nothing else opens it). A running one is never killed:
+    a forced stop can lose its resume data and the private torrents it seeds."""
+    if pids("qbittorrent.exe"):
+        return
+    if not qbit_exe():
+        if not st.get("qbit_missing"):
+            st["qbit_missing"] = True
+            log("qbittorrent: not running, and it isn't installed where expected (set QBITTORRENT_EXE)")
+        return
+    log("qbittorrent: not running, starting it")
+    if act:
+        start_qbit()
+
+
 def check_drives(st: dict) -> None:
     """One line a day per drive that is nearly full."""
     for d in {Path(os.environ.get("SYSTEMDRIVE", "C:") + "\\"), Path(ROOT.anchor)}:
@@ -235,7 +264,8 @@ def main(argv: list[str]) -> int:
     if OFF.exists():
         return 0
     st = load_state()
-    for step in (lambda: check_plex(st, act), lambda: check_app(st, act), lambda: check_drives(st)):
+    for step in (lambda: check_plex(st, act), lambda: check_qbit(st, act), lambda: check_app(st, act),
+                 lambda: check_drives(st)):
         try:
             step()
         except Exception as e:        # one check failing must not stop the others

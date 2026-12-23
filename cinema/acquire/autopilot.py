@@ -346,6 +346,15 @@ def played(lib: dict, title: str | None, year: int | None) -> bool:
     return years is not None and (not year or None in years or any(abs(y - year) <= 1 for y in years))
 
 
+def _stopped_early(m: dict, now: float | None = None) -> bool:
+    """Plex keeps where you stopped a film you didn't finish: early on, and not just last night, means it lost you."""
+    try:
+        off, at = int(m.get("viewOffset") or 0), int(m.get("lastViewedAt") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 < off < ABANDON_SECS * 1000 and 0 < at < (now or time.time()) - ABANDON_AFTER
+
+
 def invalidate_library() -> None:
     """Forget the cached Plex library, so the next look sees a film that just finished."""
     _T["lib_t"] = 0.0
@@ -359,6 +368,7 @@ def library(force: bool = False) -> dict:
     from .plex import Plex
     plex = Plex(s.plex_url, s.plex_token)
     tm, keys, watched, rkeys, away = set(), set(), set(), {}, set()
+    stopped: dict[int, dict] = {}           # started and stopped early, never finished (checked against the history below)
     named: list[tuple] = []                 # (tmdb id, title, year) of each film, to look up in the play history
     countries, decades, genres, langs = Counter(), Counter(), Counter(), Counter()
     n = 0
@@ -380,6 +390,9 @@ def library(force: bool = False) -> dict:
                     named.append((int(gid[7:]), m.get("title"), m.get("year")))
                     if m.get("viewCount"):
                         watched.add(int(gid[7:]))
+                    elif _stopped_early(m):
+                        stopped[int(gid[7:])] = {"t": m.get("title"), "y": m.get("year"), "at": m.get("lastViewedAt"),
+                                                 "min": round(int(m["viewOffset"]) / 60000)}
             keys.add(((m.get("title") or "").lower(), m.get("year")))
             for c in m.get("Country", []):
                 countries[c.get("tag")] += 1
@@ -399,6 +412,7 @@ def library(force: bool = False) -> dict:
             if e.get("title"):
                 seen_keys.setdefault(e["title"].strip().lower(), set()).add(int(y) if str(y).isdigit() else None)
         watched |= {i for i, t, y in named if played({"watched_keys": seen_keys}, t, y)}
+        _remember_abandoned({i: v for i, v in stopped.items() if i not in watched})
     except Exception as e:
         seen_keys = None
         LOG.warning("autopilot: couldn't read Plex's watch history: %s", e)
@@ -521,6 +535,72 @@ def _owed(kind: str, so_far: list[str]) -> float:
 
 
 ENGLISH = .6        # English-language films lead; without a share, a Plex full of Hollywood films got no more of them at all
+# 2026-12-23: a third of the films you rate are new releases, yet none of autopilot's 96 picks was from 2025 or later (the
+# rare-decade bonus counted against the 2020s). Films new on digital get this share of the picks and no decade penalty.
+NEW_SHARE = .25
+NEW_YEARS = 1                 # released this year or last
+# Both of the films autopilot added that you then watched to the end were on your watchlist (2026-12-23).
+WATCHLIST_BONUS = .25
+# A film you started and stopped within this long, and never finished, isn't one you want: it's never fetched again.
+ABANDON_SECS = 20 * 60
+ABANDON_AFTER = 2 * 86400     # a film stopped this recently may only be paused for the night
+_DIGITAL: dict[int, tuple[float, bool]] = {}
+
+
+def _digital(tid: int) -> bool:
+    """Has this film come out digitally (or on disc) anywhere yet? Before that only camera copies exist. TMDB's answer
+    is kept for a day while it's no, for good once it's yes. Unknown (TMDB away) counts as no."""
+    hit = _DIGITAL.get(tid)
+    if hit and (hit[1] or time.time() - hit[0] < 86400):
+        return hit[1]
+    try:
+        from ..tmdb import TMDB
+        d = TMDB().get(f"/movie/{tid}/release_dates", max_age_days=1) or {}
+        today = time.strftime("%Y-%m-%d")
+        ok = any(r.get("type") in (4, 5) and str(r.get("release_date") or "")[:10] <= today
+                 for c in d.get("results") or [] for r in c.get("release_dates") or [])
+    except Exception as e:
+        LOG.info("autopilot: couldn't ask TMDB whether film %s is out digitally: %s", tid, e)
+        return False
+    _DIGITAL[tid] = (time.time(), ok)
+    return ok
+
+
+def _recent_year(y) -> bool:
+    try:
+        return int(y or 0) >= int(time.strftime("%Y")) - NEW_YEARS
+    except (TypeError, ValueError):
+        return False
+
+
+def _owed_new(new: bool, so_far: list[bool]) -> float:
+    """-1 to 1, as _owed: how far films new on digital are below (or above) their share among the recent picks.
+    Only a new film is owed anything; an older one isn't held back by it."""
+    if not new:
+        return 0.0
+    return max(-1.0, min(1.0, 1 - sum(so_far) / (NEW_SHARE * (len(so_far) + 8))))
+
+
+def abandoned() -> set[int]:
+    """Films you started in Plex and stopped early without finishing, remembered even after the film is deleted."""
+    try:
+        return {int(k) for k in (store.get_kv(_db(), "meta", "autopilot_abandoned") or {})}
+    except Exception as e:
+        LOG.warning("autopilot: couldn't read the films you stopped early: %s", e)
+        return set()
+
+
+def _remember_abandoned(found: dict[int, dict]) -> None:
+    if not found:
+        return
+    try:
+        old = store.get_kv(_db(), "meta", "autopilot_abandoned") or {}
+        new = {str(k): v for k, v in found.items() if str(k) not in old}
+        if new:
+            store.set_kv(_db(), "meta", "autopilot_abandoned", {**old, **new})
+            LOG.info("autopilot: won't fetch again, stopped early in Plex: %s", ", ".join(v["t"] for v in new.values()))
+    except Exception as e:
+        LOG.warning("autopilot: couldn't save the films you stopped early: %s", e)
 
 
 def _owed_language(lang: str | None, so_far: list[str]) -> float:
@@ -551,6 +631,8 @@ def _sim(a: dict, b: dict) -> float:
 
 def _why(f: dict, lib: dict, picked: list[dict]) -> str:
     bits = [f"predicted {f['mu']:.1f}★"]
+    if f.get("new"):
+        bits.append("new on digital")
     if f.get("wl"):
         bits.append("on your watchlist")
     c = (f.get("c") or [None])[0]
@@ -588,7 +670,7 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
     active = {j["tmdb"] for j in jobs.list_jobs() if j["status"] not in ("done", "in_plex") or
               j["tmdb"] in lib["tmdb"] or j.get("updated", 0) > time.time() - 3600}
     rules = _rules()
-    skip = tried | active | _excluded_ids() | lib["tmdb"] | lib.get("away", set()) | _old_drive(strict=True)
+    skip = tried | active | _excluded_ids() | lib["tmdb"] | lib.get("away", set()) | _old_drive(strict=True) | abandoned()
     try:
         from .. import nextup
         skip |= nextup.seen_strict()    # never fetch something you've already watched, even after you delete it
@@ -612,7 +694,8 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
                  for f in cands if f["id"] not in blocked]
     except Exception as e:                   # your Profile rules block films: without them, add nothing rather than guess
         raise RuntimeError(f"couldn't apply your Profile rules ({e})") from e
-    cands = [f for f in cands if f.get("ready") or f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
+    # genre-page films face the same floor: ranking first on a thin page used to be enough to get in
+    cands = [f for f in cands if f["mu"] >= S["min_stars"] or (S["include_watchlist"] and f.get("wl") and f["mu"] >= S["min_stars"] - 0.4)]
     cands.sort(key=lambda f: -f.get("page", f["mu"]))
     if not cands:
         return []
@@ -622,26 +705,35 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
     span = max(0.25, hi_ - lo_)
     lam = S["variety"]
     picked: list[dict] = []
+    chosen: set[int] = set()
     pool = cands[:800]
     for _ in range(min(n, len(pool))):
         best, best_s = None, -math.inf
         kinds = [_kind(x["tmdb"] if "tmdb" in x else x["id"]) for x in recent + picked]
         langs = [x["l"] for x in recent + picked if x.get("l")]
+        news = [_recent_year(x.get("y") if x.get("y") is not None else x.get("year")) for x in recent + picked]
         for f in pool:
-            if f in picked:
+            if f["id"] in chosen:
                 continue
-            rel = f["page"] if "page" in f else (f["mu"] - lo_) / span
+            stars = (f["mu"] - lo_) / span
+            rel = 0.5 * f["page"] + 0.5 * stars if "page" in f else stars    # a page's top film is only as good as its rating
+            new = _recent_year(f.get("y")) and _digital(f["id"])
             red = max([_sim(f, p) for p in picked + recent] or [0.0])
             c = (f.get("c") or [None])[0]
             nov = 0.5 if c == "US" else (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
-            dnov = (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
-            s = 0.6 * lam * (_owed(_kind(f["id"]), kinds) + _owed_language(f.get("l"), langs)) + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov) + (0.08 if f.get("wl") and S["include_watchlist"] else 0)
+            dnov = 1.0 if new else (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
+            s = (0.6 * lam * (_owed(_kind(f["id"]), kinds) + _owed_language(f.get("l"), langs)) + 0.6 * _owed_new(new, news)
+                 + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov)
+                 + (WATCHLIST_BONUS if f.get("wl") and S["include_watchlist"] else 0))
             if s > best_s:
                 best, best_s = f, s
         if best is None:
             break
+        if _recent_year(best.get("y")) and _digital(best["id"]):
+            best = {**best, "new": True}
         picked.append(best)
-    return [{**{k: f.get(k) for k in ("id", "t", "y", "p", "mu", "lo", "hi", "c", "g", "dir", "l", "wl")},
+        chosen.add(best["id"])
+    return [{**{k: f.get(k) for k in ("id", "t", "y", "p", "mu", "lo", "hi", "c", "g", "dir", "l", "wl", "new")},
              "why": _why(f, lib, picked[:i])} for i, f in enumerate(picked)]
 
 

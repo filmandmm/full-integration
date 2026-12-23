@@ -256,8 +256,9 @@ def resume(job_id: str) -> bool:
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
            max_gb: float | None = None, origin: str = "button", why: str = "", upgrade: list[str] | None = None,
-           compact: bool = False) -> dict:
-    """``compact``: aim for a sensible size instead of the biggest copy (release.compact). ``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
+           compact: bool = False, rush: bool = False) -> dict:
+    """``rush``: this film goes first and every other download waits for it (see set_rush).
+    ``compact``: aim for a sensible size instead of the biggest copy (release.compact). ``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
     replaced once the new one is complete on the drive."""
     with _LOCK:
         _load()
@@ -283,11 +284,51 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
             _JOBS[j["id"]] = j
             _save()
     if paused is not None:
-        if origin != "autopilot":
+        if rush:
+            set_rush(paused["id"])
+        if origin != "autopilot" or rush:
             resume(paused["id"])
         return paused
-    start(j["id"], now=origin != "autopilot")     # a click starts at once; autopilot's films take a runner when one is free
+    if rush:
+        set_rush(j["id"])
+    start(j["id"], now=origin != "autopilot" or rush)     # a click starts at once; autopilot's films take a runner when one is free
     return j
+
+
+def set_rush(job_id: str, on: bool = True) -> dict | None:
+    """Rush a film: it takes the first runner, never queues for a TorBox place or drive space behind other films, and
+    while it downloads to the PC every other film's download or copy stops where it is (keeping what it has) so it
+    gets the whole line. The rest carry on by themselves once it's in Plex. Plex playback still holds it like any film.
+    ``on=False`` makes it an ordinary film again."""
+    with _LOCK:
+        _load()
+        j = _JOBS.get(job_id)
+        if not j:
+            return None
+        if bool(j.get("rush")) == on:
+            return j
+        if on:
+            j["rush"] = True
+        else:
+            j.pop("rush", None)
+        _upd(j, msg="rushed: it goes first and every other download waits for it" if on else "no longer rushed")
+        waiting = on and job_id in _PENDING   # start() takes it out of the line
+    with _TURN:
+        _TURN.notify_all()             # films waiting for a TorBox place or drive space look again
+    if waiting:
+        start(job_id, now=True)
+    return j
+
+
+def _rush_ahead(j: dict) -> str:
+    """The title of a rushed film downloading to the PC right now that this film must make way for, or ''."""
+    if j.get("rush"):
+        return ""
+    with _LOCK:
+        for x in _JOBS.values():
+            if x.get("rush") and x["id"] != j.get("id") and x.get("status") == "downloading":
+                return x.get("title") or "a rushed film"
+    return ""
 
 
 def retry(job_id: str) -> dict | None:
@@ -575,6 +616,8 @@ def _take_turn(j: dict, back: bool = False) -> None:
         told = None
         try:
             while True:
+                if j.get("rush"):      # rushed while it waited
+                    break
                 room = _room(s)        # films that don't fit step aside, so smaller ones can fill the space that's left
                 able = [i for i in _WAIT if i in _JOBS and _fits(_JOBS[i], room)]
                 if j["id"] in able and (ready or j["id"] in _READY or (len(_HOLD) < cap and min(able, key=_WAIT.get) == j["id"])):
@@ -1590,8 +1633,10 @@ def _copy_home(j: dict, s) -> None:
                     q.stop(h)
             if p >= best + 0.005:
                 best, since = p, time.time()
+            ahead = "" if go or _held() else _rush_ahead(j)
             why = ("downloading to your PC" if go else hold.MSG if hold.on() else
-                   "on hold while a film plays in Plex" if _held() else "waiting its turn to download to your PC")
+                   "on hold while a film plays in Plex" if _held() else
+                   f"waiting while {ahead} (rushed) downloads first" if ahead else "waiting its turn to download to your PC")
             if go and time.time() - since > SLOW_FOR:
                 _step_aside(j)
                 why = "hardly anyone is sharing it right now; it keeps trying"
@@ -1968,6 +2013,8 @@ def _wait_for_film(j: dict) -> None:
 def _my_lane(j: dict) -> bool:
     if j.get("rush"):
         return True
+    if _rush_ahead(j):                 # a rushed film gets the whole line; this one stops where it is and waits
+        return False
     n = _side_by_side()
     with _LOCK:
         return j["id"] in _LANES[:n]
@@ -2010,13 +2057,16 @@ def _step_aside(j: dict) -> None:
 
 
 def _wait_lane(j: dict) -> None:
-    told = False
+    told = None
     while not _my_lane(j):
         if _stopped(j):
             raise InterruptedError
-        if not told:
-            told = True
-            _upd(j, msg="waiting its turn to copy to your PC" + (f" (going easier while {pc._S['why']})" if pc._S["why"] else ""))
+        ahead = _rush_ahead(j)
+        msg = (f"waiting while {ahead} (rushed) downloads first" if ahead else
+               "waiting its turn to copy to your PC" + (f" (going easier while {pc._S['why']})" if pc._S["why"] else ""))
+        if msg != told:
+            told = msg
+            _upd(j, msg=msg)
         SHUTDOWN.wait(1)
 
 

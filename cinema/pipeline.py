@@ -257,6 +257,12 @@ def run(validate_model: bool = True, log=print) -> dict:
     eng = Engine(cols, seed=SETTINGS.seed).fit(X, E, target, tune=True, w=w,
                                                cal_w=recency_weights(d_all, CALIBRATION_HALF_LIFE), order=d_all)
     log(f"final model: half-life {hl}, alpha {eng.ridge.alpha}")
+    from . import genrebias
+    try:
+        genre_off = genrebias.learn(films, y, d_all, th, E, offsets if use_lists else None, seed=SETTINGS.seed, log=log)
+    except Exception as e:                     # a correction, not the model: recommendations go ahead without it
+        log(f"genre correction skipped: {e}")
+        genre_off = {}
     log("bootstrapping coefficients …")
     boot = bootstrap_ridge(X, target, eng.ridge, B=200, seed=SETTINGS.seed, w=w)
     oof = eng.oof_ens
@@ -322,7 +328,8 @@ def run(validate_model: bool = True, log=print) -> dict:
             pool.append(f)
     log(f"pool: {len(pool)} films; excluded {excluded}")
     b_now = float(causal_mean(d, y, np.array([days(np.array([np.datetime64(today)]))[0]]))[0])
-    feed = recommend(eng, fs, cols, X, E, y, films, pool, b_now, crowd_model, boot, hyps, wl_ids, curated_ids, version, log)
+    feed = recommend(eng, fs, cols, X, E, y, films, pool, b_now, crowd_model, boot, hyps, wl_ids, curated_ids, version, log,
+                     genre_offsets=genre_off)
     outcomes = ledger_outcomes(films_df)
     from . import shown as shown_mod
     try:                                   # how each list you actually use has done, from what you rated afterwards
@@ -490,7 +497,7 @@ def run(validate_model: bool = True, log=print) -> dict:
                  "user": SETTINGS.letterboxd_user, "n_watched": int(len(films_df)), "n_rated": int(films_df["rating"].notna().sum()),
                  "n_train": int(len(y)), "n_pool": len(pool), "b_now": round(b_now, 3),
                  "mean_rating": round(float(y.mean()), 3), "lexicon_version": lexicon.LEXICON_VERSION,
-                 "uses_list_tiebreaks": bool(use_lists), "pool_excluded": excluded, "recency_half_life_days": hl, "movielens": cf_decision, "seconds": round(time.time() - t0),
+                 "uses_list_tiebreaks": bool(use_lists), "pool_excluded": excluded, "recency_half_life_days": hl, "genre_offsets": genre_off, "movielens": cf_decision, "seconds": round(time.time() - t0),
                  "features": registry.describe(),
                  "sources": [
                      {"name": "Your Letterboxd export + RSS", "tier": "T0", "use": "ratings, dates, reviews, lists"},

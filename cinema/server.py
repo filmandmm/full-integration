@@ -429,8 +429,14 @@ class Handler(SimpleHTTPRequestHandler):
             up = body.get("upgrade")      # release names, best first: fetch exactly these in place of the copy in Plex
             up = [str(x) for x in up if str(x).strip()] if isinstance(up, list) else None
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
-                            body.get("hash") or None, upgrade=up or None)
+                            body.get("hash") or None, upgrade=up or None, rush=bool(body.get("rush")))
             return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
+        if self.path == "/api/plex/rush":
+            from .acquire import jobs
+            j = jobs.set_rush(str(body.get("id") or ""), body.get("on", True) is not False)
+            if not j:
+                return self._json(404, {"error": "no such job"})
+            return self._json(200, {"id": j["id"], "rush": bool(j.get("rush"))})
         if self.path in ("/api/plex/pause", "/api/plex/resume"):
             from .acquire import jobs
             f = jobs.pause if self.path.endswith("pause") else jobs.resume

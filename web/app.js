@@ -1256,7 +1256,7 @@
         <div class="dl-bar"><i style="width:${j.status === "done" || j.status === "in_plex" ? 100 : p}%"></i></div>
         ${j.error ? `<div class="small bad">${h(j.error)}</div>` : last && !onHold(j) ? `<div class="small muted">${h(last)}</div>` : ""}
         ${j.where ? `<div class="small dl-path">${h(j.where)}</div>` : ""}
-        ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
+        ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy || j.status === "paused" ? `<button class="btn${j.rush ? " primary" : ""}" data-rush="${h(j.id)}" data-on="${j.rush ? 0 : 1}" title="${j.rush ? "Let it queue like any other film" : "Download this one first: every other film waits for it"}">${j.rush ? "Rushed ✓" : "Rush"}</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
     const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused" || j.status === "asking";
     const act = js.filter(live).sort((a, b) => (b.status === "asking") - (a.status === "asking")), rest = js.filter((j) => !live(j));
     return head + (act.length ? `<h2 class="sec-h">On the way (${act.length})</h2>${act.map(row).join("")}` : "") + (rest.length ? `<h2 class="sec-h">Finished</h2>${rest.slice(0, 30).map(row).join("")}` : "");
@@ -1407,7 +1407,7 @@
   }
 
   document.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-pauseall],[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-sizebig],[data-sizesmall],[data-reveal],[data-retry],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
+    const el = ev.target.closest("[data-pauseall],[data-plex],[data-plexrel],[data-plexpick],[data-plexcancel],[data-sizebig],[data-sizesmall],[data-reveal],[data-retry],[data-rush],[data-pause],[data-resume],[data-tab],[data-film],[data-disc],[data-taste],[data-role],[data-person],[data-pm],[data-close],[data-star],[data-save],[data-act],[data-reason],[data-job],[data-win],[data-rec],[data-tk],[data-trait],[data-trait-name],[data-cnote],[data-fav],[data-favdir],[data-favmin],[data-fp],[data-more],[data-fm],[data-pal],#copyfb,#lbexport,#ponly");
     if (!el) return;
     if (el.dataset.plex) { ev.preventDefault(); ev.stopPropagation(); return plexAdd(Number(el.dataset.plex), el.dataset.pt, el.dataset.py); }
     if (el.dataset.plexrel) return plexReleases(Number(el.dataset.plexrel));
@@ -1422,6 +1422,7 @@
       if (S.tab === "downloads") render();
       return refreshPlex();
     }
+    if (el.dataset.rush) { const on = el.dataset.on === "1"; try { await fetch("api/plex/rush", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.rush, on }) }); toast(on ? "Rushed: it goes first and the rest wait for it" : "No longer rushed"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }
     if (el.dataset.pause || el.dataset.resume) { const op = el.dataset.pause ? "pause" : "resume"; try { await fetch("api/plex/" + op, { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.pause || el.dataset.resume }) }); toast(op === "pause" ? "Paused" : "Resumed"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }
     if (el.dataset.retry) { try { await fetch("api/plex/retry", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.retry }) }); toast("Trying again"); } catch { /* offline */ } return refreshPlex(); }
     if (el.dataset.sizebig || el.dataset.sizesmall) { try { await fetch("api/plex/size", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ id: el.dataset.sizebig || el.dataset.sizesmall, big: !!el.dataset.sizebig }) }); toast("Got it"); } catch { toast("Couldn't reach your PC"); } return refreshPlex(); }

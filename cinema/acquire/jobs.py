@@ -373,6 +373,10 @@ def resume_unfinished() -> int:
     return len(todo)
 
 
+# A torrent TorBox reports finished but whose files never reached its storage gets this long before it is swapped.
+LOST_FILES_MIN = 20
+LOST_FILES_MSG = "TorBox finished it but hasn't made the files available yet"
+
 # ------------------------------------------------------------------ runner threads
 # Each running film has its own thread. Hundreds of films resumed at start-up, or retried by self-heal, would otherwise
 # each get one at once (most of them only waiting their turn). At most MAX_RUNNERS run; the rest wait here, unstarted,
@@ -1763,14 +1767,21 @@ def _torbox(j: dict, s, tb) -> None:
                     _seed_update(j, finished_at=time.time())    # a private tracker's seeding window starts now
                     break
                 p = float(t.get("progress") or 0)
+                # TorBox finished the torrent but never put its files in storage (download_finished, no files,
+                # shown as "stalled (no seeds)"): reannouncing is refused and waiting brings nothing, so it gets
+                # LOST_FILES_MIN and is then swapped like a stall instead of holding a runner for stall_hours.
+                lost = bool(t.get("download_finished")) and not t.get("files")
+                extra = {"msg": LOST_FILES_MSG} if lost and j.get("msg") != LOST_FILES_MSG else {}
                 _upd(j, progress=round(p * 0.5, 3), torbox_state=t.get("download_state"), eta=t.get("eta"),
-                     speed=t.get("download_speed"))
+                     speed=t.get("download_speed"), **extra)
                 # stall guard: if it gains under 2% in stall_hours (20 min when stuck at <1% with 0 B/s — even with
                 # ghost seeders — or 1 h below 90%), stop it on TorBox (frees the slot without deleting anything) and
                 # swap to the next-best release. Persisted on the job so restarts never reset the stall clock.
                 now_t = time.time()
                 dead = p < 0.01 and not t.get("download_speed")
                 limit = min(s.stall_hours, (20 / 60) if dead else 1) if p < 0.9 else s.stall_hours
+                if lost:
+                    limit = min(limit, LOST_FILES_MIN / 60)
                 best_p = j.get("_best_p")
                 if best_p is None:
                     j["_best_p"] = p
@@ -1782,7 +1793,7 @@ def _torbox(j: dict, s, tb) -> None:
                 else:
                     since = float(j.get("stall_since") or j.get("_best_t") or now_t)
                     j["_best_t"] = j["stall_since"] = since
-                if not j.get("_nudged") and now_t - since > 10 * 60:
+                if not lost and not j.get("_nudged") and now_t - since > 10 * 60:
                     j["_nudged"] = True                    # stuck: look for seeds again and start it back up first
                     for op in ("reannounce", "resume"):
                         try:
@@ -1807,7 +1818,9 @@ def _torbox(j: dict, s, tb) -> None:
                     if not left:
                         raise RuntimeError("every release stalled on TorBox (no seeds); stopped there, nothing deleted")
                     _upd(j, status="adding", torbox_id=None, torbox_hash=None, torbox_state=None, progress=0.0,
-                         msg=f"stalled for {limit * 60:.0f} min with no progress; stopped it on TorBox and trying the next-best release")
+                         msg=("TorBox finished it but never made the files available; trying the next-best release"
+                              if lost else f"stalled for {limit * 60:.0f} min with no progress; stopped it on TorBox "
+                                           "and trying the next-best release"))
                     again = True
                     break
                 if time.time() - t0 > s.wait_hours * 3600:

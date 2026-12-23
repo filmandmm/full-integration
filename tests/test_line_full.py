@@ -82,6 +82,9 @@ def test_starts_at_two_after_a_restart():
 def test_copies_report_their_bytes_and_free_their_lane(q, monkeypatch, tmp_path):  # noqa: F811
     _fresh(monkeypatch, lanes=4, busy=0)
     monkeypatch.setattr(pc, "start", lambda: None)
+    # a pc-load thread left running by an earlier test would drain _S["bytes"] on its 15 s tick mid-assertion
+    monkeypatch.setattr(pc, "measure", lambda: {})
+    monkeypatch.setattr(pc, "step", lambda m, now=None: pc._S["lanes"])
     monkeypatch.setattr(jobs.watching, "holding", lambda now=None: "")
     monkeypatch.setattr(jobs, "_LANES", [])
     inside = []

@@ -606,7 +606,8 @@ def _remember_abandoned(found: dict[int, dict]) -> None:
 # Cedric (2026-12-23), after Trespass came from Next's close matches to Hard Target: "that was a perfect
 # recommendation and more like that should take download priority", then: "less about the director and more about
 # exposing me to lesser known directors like that which are still clearly highly capable filmmakers. I do not watch
-# the same directors in close proximity". So after a film you loved, its closest Next matches are rushed, each by a
+# the same directors in close proximity". So after a film you loved, its closest Next matches are added ahead of the
+# shelf (never rushed: only Cedric rushes a film, 2026-12-24), each by a
 # different director who is neither famous nor one you've watched lately.
 FOLLOW_N = 3              # follow-ups fetched for each film you loved
 FOLLOW_DAYS = 7           # only for a film watched in the last week
@@ -974,16 +975,17 @@ def step(force: bool = False) -> str:
                         f"of it (keeping {S['min_free_gb']:.0f} GB free)")
         if S["target_tb"] and S["target_tb"] - used - coming < BIG_TB:
             return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
-        if fu:                            # rushed: it goes ahead of every other download, the shelf and the lanes
+        if fu:                            # ahead of the shelf and the lanes, but never rushed: Cedric (2026-12-24) "rush tags
+                                          # need to be removed unless explicitly told to apply ... nothing else needs rushed"
             why = f"close match to {fu['seed_t']}, which you loved"
             j = jobs.submit(fu["id"], fu["t"], int(str(fu.get("y") or 0)[:4]) or None, max_gb=S["max_gb"], origin="autopilot",
-                            why=why, compact=True, rush=True)
+                            why=why)       # never rushed; the copy: tier.decide, as for every film
             st["history"].append({"tmdb": fu["id"], "title": fu["t"], "year": fu.get("y"), "why": why, "job": j["id"],
                                   "source": "follow", "seed": fu["seed"], "t": time.time(), "day": today,
                                   "c": fu.get("c"), "g": fu.get("g"), "dir": fu.get("dir"), "y": fu.get("y"),
                                   "p": fu.get("p"), "mu": fu.get("mu")})
             _write(st)
-            return _msg(f"rushing {fu['t']} ({fu.get('y')}): {why}")
+            return _msg(f"adding {fu['t']} ({fu.get('y')}): {why}")
         prefer_plan = _last_was_listed(st)
         f, listed = None, False
         if prefer_plan:
@@ -996,14 +998,12 @@ def step(force: bool = False) -> str:
             listed = f is not None
         if not f and not prefer_plan:
             f = next(iter(plan(1, S)), None)
-        big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
         if not f and _T.get("blind"):
             return _msg(f"waiting: {_T['blind']}")
         if not f:
             return _msg("nothing left to add above your quality floor")
         # films on your list have no size cap here
-        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"],
-                        compact=not big)
+        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
         st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
                               "source": "list" if listed else "plan",
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),

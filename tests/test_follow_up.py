@@ -1,4 +1,4 @@
-"""After a film you loved, autopilot rushes its closest Next matches by lesser-known directors you haven't watched
+"""After a film you loved, autopilot adds its closest Next matches (never rushed) by lesser-known directors you haven't watched
 lately (Trespass, 2026-12-23): one per director, never a famous one, and at most three per film."""
 import time
 
@@ -83,8 +83,9 @@ def test_the_crowd_has_to_rate_it_well_too(fake):
     assert autopilot.follow_up(st(), LIB, NOW)["id"] == 31
 
 
-def test_autopilot_steps_follow_up_by_rushing_the_match(fake, monkeypatch, tmp_path):
-    """step() submits the follow-up rushed, ahead of the shelf, and records it with its seed film."""
+def test_autopilot_steps_follow_up_ahead_of_the_shelf_but_never_rushed(fake, monkeypatch, tmp_path):
+    """step() submits the follow-up ahead of the shelf, records it with its seed film, and never rushes it: only the
+    owner rushes a film (2026-12-24)."""
     from tests.test_autopilot import _setup
     _setup(monkeypatch, tmp_path, [])
     fake["items"] = [item(12, "Quiet")]
@@ -98,5 +99,5 @@ def test_autopilot_steps_follow_up_by_rushing_the_match(fake, monkeypatch, tmp_p
     monkeypatch.setattr(autopilot.hold, "on", lambda: False)
     autopilot.update_settings({"enabled": True, "shelf": 0, "min_free_gb": 100})
     msg = autopilot.step()
-    assert msg.startswith("rushing Film 12") and got == [(12, True)]
+    assert msg.startswith("adding Film 12") and got == [(12, None)]
     assert autopilot.state()["history"][-1]["source"] == "follow" and autopilot.state()["history"][-1]["seed"] == 1

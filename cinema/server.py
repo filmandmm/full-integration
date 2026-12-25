@@ -408,13 +408,16 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
         if self.path == "/api/plex/add":
-            from .acquire import jobs
+            from .acquire import jobs, tier
             try:
                 tid = int(body.get("tmdb_id"))
             except (TypeError, ValueError):
                 return self._json(400, {"error": "tmdb_id required"})
             y = body.get("year")
             yr = int(y) if str(y or "").isdigit() else None
+            q = body.get("quality")    # showcase / standard / light; left out, the film is weighed (acquire/tier.py)
+            if q is not None and q not in tier.TIERS:
+                return self._json(400, {"error": "quality is showcase, standard or light"})
             # Cedric (2026-12-22): never fetch a film he's seen "unless instructed". A click in the app is his
             # instruction (seen_ok); so is asking for a better copy of a film he has (upgrade). Anything else is checked.
             if not body.get("seen_ok") and not body.get("upgrade"):
@@ -429,7 +432,7 @@ class Handler(SimpleHTTPRequestHandler):
             up = body.get("upgrade")      # release names, best first: fetch exactly these in place of the copy in Plex
             up = [str(x) for x in up if str(x).strip()] if isinstance(up, list) else None
             j = jobs.submit(tid, str(body.get("title") or ""), int(y) if str(y or "").isdigit() else None,
-                            body.get("hash") or None, upgrade=up or None, rush=bool(body.get("rush")))
+                            body.get("hash") or None, upgrade=up or None, rush=bool(body.get("rush")), quality=q)
             return self._json(202, {k: v for k, v in j.items() if k != "candidates"})
         if self.path == "/api/plex/rush":
             from .acquire import jobs

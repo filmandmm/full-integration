@@ -487,7 +487,7 @@ def test_retry_keeps_the_original_requests_choices(srv, monkeypatch):
     assert code == 202
     assert got["a"] == (9, "Film", 1990)
     assert got["k"] == {"pick_hash": "abc", "max_gb": 35.0, "origin": "autopilot", "why": "variety", "upgrade": None,
-                        "compact": True}
+                        "compact": True, "quality": None}      # no copy chosen for it yet (tier.py)
 
 
 # ---------------------------------------------------------------- recommender caches, pool balance, kernel

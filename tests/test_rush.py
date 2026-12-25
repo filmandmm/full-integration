@@ -120,3 +120,12 @@ def test_the_rush_endpoint_and_add_with_rush(q, monkeypatch):
         assert _post(base, "/api/plex/rush", {"id": "a"}, {"Origin": "http://evil.example"})[0] == 403
     finally:
         srv.shutdown()
+
+
+def test_autopilots_rush_goes_first_but_stops_nothing(q):
+    other, match = q("other"), q("Close Match", origin="autopilot")
+    jobs.set_rush("Close Match")
+    assert jobs._my_lane(match) and jobs._my_lane(other) and jobs._rush_ahead(other) == ""
+    mine = q("Cliff Booth", origin="button")
+    jobs.set_rush("Cliff Booth")                  # one you rushed still has the whole line
+    assert not jobs._my_lane(other) and jobs._rush_ahead(other) == "Cliff Booth"

@@ -50,9 +50,9 @@ AGAIN = 7 * 86400                         # a film that couldn't be seeded is lo
 UP_FOR = 120                              # qBittorrent counts as up while its last good answer is this recent
 RECOVER_TRIES, RECOVER_WITHIN = 3, 6 * 3600   # a seed that keeps stopping is started again this often, then reported
 def _fresh() -> dict:
-    return {"thread": None, "repay": None, "ready": None, "limit": None, "down_since": None, "launched": 0.0, "last": {},
+    return {"thread": None, "repay": None, "ready": None, "limit": None, "dl_limit": None, "down_since": None, "launched": 0.0, "last": {},
             "skip": {}, "kicked": {}, "q": None, "last_ok": 0.0, "error": "", "auth": "", "beat": 0.0, "restarted": False,
-            "limited": set(), "running": None, "recover": {}, "recoveries": 0, "queueing": False, "kv": {}, "said_gone": set(), "verified": {}}
+            "limited": set(), "running": None, "downloading_hashes": set(), "recover": {}, "recoveries": 0, "queueing": False, "kv": {}, "said_gone": set(), "verified": {}}
 
 
 _S: dict = _fresh()
@@ -301,6 +301,10 @@ class Qbit:
     def torrent_upload_limit(self, hashes: list[str], bytes_s: int) -> None:
         self._post("torrents/setUploadLimit", hashes="|".join(hashes), limit=int(bytes_s))
 
+    def torrent_download_limit(self, hashes: list[str], bytes_s: int) -> None:
+        """Per-torrent download limit on cinema torrents only (0 = unlimited). Never touches global qBit settings."""
+        self._post("torrents/setDownloadLimit", hashes="|".join(hashes), limit=int(bytes_s))
+
 
 def stopped(t: dict) -> bool:
     return str(t.get("state")).startswith(("paused", "stopped"))
@@ -359,7 +363,7 @@ def client(s=None) -> Qbit:
     _S.update(down_since=None, last_ok=time.time(), error="", auth="password" if q.cookie else "localhost bypass")
     if _S["ready"] != (s.qbit_url, v):
         _S["ready"] = (s.qbit_url, v)
-        _S["limited"], _S["limit"] = set(), None
+        _S["limited"], _S["limit"], _S["dl_limit"] = set(), None, None
         try:
             _S["queueing"] = bool(q.prefs().get("queueing_enabled"))
         except (HTTPError, BadAnswer):
@@ -440,7 +444,10 @@ def live_qbit_state(s=None, q: Qbit | None = None) -> dict[str, dict]:
             _S["verified"].pop(h, None)
         out[h] = {"hash": h, "name": str(t.get("name") or ""), "progress": prog, "state": st,
                   "seeding": seeding, "downloading": downloading, "working": working,
-                  "tracker": tr_status, "tracker_msg": tr_msg}
+                  "tracker": tr_status, "tracker_msg": tr_msg,
+                  "size": int(t.get("size") or 0), "completed": int(t.get("completed") or 0),
+                  "amount_left": int(t.get("amount_left") or 0), "dlspeed": int(t.get("dlspeed") or 0),
+                  "upspeed": int(t.get("upspeed") or 0), "eta": int(t.get("eta") or 0)}
     return out
 
 
@@ -457,7 +464,10 @@ def link(src: Path, dst: Path, s=None) -> None:
             raise OSError("source and destination are on different volumes")
         os.link(src, dst)
     except OSError as e:
-        need, keep = src.stat().st_size, float(getattr(s or load(), "min_free_gb", 50)) * 1e9
+        from . import storage
+        cfg = s or load()
+        need = src.stat().st_size
+        keep = storage.effective_reserve_gb(cfg) * 1e9
         if shutil.disk_usage(dst.parent).free - need < keep:
             raise RuntimeError(f"couldn't give {src.name} a second name in {dst.parent} ({e}), and a copy would leave less "
                                f"than {keep / 1e9:.0f} GB free. Put HOME_SEED_DIR on the same drive as the films") from None
@@ -520,10 +530,13 @@ def owed(s, tb, have: set[str] = frozenset()) -> list[dict]:
         r = rows.get(h) or {}
         if str(t.get("download_state") or "").startswith("cached") or float(t.get("ratio") or 0) >= s.private_min_ratio:
             continue
-        if r and not _listed(r.get("tracker"), s):
+        held = bool(t.get("active"))
+        # Inactive historical seeds are restricted to HOME_TRACKERS; active TorBox slot-holders from ANY configured
+        # private tracker (e.g. seedpool) are also eligible so qBittorrent can take over seeding and free TorBox slots.
+        if r and not held and not _listed(r.get("tracker"), s):
             continue
         out.append({"hash": h, "name": str(t.get("name") or r.get("name") or ""), "size": t.get("size") or 0,
-                    "tracker": r.get("tracker"), "files": t["files"], "held": bool(t.get("active"))})
+                    "tracker": r.get("tracker"), "files": t["files"], "held": held})
     return sorted(out, key=lambda x: (not x["held"], x["size"]))
 
 
@@ -566,8 +579,12 @@ def _film_file(files: list[dict]) -> int | None:
 def find_torrent(s, o: dict) -> bytes | None:
     """The same torrent (same hash) from its tracker, through Prowlarr."""
     head = {"X-Api-Key": s.prowlarr_key}
-    ids = [r["id"] for r in request("GET", f"{s.prowlarr_url}/api/v1/indexer", headers=head, timeout=30) or []
-           if _listed(r.get("name"), s)]
+    all_idx = request("GET", f"{s.prowlarr_url}/api/v1/indexer", headers=head, timeout=30) or []
+    trk = str(o.get("tracker") or "").strip().lower()
+    trk_tok = trk.split("(")[0].strip() if trk else ""
+    ids = [r["id"] for r in all_idx if trk_tok and trk_tok in str(r.get("name") or "").lower()]
+    if not ids:
+        ids = [r["id"] for r in all_idx if _listed(r.get("name"), s)]
     if not ids:
         return None
     full = re.sub(r"[._]+", " ", re.sub(r"\.(mkv|mp4)$", "", o["name"])).strip()
@@ -985,6 +1002,7 @@ def tend(q: Qbit, s) -> None:
     if running != (_S["running"] or set()):
         _S["limit"] = None                           # new seeds get their share of the upload cap at once
     _S["running"] = running
+    _S["downloading_hashes"] = {d["hash"] for d in dl_rows}
     mine = [t for t in ts if str(t.get("hash")).lower() in running]
     _S["last"].update(t=now, broken=broken, seeding=len(running), downloading=len(dl_rows), downloads=dl_rows,
                       done=done, torrents=rows,
@@ -1033,6 +1051,33 @@ def _limit(q: Qbit, s) -> None:
         _S["limit"] = key
 
 
+def balance_download_limit(q: Qbit | None = None, s=None) -> int:
+    """Dynamically share downlink bandwidth between TorBox copies and cinema-category qBittorrent downloads.
+    Sets per-torrent download limits ONLY on active cinema downloading torrents (0 = unlimited when TorBox is idle).
+    Returns the aggregate cap applied (0 = unlimited)."""
+    from . import load as pc
+    if not hasattr(q, "torrent_download_limit"):
+        return 0
+    s = s or load()
+    with _LOCK:
+        dl_hs = sorted(_S.get("downloading_hashes") or ())
+    if not dl_hs:
+        _S["dl_limit"] = None
+        return 0
+    tb_busy = int(pc._S.get("tb_busy") or 0) > 0
+    cap = pc.qbit_download_cap_bytes(torbox_active=tb_busy, home_active=True)
+    # Per-torrent cap: give each active torrent a fair slice (or 0 for unlimited when TorBox isn't copying)
+    per = 0 if cap <= 0 else max(500_000, cap // max(1, len(dl_hs)))
+    key = (per, tuple(dl_hs))
+    if key != _S.get("dl_limit"):
+        try:
+            q.torrent_download_limit(dl_hs, per)
+            _S["dl_limit"] = key
+        except Exception as e:
+            LOG.debug("balance_download_limit failed: %s", e)
+    return cap
+
+
 def workers() -> str:
     """ok | stopped | stalled: is the seeding worker alive and still going round?"""
     alive = all(_S.get(k) is not None and _S[k].is_alive() for k in ("thread", "repay"))
@@ -1067,6 +1112,7 @@ def _loop() -> None:
             if on(s):
                 q = client(s)
                 _limit(q, s)
+                balance_download_limit(q, s)
                 if time.time() - tended > TEND_EVERY:
                     tended = time.time()
                     tend(q, s)
@@ -1083,8 +1129,9 @@ def _repay_loop() -> None:
     from . import jobs
     while not SHUTDOWN.is_set():
         # While downloads are actively writing to the HDD, space out background hash-checks so D: isn't thrashed
-        # every 2 minutes (which knocks copy lanes down to 1 before load.CALM's 5-minute ramp-up can finish).
-        wait_s = 10 * 60 if jobs._LANES else REPAY_EVERY
+        # every 2 minutes; if TorBox slots are actively blocked by owed private seeds, take them over promptly (3 min).
+        slots_blocked = bool(jobs._SLOTS.get("owed")) and int(jobs._SLOTS.get("active") or 0) >= int(jobs._SLOTS.get("slots") or 10)
+        wait_s = 3 * 60 if slots_blocked else (10 * 60 if jobs._LANES else REPAY_EVERY)
         if SHUTDOWN.wait(wait_s):
             break
         try:

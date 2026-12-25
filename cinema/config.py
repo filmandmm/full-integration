@@ -26,6 +26,8 @@ def background_threads() -> list[threading.Thread]:
 
 
 def _load_dotenv() -> None:
+    if os.environ.get("CINEMA_NO_DOTENV") in ("1", "true", "yes"):
+        return
     env = ROOT / ".env"
     if env.exists():
         for line in env.read_text(encoding="utf-8-sig").splitlines():     # -sig: Notepad may add a BOM

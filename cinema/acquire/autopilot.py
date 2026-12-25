@@ -34,7 +34,7 @@ from pathlib import Path
 
 from ..config import PATHS, SHUTDOWN, register_thread
 from ..io_utils import backup_path
-from . import hold, home, jobs, store
+from . import hold, home, jobs, storage, store
 from . import load as pc
 from .settings import load
 
@@ -566,11 +566,19 @@ def _digital(tid: int) -> bool:
     return ok
 
 
+def _year_int(v) -> int | None:
+    """Coerce a year (int, float, or string like '2024' or '2024-05-01') to int, or None."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, int):
+        return v or None
+    s = str(v).strip()[:4]
+    return int(s) if s.isdigit() and int(s) > 0 else None
+
+
 def _recent_year(y) -> bool:
-    try:
-        return int(y or 0) >= int(time.strftime("%Y")) - NEW_YEARS
-    except (TypeError, ValueError):
-        return False
+    yi = _year_int(y)
+    return yi is not None and yi >= int(time.strftime("%Y")) - NEW_YEARS
 
 
 def _owed_new(new: bool, so_far: list[bool]) -> float:
@@ -692,7 +700,8 @@ def _sim(a: dict, b: dict) -> float:
     ca, cb = (a.get("c") or [None])[0], (b.get("c") or [None])[0]
     if ca and ca == cb and ca != "US":        # as on the other pages, only the US may come up often
         s += 0.45
-    if a.get("y") and b.get("y") and a["y"] // 10 == b["y"] // 10:
+    ya, yb = _year_int(a.get("y")), _year_int(b.get("y"))
+    if ya and yb and ya // 10 == yb // 10:
         s += 0.3
     if a.get("l") and a.get("l") == b.get("l"):
         s += 0.2
@@ -712,8 +721,9 @@ def _why(f: dict, lib: dict, picked: list[dict]) -> str:
     if c:
         have = max(lib["countries"].get(c, 0), lib["countries"].get(_cname(c), 0))
         bits.append(f"{_cname(c)}: {'none in your Plex yet' if have == 0 else f'only {have} in your Plex' if have < 5 else f'{have} in your Plex'}")
-    if f.get("y"):
-        dec = f["y"] // 10 * 10
+    fy = _year_int(f.get("y"))
+    if fy:
+        dec = fy // 10 * 10
         have = lib["decades"].get(dec, 0)
         bits.append(f"{dec}s" + (" (rare in your Plex)" if have < 5 else ""))
     if f.get("dir"):
@@ -794,7 +804,8 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
             red = max([_sim(f, p) for p in picked + recent] or [0.0])
             c = (f.get("c") or [None])[0]
             nov = 0.5 if c == "US" else (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
-            dnov = 1.0 if new else (1.0 - min(1.0, 6 * _lib_share(lib, "decades", f["y"] // 10 * 10))) if f.get("y") else 0.3
+            fy = _year_int(f.get("y"))
+            dnov = 1.0 if new else (1.0 - min(1.0, 6 * _lib_share(lib, "decades", fy // 10 * 10))) if fy else 0.3
             s = (0.6 * lam * (_owed(_kind(f["id"]), kinds) + _owed_language(f.get("l"), langs)) + 0.6 * _owed_new(new, news)
                  + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov)
                  + (WATCHLIST_BONUS if f.get("wl") and S["include_watchlist"] else 0))
@@ -824,15 +835,35 @@ BIG_TB = 0.095            # room there must be before a film is added: the large
                           # your list nor a good 4K Dolby Vision copy is held to max_gb
 
 
-def _coming_tb() -> float:
-    """What the films already on their way still have to add to the drive."""
-    left = 0.0
-    full = jobs.active_size_remaining()          # list_jobs() drops candidates, so sizes come from the queue itself
+def _jobs_for_storage() -> list[dict]:
+    """Merge jobs.list_jobs() with full raw records from jobs._JOBS so both production (full candidates/files)
+    and tests that monkeypatch jobs.list_jobs() produce accurate storage snapshots."""
+    raw = {j["id"]: j for j in jobs.all_jobs_raw() if j.get("id")}
+    out = []
     for j in jobs.list_jobs():
-        if j.get("status") in jobs.ACTIVE:
-            b = full[j["id"]] if j.get("id") in full else jobs.remaining_bytes(j)
-            left += b / 1e12 if b is not None else TYPICAL_TB
-    return left
+        jid = j.get("id")
+        if jid and jid in raw:
+            out.append({**raw[jid], **j})
+        else:
+            out.append(j)
+    return out
+
+
+def _committed_tb() -> float:
+    """Genuinely committed bytes that active downloads still have to write to the movies drive (in TB)."""
+    s = load()
+    snap = storage.snapshot(_jobs_for_storage(), s, active_space=dict(jobs._SPACE))
+    return snap["committed_bytes"] / 1e12
+
+
+def _coming_tb() -> float:
+    """Total estimated bytes for active + speculative queued jobs (in TB)."""
+    s = load()
+    snap = storage.snapshot(_jobs_for_storage(), s, active_space=dict(jobs._SPACE))
+    return (snap["committed_bytes"] + snap["speculative_bytes"]) / 1e12
+
+
+_DEFAULT_COMING_TB = _coming_tb
 
 
 def _used_tb() -> float | None:
@@ -929,8 +960,10 @@ def status() -> dict:
         hist.append({**h, "status": j.get("status"), "progress": j.get("progress"), "chosen": (j.get("chosen") or {}).get("title"),
                      "error": j.get("error")})
     lanes = in_flight_lanes(st, all_jobs)
+    s = load()
+    stor = storage.snapshot(jobs.all_jobs_raw(), s, ap_min_free_gb=S.get("min_free_gb"), active_space=dict(jobs._SPACE))
     return {"settings": S, "used_tb": _used_tb(), "shelf": counts, "active": counts.get("coming", 0), "lanes": lanes,
-            "free_gb": _free_gb(), "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
+            "storage": stor, "free_gb": _free_gb(), "last_run": _T["last_run"], "last_msg": _T["last_msg"], "history": hist,
             "library_size": (_T["lib"] or {}).get("n")}
 
 
@@ -969,7 +1002,7 @@ def step(force: bool = False) -> str:
         free, used = _free_gb(), _used_tb()
         if free is None or used is None:
             return _msg("waiting: the movies drive can't be read (unplugged?)")
-        coming = _coming_tb()             # films on their way have claimed their space, though the drive doesn't show it yet
+        coming = _coming_tb() if _coming_tb is not _DEFAULT_COMING_TB else _committed_tb()
         if free - 1000 * (coming + BIG_TB) < S["min_free_gb"]:
             return _msg(f"paused: only {free:.0f} GB free on the movies drive, and films on their way need {1000 * coming:.0f} GB "
                         f"of it (keeping {S['min_free_gb']:.0f} GB free)")
@@ -978,11 +1011,12 @@ def step(force: bool = False) -> str:
         if fu:                            # ahead of the shelf and the lanes, but never rushed: Cedric (2026-12-24) "rush tags
                                           # need to be removed unless explicitly told to apply ... nothing else needs rushed"
             why = f"close match to {fu['seed_t']}, which you loved"
-            j = jobs.submit(fu["id"], fu["t"], int(str(fu.get("y") or 0)[:4]) or None, max_gb=S["max_gb"], origin="autopilot",
+            fy = _year_int(fu.get("y"))
+            j = jobs.submit(fu["id"], fu["t"], fy, max_gb=S["max_gb"], origin="autopilot",
                             why=why)       # never rushed; the copy: tier.decide, as for every film
-            st["history"].append({"tmdb": fu["id"], "title": fu["t"], "year": fu.get("y"), "why": why, "job": j["id"],
+            st["history"].append({"tmdb": fu["id"], "title": fu["t"], "year": fy, "why": why, "job": j["id"],
                                   "source": "follow", "seed": fu["seed"], "t": time.time(), "day": today,
-                                  "c": fu.get("c"), "g": fu.get("g"), "dir": fu.get("dir"), "y": fu.get("y"),
+                                  "c": fu.get("c"), "g": fu.get("g"), "dir": fu.get("dir"), "y": fy,
                                   "p": fu.get("p"), "mu": fu.get("mu")})
             _write(st)
             return _msg(f"adding {fu['t']} ({fu.get('y')}): {why}")
@@ -1003,11 +1037,12 @@ def step(force: bool = False) -> str:
         if not f:
             return _msg("nothing left to add above your quality floor")
         # films on your list have no size cap here
-        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
-        st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
+        fy = _year_int(f.get("y"))
+        j = jobs.submit(f["id"], f["t"], fy, max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
+        st["history"].append({"tmdb": f["id"], "title": f["t"], "year": fy, "why": f["why"], "job": j["id"],
                               "source": "list" if listed else "plan",
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),
-                              "l": f.get("l"), "y": f.get("y"), "p": f.get("p"), "mu": f.get("mu")})
+                              "l": f.get("l"), "y": fy, "p": f.get("p"), "mu": f.get("mu")})
         _write(st)
         return _msg(f"adding {f['t']} ({f.get('y')}) [{n_shelf + 1}/{S['shelf']}]: {f['why']}")
 

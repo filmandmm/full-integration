@@ -284,7 +284,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/plex/status":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
-            from .acquire import hold, home, jobs
+            from .acquire import hold, home, jobs, storage
+            from .acquire import load as pc
             from .acquire.settings import load
             try:
                 from .acquire import autopilot
@@ -294,9 +295,12 @@ class Handler(SimpleHTTPRequestHandler):
                 unwatched = sorted(autopilot.owned_unwatched(L))
             except Exception:
                 lib, links, unwatched = [], {}, []
-            return self._json(200, {"config": load().public(), "jobs": jobs.list_jobs()[:60], "library": lib,
+            s_cfg = load()
+            stor = storage.snapshot(jobs.all_jobs_raw(), s_cfg, active_space=dict(jobs._SPACE))
+            return self._json(200, {"config": s_cfg.public(), "jobs": jobs.list_jobs_for_api(60), "library": lib,
                                     "plex_links": links, "unwatched": unwatched, "paused_all": hold.since(), "home": home.status(),
-                                    "torbox_slots": jobs.slots_telemetry(), "startup_problems": _problems()})
+                                    "torbox_slots": jobs.slots_telemetry(), "storage": stor, "throughput": pc.snapshot(),
+                                    "startup_problems": _problems()})
         if u.path == "/api/plex/releases":
             if not self._auth():
                 return self._json(401, {"error": "token required"})

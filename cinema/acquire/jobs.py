@@ -21,7 +21,7 @@ from pathlib import Path
 
 from ..config import PATHS, SHUTDOWN, register_thread
 from . import load as pc
-from . import hold, home, release, sources, store, tier, watching
+from . import hold, home, release, sources, storage, store, tier, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
@@ -33,10 +33,13 @@ _JOBS: dict[str, dict] = {}
 _STOP: set[str] = set()
 _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
-_LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
+_LANES: list[str] = []                          # films copying to the PC, in order; the first _side_by_side() TorBox + HOME_LANES private run
+_COOLDOWN: dict[str, float] = {}                # job id -> monotonic/epoch timestamp until transient backoff expires (in-memory only)
+_COOLDOWN_N: dict[str, int] = {}                # job id -> consecutive transient step-asides (reset on progress/finish/restart)
+COOLDOWN_BASE_S, COOLDOWN_MAX_S = 30.0, 300.0
+_LANE_EV = threading.Event()                    # pulsed when a lane frees so waiting copies/downloads wake immediately
 BIG_GB = 30                                     # with a film this size copying, one fewer runs side by side
-HOME_LANES = 6      # private downloads (qBittorrent) that run besides the copy lanes: they come from other people, not
-                    # TorBox, so they add to the total instead of sharing TorBox's speed (2026-12-24)
+HOME_LANES = 4      # private downloads (qBittorrent) that run besides TorBox copy lanes (balanced dynamically by home.balance_download_limit)
 SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
 TB_MAX: int | None = None                       # films downloading at TorBox at once; None = TORBOX_SLOTS (the plan's slots)
 _TURN = threading.Condition()                   # guards the two sets below
@@ -156,21 +159,47 @@ def _live_msg(j: dict, s=None) -> str:
     return raw
 
 
+def all_jobs_raw() -> list[dict]:
+    """Full in-memory job dicts (including candidates/files), for internal storage accounting."""
+    with _LOCK:
+        _load()
+        return [dict(j) for j in _JOBS.values()]
+
+
+def _format_job_for_api(j: dict, s) -> dict:
+    d = {k: v for k, v in j.items() if k not in ("candidates", "small", "trace")}
+    d["where"] = where(j)
+    d["lane"] = "private" if (j.get("home_hash") or home.owns(j.get("chosen") or {}, s)) else "public"
+    live = _live_msg(j, s)
+    d["live_msg"] = live
+    if _STALE_QUEUE_RE.match(str(d.get("msg") or "").strip()):
+        d["msg"] = live
+    return d
+
+
 def list_jobs() -> list[dict]:
     s = load()
     with _LOCK:
         _load()
-        out = []
+        return sorted((_format_job_for_api(j, s) for j in _JOBS.values()),
+                      key=lambda j: j.get("created", 0), reverse=True)
+
+
+def list_jobs_for_api(terminal_limit: int = 60) -> list[dict]:
+    """All live jobs (active, asking, paused) plus the newest ``terminal_limit`` finished/failed/cancelled jobs.
+    Never silently truncates active jobs behind newer paused or cancelled entries."""
+    s = load()
+    with _LOCK:
+        _load()
+        live_st = ACTIVE | {"asking", "paused"}
+        live = []
+        rest = []
         for j in _JOBS.values():
-            d = {k: v for k, v in j.items() if k not in ("candidates", "small", "trace")}
-            d["where"] = where(j)
-            d["lane"] = "private" if (j.get("home_hash") or home.owns(j.get("chosen") or {}, s)) else "public"
-            live = _live_msg(j, s)
-            d["live_msg"] = live
-            if _STALE_QUEUE_RE.match(str(d.get("msg") or "").strip()):
-                d["msg"] = live
-            out.append(d)
-        return sorted(out, key=lambda j: j.get("created", 0), reverse=True)
+            d = _format_job_for_api(j, s)
+            (live if j.get("status") in live_st else rest).append(d)
+    live.sort(key=lambda j: (not j.get("rush"), j.get("status") == "paused", -(j.get("created") or 0)))
+    rest.sort(key=lambda j: -(j.get("updated") or j.get("created") or 0))
+    return live + rest[:max(0, int(terminal_limit))]
 
 
 def get(job_id: str) -> dict | None:
@@ -417,9 +446,15 @@ def _ask_first(j: dict, good: list[dict]) -> bool:
 
 
 def resume_unfinished() -> int:
-    """Called at server start: continue jobs that were running when the server stopped."""
+    """Called at server start: continue jobs that were running when the server stopped.
+    Clears any legacy persisted `_stepped` counters so previously interrupted TorBox copies resume cleanly."""
     with _LOCK:
         _load()
+        _COOLDOWN.clear()
+        _COOLDOWN_N.clear()
+        for j in _JOBS.values():
+            if "_stepped" in j:
+                j.pop("_stepped", None)
         todo = sorted((j["id"] for j in _JOBS.values() if j["status"] in ACTIVE), key=_pending_key)
     for jid in todo:
         start(jid)
@@ -431,10 +466,10 @@ LOST_FILES_MIN = 20
 LOST_FILES_MSG = "TorBox finished it but hasn't made the files available yet"
 
 # ------------------------------------------------------------------ runner threads
-# Each running film has its own thread. Hundreds of films resumed at start-up, or retried by self-heal, would otherwise
-# each get one at once (most of them only waiting their turn). At most MAX_RUNNERS run; the rest wait here, unstarted,
-# and take the next free runner in the queue's own order. Films you press a button for never wait here.
-MAX_RUNNERS = 32
+# Each running film has its own thread. At most MAX_RUNNERS run; active I/O concurrency is tightly governed
+# by _WORKERS (4 searches), _side_by_side() (2-3 TorBox copies), and HOME_LANES (4 qBittorrent downloads), so
+# raising MAX_RUNNERS to 96 ensures large queues never strand active downloading/queued jobs in _PENDING.
+MAX_RUNNERS = 96
 _RUNNERS = [0]                                  # threads running _run() now (guarded by _LOCK)
 _PENDING: list[str] = []                        # job ids waiting for a runner
 
@@ -572,10 +607,12 @@ def _cap(j: dict) -> float | None:
 
 # ------------------------------------------------------------------ room on the drive
 def _room(s) -> float:
-    """Bytes that can still be written before the drive reaches the space you want left free. A drive that can't be
-    read (unplugged) has no room: copies wait for it instead of assuming endless space."""
+    """Bytes that can still be written before the drive reaches the authoritative free-space floor
+    (max of MIN_FREE_GB and Autopilot's saved min_free_gb, e.g. 1,000 GB). A drive that can't be read
+    (unplugged) has no room: copies wait for it instead of assuming endless space."""
     try:
-        return shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free - s.min_free_gb * 1e9
+        reserve_gb = storage.effective_reserve_gb(s)
+        return max(0.0, shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free - reserve_gb * 1e9)
     except OSError:
         return 0.0
 
@@ -583,10 +620,8 @@ def _room(s) -> float:
 def _need(j: dict) -> float:
     if j["id"] in _SPACE:
         return _SPACE[j["id"]]
-    if j.get("files"):
-        return sum(f.get("size") or 0 for f in release.pick_files(j["files"]))
-    c = j.get("chosen") if j.get("torbox_id") and j.get("chosen") else (j.get("candidates") or [{}])[0]
-    return c.get("size") or 0
+    rem, _part, known = storage.job_remaining_bytes(j, load() if j.get("files") else None)
+    return float(rem) if known else 0.0
 
 
 def _fits(j: dict, room: float) -> bool:
@@ -623,9 +658,10 @@ def _claim_room(j: dict, s, need: float) -> None:
 
 
 def _no_room(s, need: float) -> str:
-    free = _room(s) / 1e9 + s.min_free_gb
+    floor_gb = storage.effective_reserve_gb(s)
+    free = _room(s) / 1e9 + floor_gb
     ahead = need <= _room(s)          # it would fit, but films ahead of it have claimed that space
-    return (f"waiting for space: needs {need / 1e9:.0f} GB, the drive has {free:.0f} GB free and {s.min_free_gb:.0f} GB always stays free"
+    return (f"waiting for space: needs {need / 1e9:.0f} GB, the drive has {free:.0f} GB free and {floor_gb:.0f} GB always stays free"
             + (", and films ahead of it need the rest" if ahead else "") + ". It starts by itself when there's room")
 
 
@@ -980,19 +1016,58 @@ def _sync_torbox_jobs(tb) -> list[str]:
     return promoted
 
 
+def _sync_home_jobs(qbit_state: dict[str, dict] | None) -> list[str]:
+    """Reconcile active qBittorrent (home_hash) jobs with live qBittorrent telemetry even when a job has no
+    active runner thread yet: sync bytes/progress/speed and immediately start any torrent that reached 100%."""
+    if not qbit_state:
+        return []
+    promoted: list[str] = []
+    to_start: list[str] = []
+    with _LOCK:
+        home_jobs = [j for j in _JOBS.values() if j.get("status") == "downloading" and j.get("home_hash")]
+    for j in home_jobs:
+        if _stopped(j):
+            continue
+        h = str(j.get("home_hash") or "").strip().lower()
+        qt = qbit_state.get(h)
+        if not qt:
+            continue
+        prog = float(qt.get("progress") or 0.0)
+        size = int(qt.get("size") or j.get("total_bytes") or 0)
+        comp = int(qt.get("completed") or 0)
+        if qt.get("seeding") or (prog >= 1.0 and int(qt.get("amount_left") or 0) == 0):
+            with _LOCK:
+                if j["id"] not in _ACTIVE_RUN:
+                    to_start.append(j["id"])
+                    promoted.append(str(j.get("title") or j["id"]))
+        elif size > 0 and j["id"] not in _ACTIVE_RUN:
+            p = round(0.98 * prog, 3)
+            if p != j.get("progress") or comp != j.get("bytes"):
+                _upd(j, progress=p, bytes=comp, total_bytes=size, speed=qt.get("dlspeed"), eta=qt.get("eta"))
+    for jid in to_start:
+        start(jid, now=True)
+    return promoted
+
+
 def control_plane_tick(tb=None, q=None, s=None) -> dict:
     """One pass of the dedicated 30-second Control Plane (independent of runner/copy lanes):
       A. Reconcile TorBox active slots vs live qBittorrent infohashes + trackers.
       B. Reclaim verified private seeds (including orphans), duplicate active infohashes, and verified public torrents.
       C. Nudge oldest queued TorBox items into any free slots until active == limit or first refusal.
-      D. Sync local 'torbox' jobs with live TorBox progress and promote finished ones to copy immediately."""
+      D. Sync local 'torbox' and 'home_hash' jobs with live progress, promote finished ones, and refresh lane order."""
     s = s or load()
+    _refresh_lanes()
     if tb is None and not getattr(s, "torbox_key", ""):
         return {"freed": [], "nudged": [], "promoted": [], "telemetry": slots_telemetry()}
     tb = tb or TorBox(s.torbox_key)
     qbit_state = home.live_qbit_state(s, q) if (q is not None or home.on(s)) else None
     freed = free_slots(tb, qbit_state=qbit_state, force=True)
-    promoted = _sync_torbox_jobs(tb)
+    promoted = _sync_torbox_jobs(tb) + _sync_home_jobs(qbit_state)
+    if q is not None or home.on(s):
+        try:
+            home.balance_download_limit(q or home.client(s), s)
+        except Exception as e:
+            LOG.debug("control_plane: balance_download_limit skipped: %s", e)
     nudged: list[str] = []
     if not hold.on():
         limit = _slots(s)
@@ -1094,19 +1169,24 @@ def _stopped(j: dict, token: str | None = None) -> bool:
 
 
 def remaining_bytes(j: dict) -> float | None:
-    """Bytes a film still has to add to the drive, from what it's copying, the release it chose or its best
-    candidate. None when no size is known yet."""
-    c = j.get("chosen") if j.get("torbox_id") and j.get("chosen") else (j.get("candidates") or [None])[0]
-    t = j.get("total_bytes") or (c or {}).get("size") or 0
-    return max(0.0, float(t) - float(j.get("bytes") or 0)) if t else None
+    """Bytes a film still has to add to the drive (delegates to the single authoritative storage module).
+    Returns None when no size is known yet."""
+    s = load() if j.get("files") else None
+    rem, _part, known = storage.job_remaining_bytes(j, s)
+    return float(rem) if known else None
 
 
 def active_size_remaining() -> dict[str, float | None]:
-    """Job id -> bytes each active film still has to add to the drive. Reads the queue itself: list_jobs() leaves
-    out candidates, so a queued film's size looked unknown (and was counted as a 32 GB guess)."""
+    """Job id -> bytes each active film still has to add to the drive."""
+    s = load()
     with _LOCK:
         _load()
-        return {i: remaining_bytes(j) for i, j in _JOBS.items() if j.get("status") in ACTIVE}
+        out = {}
+        for i, j in _JOBS.items():
+            if j.get("status") in ACTIVE:
+                rem, _part, known = storage.job_remaining_bytes(j, s)
+                out[i] = float(rem) if known else None
+        return out
 
 
 def _claim_run(job_id: str) -> str | None:
@@ -1642,10 +1722,12 @@ def _copy_home(j: dict, s) -> None:
     _enter_lane(j["id"])
     best, since, told = -1.0, time.time(), None
     busy_cm, last_done = None, None
+    hl = h.lower()
     try:
         while not home.complete(t):
             if _stopped(j):
                 q.stop(h)
+                home._S.get("downloading_hashes", set()).discard(hl)
                 if float(t.get("progress") or 0) < home.EARLY and j["id"] in _STOP:
                     q.delete(h, files=True)            # its own partial file; too little of it to owe anything
                 raise InterruptedError
@@ -1653,17 +1735,23 @@ def _copy_home(j: dict, s) -> None:
             p = float(t.get("progress") or 0)
             done_b = int(t["completed"]) if t.get("completed") is not None else int(p * total)
             if go:
+                home._S.setdefault("downloading_hashes", set()).add(hl)
                 if busy_cm is None:
-                    busy_cm = pc.copying()
+                    busy_cm = pc.copying("home")
                     busy_cm.__enter__()
                     last_done = done_b
-                elif last_done is not None and done_b > last_done:
-                    pc.copied(done_b - last_done)
+                elif last_done is not None and not home.checking(t) and done_b > last_done:
+                    delta = done_b - last_done
+                    if delta < 250_000_000:            # guard against hash-check jumps poisoning line_peak
+                        pc.copied(delta, source="home")
+                    last_done = done_b
+                elif home.checking(t):
                     last_done = done_b
                 if home.stopped(t):
                     q.start(h)
                     since = time.time()
             else:
+                home._S.get("downloading_hashes", set()).discard(hl)
                 if busy_cm is not None:
                     busy_cm.__exit__(None, None, None)
                     busy_cm, last_done = None, None
@@ -1672,6 +1760,7 @@ def _copy_home(j: dict, s) -> None:
                     q.stop(h)
             if p >= best + 0.005:
                 best, since = p, time.time()
+                _clear_cooldown(j["id"])
             ahead = "" if go or _held() else _rush_ahead(j)
             why = ("downloading to your PC" if go else hold.MSG if hold.on() else
                    "on hold while a film plays in Plex" if _held() else
@@ -1686,24 +1775,29 @@ def _copy_home(j: dict, s) -> None:
                     j.pop(k, None)
                 _upd(j, status="adding", progress=0.0, msg="nobody shares it; trying the next-best release")
                 return
-            _upd(j, progress=round(0.98 * p, 3), bytes=int(p * total), total_bytes=total, speed=t.get("dlspeed"), eta=t.get("eta"),
+            _upd(j, progress=round(0.98 * p, 3), bytes=done_b, total_bytes=total, speed=t.get("dlspeed"), eta=t.get("eta"),
                  **({"msg": why} if why != told else {}))
             told = why
             with _TURN:
                 if j["id"] in _SPACE:
                     _SPACE[j["id"]] = float(t.get("amount_left") or 0)
-            SHUTDOWN.wait(2)
+            if go:
+                SHUTDOWN.wait(2)
+            else:
+                # Stopped waiting for a lane: avoid hammering qBittorrent every 2s from dozens of idle threads
+                _LANE_EV.wait(timeout=8)
+                if SHUTDOWN.is_set():
+                    break
             t = q.one(h) or t
         if busy_cm is not None and last_done is not None:
             final_b = int(t["completed"]) if t.get("completed") is not None else total
-            if final_b > last_done:
-                pc.copied(final_b - last_done)
+            if final_b > last_done and (final_b - last_done) < 250_000_000:
+                pc.copied(final_b - last_done, source="home")
     finally:
+        home._S.get("downloading_hashes", set()).discard(hl)
         if busy_cm is not None:
             busy_cm.__exit__(None, None, None)
-        with _LOCK:
-            if j["id"] in _LANES:
-                _LANES.remove(j["id"])
+        _leave_lane(j["id"])
     q.start(h)                                         # seed straight away
     _seed_update(j, finished_at=time.time())
     files = release.pick_files(j["files"], s.download_subtitles)
@@ -1929,12 +2023,8 @@ def _name(j: dict, f: dict) -> str:
 
 
 def _to_write(j: dict, s) -> float:
-    files = release.pick_files(j.get("files") or [], s.download_subtitles)
-    if not files:
-        return 0
-    d = _dest(j, s, files[0])
-    have = sum(x.stat().st_size for x in (d, d.with_name(d.name + ".part")) if x.exists())
-    return max(0, sum(f.get("size") or 0 for f in files) - have)
+    rem, _part, _known = storage.job_remaining_bytes(j, s)
+    return float(rem)
 
 
 def _runtime_minutes(tmdb_id) -> float | None:
@@ -2068,39 +2158,86 @@ def _my_lane(j: dict) -> bool:
 
 
 def _side_by_side() -> int:
-    """As many copies at once as the lanes allow (Autopilot's "downloads at once", by day or overnight, and only as
-    many as make the total faster), or one fewer when one of them is big. Fewer still while the PC is struggling."""
+    """Simultaneous TorBox copy lanes: bounded by pc.lanes(), settings.max_local_copies (so 10 autopilot slots
+    never open 10 competing CDN copies at once), and stepped down by 1 when a big (>=30 GB) film is copying."""
     def gb(i):
         j = _JOBS.get(i) or {}
         return (j.get("total_bytes") or (j.get("chosen") or {}).get("size") or 0) / 1e9
     top, most = pc.top(), pc.lanes()
+    cap = min(top, max(1, int(getattr(load(), "max_local_copies", 3) or 3)))
     with _LOCK:
-        return min(most, top - 1 if top > 1 and any(gb(i) >= BIG_GB for i in _LANES[:top]) else top)
+        tb_lanes = [i for i in _LANES if not (_JOBS.get(i) or {}).get("home_hash")][:cap]
+        eff = cap - 1 if cap > 1 and any(gb(i) >= BIG_GB for i in tb_lanes) else cap
+        return min(most, eff)
 
 
-def _lane_key(job_id: str, order: dict[str, int]) -> tuple:
-    """Priority inside _LANES: rushed first, non-stepped-aside before stepped-aside, fast TorBox CDN copies ahead of
-    qBittorrent downloads (to free TorBox slots immediately), then highest progress first so nearly-done films finish."""
+def _cooling_down(job_id: str, now: float | None = None) -> bool:
+    until = _COOLDOWN.get(job_id, 0.0)
+    return until > (now if now is not None else time.time())
+
+
+def _clear_cooldown(job_id: str) -> None:
+    _COOLDOWN.pop(job_id, None)
+    _COOLDOWN_N.pop(job_id, None)
+
+
+def _lane_key(job_id: str, order: dict[str, int], now: float | None = None) -> tuple:
+    """Priority inside _LANES:
+      1. Rushed films first.
+      2. TorBox CDN copies ahead of private qBittorrent downloads (even after a transient connection drop:
+         private downloads have their own dedicated HOME_LANES and never get starved).
+      3. Non-cooling-down jobs ahead of jobs in bounded transient cooldown.
+      4. Highest progress first so nearly-finished films (e.g. 96-99.9%) finish immediately and release disk/slots."""
     j = _JOBS.get(job_id) or {}
-    return (not j.get("rush"), int(j.get("_stepped") or 0), bool(j.get("home_hash")),
-            -round(float(j.get("progress") or 0), 2), order.get(job_id, 0))
+    return (not j.get("rush"), bool(j.get("home_hash")), int(_cooling_down(job_id, now)),
+            -round(float(j.get("progress") or 0), 3), order.get(job_id, 0))
+
+
+def _refresh_lanes() -> None:
+    """Re-sort _LANES (e.g. as transient cooldowns expire) and wake waiters."""
+    now = time.time()
+    with _LOCK:
+        for jid in list(_COOLDOWN):
+            if _COOLDOWN[jid] <= now:
+                _COOLDOWN.pop(jid, None)
+        if _LANES:
+            order = {jid: idx for idx, jid in enumerate(_LANES)}
+            _LANES.sort(key=lambda jid: _lane_key(jid, order, now))
+    _LANE_EV.set()
+    _LANE_EV.clear()
 
 
 def _enter_lane(job_id: str) -> None:
+    now = time.time()
     with _LOCK:
         if job_id not in _LANES:
             _LANES.append(job_id)
         order = {jid: idx for idx, jid in enumerate(_LANES)}
-        _LANES.sort(key=lambda jid: _lane_key(jid, order))
+        _LANES.sort(key=lambda jid: _lane_key(jid, order, now))
+
+
+def _leave_lane(job_id: str) -> None:
+    with _LOCK:
+        if job_id in _LANES:
+            _LANES.remove(job_id)
+        _clear_cooldown(job_id)
+    _LANE_EV.set()
+    _LANE_EV.clear()
 
 
 def _step_aside(j: dict) -> None:
-    """A stuck copy goes to the back, so the next film gets its place. It keeps what it has and comes round again."""
+    """A stuck or transiently disconnected copy yields with a bounded in-memory cooldown (30s..300s) instead of a
+    permanent persisted counter, so another film goes immediately and this one resumes cleanly once cooled down."""
+    jid = j["id"]
     with _LOCK:
-        if j["id"] in _LANES and len(_LANES) > 1:
-            j["_stepped"] = int(j.get("_stepped") or 0) + 1
-            _LANES.remove(j["id"])
-            _LANES.append(j["id"])
+        if jid in _LANES and len(_LANES) > 1:
+            n = _COOLDOWN_N.get(jid, 0) + 1
+            _COOLDOWN_N[jid] = n
+            _COOLDOWN[jid] = time.time() + min(COOLDOWN_MAX_S, COOLDOWN_BASE_S * (2 ** min(n - 1, 4)))
+            _LANES.remove(jid)
+            _LANES.append(jid)
+    _LANE_EV.set()
+    _LANE_EV.clear()
 
 
 def _wait_lane(j: dict) -> None:
@@ -2108,6 +2245,10 @@ def _wait_lane(j: dict) -> None:
     while not _my_lane(j):
         if _stopped(j):
             raise InterruptedError
+        if j["id"] in _COOLDOWN and not _cooling_down(j["id"]):
+            _refresh_lanes()
+            if _my_lane(j):
+                return
         ahead = _rush_ahead(j)
         msg = (f"waiting while {ahead} (rushed) downloads first" if ahead else
                "waiting its turn to copy to your PC" + (f" (going easier while {pc._S['why']})" if pc._S["why"] else ""))
@@ -2123,9 +2264,7 @@ def _copy(j: dict, s, tb) -> None:
     try:
         _copy_files(j, s, tb)
     finally:
-        with _LOCK:
-            if j["id"] in _LANES:
-                _LANES.remove(j["id"])
+        _leave_lane(j["id"])
 
 
 def _copy_files(j: dict, s, tb) -> None:
@@ -2148,24 +2287,32 @@ def _copy_files(j: dict, s, tb) -> None:
             base = done_before
             last_save = [0.0]
             mark = [time.time(), 0, 0]                # since when, bytes then, bytes now
+            prog_lock = threading.Lock()
             tries = 0
 
             def stuck(mark=mark):
-                if time.time() - mark[0] < SLOW_FOR:
+                with prog_lock:
+                    if time.time() - mark[0] < SLOW_FOR:
+                        return False
+                    if mark[2] - mark[1] < SLOW * 1e6 * SLOW_FOR:
+                        return True
+                    mark[0], mark[1] = time.time(), mark[2]
                     return False
-                if mark[2] - mark[1] < SLOW * 1e6 * SLOW_FOR:
-                    return True
-                mark[0], mark[1] = time.time(), mark[2]
-                return False
 
             def prog(done, tot, base=base, mark=mark):
-                if not mark[1]:
-                    mark[1] = done
-                elif done > mark[2]:
-                    pc.copied(done - mark[2])      # what the line gives, so the lanes only grow when it helps
-                mark[2] = done
-                if time.time() - last_save[0] > 2:
-                    last_save[0] = time.time()
+                save_now = False
+                with prog_lock:
+                    if not mark[1]:
+                        mark[1] = done
+                    elif done > mark[2]:
+                        delta = done - mark[2]
+                        if delta < 64_000_000:        # spike guard: never credit multi-GB resume jumps
+                            pc.copied(delta, source="torbox")
+                    mark[2] = done
+                    if time.time() - last_save[0] > 2:
+                        last_save[0] = time.time()
+                        save_now = True
+                if save_now:
                     if j["id"] in _SPACE:          # what's written is already off the drive's free space
                         _SPACE[j["id"]] = max(0, total - base - done)
                     _upd(j, progress=round(0.5 + 0.48 * (base + done) / total, 3), bytes=base + done, total_bytes=total)
@@ -2176,13 +2323,18 @@ def _copy_files(j: dict, s, tb) -> None:
                 if _held():                            # it started again while this one waited for its lane
                     continue
                 _upd(j, msg="copying to your PC", total_bytes=total)
-                mark[:] = [time.time(), 0, 0]
+                with prog_lock:
+                    mark[:] = [time.time(), 0, 0]
                 tok = getattr(_TLS, "token", None)     # fetch asks from its own threads: carry this run's token
+                active_tb = max(1, _side_by_side())
+                qbit_on = int(pc._S.get("home_busy") or 0) > 0
+                conns = pc.torbox_connections(active_tb, qbit_active=qbit_on)
                 try:
-                    with pc.copying():
+                    with pc.copying("torbox"):
                         fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
                               should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
-                              connections=12)
+                              connections=conns)
+                    _clear_cooldown(j["id"])
                     break
                 except InterruptedError:
                     if _stopped(j):

@@ -265,13 +265,13 @@
     try {
       const r = await fetch("api/plex/status", { cache: "no-store", headers: tokenHeader() });
       if (r.ok) {
-        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null; S.plex.slots = d.torbox_slots || null;
+        const d = await r.json(); S.plex.cfg = d.config; S.plex.pausedAll = d.paused_all || 0; S.plex.home = d.home || null; S.plex.slots = d.torbox_slots || null; S.plex.storage = d.storage || null; S.plex.throughput = d.throughput || null;
         const bad = Object.keys(d.startup_problems || {}); if (bad.length && !S.startupWarned) { S.startupWarned = true; toast(`Not running on the PC: ${bad.join(", ")} (see data/logs/app.log)`); } if (d.library) S.plex.lib = new Set(d.library); if (d.plex_links) S.plex.links = d.plex_links;
         // a status answer that left before a live update arrived must not put the older state back
         const fresher = (j) => { const o = S.plex.by.get(j.tmdb); return o && o.id === j.id && (o.updated || 0) > (j.updated || 0) ? { ...j, ...o } : j; };
         const jobs = d.jobs.map(fresher);
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
-        const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.downloading, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.legacy_audit_count, S.plex.home.legacy_ack_count, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents, S.plex.home.downloads], jobs.map((j) => [j.id, j.status, j.progress, j.live_msg || "", (j.log || []).length])]);
+        const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.storage, S.plex.throughput, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.downloading, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.legacy_audit_count, S.plex.home.legacy_ack_count, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents, S.plex.home.downloads], jobs.map((j) => [j.id, j.status, j.progress, j.live_msg || "", (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
         const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
@@ -1174,7 +1174,7 @@
     const st = { done: "in Plex", in_plex: "already in Plex", failed: "no release found", cancelled: "cancelled" };
     return `<div class="section"><h2>Autopilot: builds your Plex for you</h2>
       <div class="panel"><div class="row"><label class="row"><input type="checkbox" data-auto="enabled" ${s.enabled ? "checked" : ""}> <b>${s.enabled ? "On" : "Off"}</b></label>
-        <span class="small muted">${a.shelf ? `${a.shelf.waiting} waiting in Plex + ${a.shelf.coming} on the way, of ${s.shelf} · ${a.shelf.watched} watched · ` : ""}${a.free_gb != null ? Math.round(a.free_gb) + " GB free" : ""}${a.library_size ? ` · ${a.library_size.toLocaleString()} films in Plex` : ""}</span>
+        <span class="small muted">${a.shelf ? `${a.shelf.waiting} waiting in Plex + ${a.shelf.coming} on the way, of ${s.shelf} · ${a.shelf.watched} watched · ` : ""}${a.storage?.readable ? `${Math.round(a.storage.free_gb)} GB free (${Math.round(a.storage.usable_gb)} GB usable above ${Math.round(a.storage.reserve_gb)} GB floor · ${Math.round(a.storage.committed_gb)} GB committed${a.storage.speculative_gb ? ` + ${Math.round(a.storage.speculative_gb)} GB queued` : ""})` : a.free_gb != null ? Math.round(a.free_gb) + " GB free" : ""}${a.library_size ? ` · ${a.library_size.toLocaleString()} films in Plex` : ""}</span>
         <button class="chip" data-autonow>Add the next one now</button></div>
         <div class="row aset-row">${num("shelf", "keep waiting in Plex", 10, 0, 1000)}${num("max_gb", "max GB per film", 5, 5, 120)}${num("min_free_gb", "keep free (GB)", 25, 20, 2000)}${num("min_stars", "quality floor (★)", 0.1, 2.5, 4.8)}
           ${num("max_active", "downloads at once by day", 1, 1, 10)}${num("night_max_active", "downloads at once overnight", 1, 1, 10)}${num("night_from", "overnight from (hour, 0 = 12am)", 1, 0, 23)}${num("night_to", "until (hour)", 1, 0, 23)}
@@ -1246,9 +1246,11 @@
     const title = `<section class="hero"><span class="eyebrow">Add to Plex</span><h1>Downloads</h1><p class="lede">Every film you've sent to Plex, where it is now and where it's saved.</p></section>`;
     if (!S.server) return title + `<div class="empty">Open the app from your PC or over Tailscale to see downloads.</div>`;
     const js = [...(S.plex.all || [])], one = js.filter((j) => j.status === "paused").length;
+    const stor = S.plex.storage, tp = S.plex.throughput;
+    const storLine = stor?.readable ? `<p class="small muted">Drive ${h(stor.drive)} ${Math.round(stor.free_gb)} GB free · ${Math.round(stor.reserve_gb)} GB reserve · ${Math.round(stor.usable_gb)} GB usable · ${Math.round(stor.committed_gb)} GB committed (${stor.counts?.committed || 0})${stor.speculative_gb ? ` · ${Math.round(stor.speculative_gb)} GB queued (${stor.counts?.speculative || 0})` : ""} · ${Math.round(stor.available_gb)} GB available${tp ? ` · ${tp.total_mb_s} MB/s (TorBox ${tp.torbox_mb_s}, qBit ${tp.qbit_mb_s})` : ""}</p>` : "";
     const head = title + (S.plex.pausedAll
       ? `<div class="panel dl-all on" role="status"><div><b>All downloads are paused</b><p class="small muted">Nothing copies to your PC and no new film starts. Partly copied films keep what they have, and TorBox finishes what it already started on its own servers.${one ? ` ${one === 1 ? "The film you paused by itself stays paused." : `The ${one} films you paused one by one stay paused.`}` : ""}</p></div><button class="btn primary" data-pauseall="0">Resume all downloads</button></div>`
-      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + slotsBox(S.plex.slots) + seedLine(S.plex.home);
+      : `<div class="dl-all"><button class="btn" data-pauseall="1">Pause all downloads</button></div>`) + storLine + slotsBox(S.plex.slots) + seedLine(S.plex.home);
     if (!js.length) { refreshPlex(); return head + `<div class="empty">Nothing yet. Press ＋ Plex on any film.</div>`; }
     const stage = (j) => onHold(j) ? "On hold" : j.status === "torbox" && j.torbox_state === "queued" ? "Waiting for a free TorBox slot" : j.status === "downloading" && j.home_hash ? "Downloading in qBittorrent" : ({ queued: "Queued", looking: "Finding a release", adding: "Sending to TorBox", torbox: "TorBox downloading", downloading: "Copying to your PC", scanning: "Plex is scanning", done: "In Plex", in_plex: "Already in Plex", failed: "Failed", cancelled: "Stopped", paused: "Paused", asking: "Needs your answer" })[j.status] || j.status;
     const row = (j) => { const p = Math.round((j.progress || 0) * 100), busy = PLEX_ACTIVE.has(j.status), last = j.live_msg || ((j.log || []).at(-1) || "").slice(9);

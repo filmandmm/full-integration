@@ -74,7 +74,7 @@ def multipart(fields: dict, files: dict | None = None) -> tuple[bytes, str]:
     return bytes(out), f"multipart/form-data; boundary={b}"
 
 
-def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_stop=None) -> Path:
+def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_stop=None, on_bytes=None) -> Path:
     """Stream ``url`` to ``dest`` via ``dest.part``; resumes a partial file with a Range request."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
@@ -102,6 +102,8 @@ def download(url: str, dest: Path, progress=None, chunk: int = 4 << 20, should_s
                             break
                         f.write(buf)
                         done += len(buf)
+                        if on_bytes:
+                            on_bytes(len(buf))
                         if progress:
                             progress(done, total)
             if total and part.stat().st_size < total:
@@ -152,7 +154,8 @@ def _written(part: Path, piece: int) -> list[int]:
     return out
 
 
-def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = CONNECTIONS, piece: int = PIECE) -> Path:
+def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = CONNECTIONS, piece: int = PIECE,
+          on_bytes=None) -> Path:
     """Download over many connections at once into ``dest.part``, then rename. ``link()`` returns the address and is
     asked again if it expires. Finished pieces are listed in ``dest.part.json``, so a restart only repeats the pieces
     that were in flight. A ``.part`` without that list (from ``download``, or a crash) is checked piece by piece:
@@ -177,7 +180,7 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
     part = dest.with_name(dest.name + ".part")
     book = dest.with_name(dest.name + ".part.json")
     if total < 2 * piece and not book.exists():     # subtitles, or a server without ranges
-        return download(url[0], dest, progress=progress, should_stop=should_stop)
+        return download(url[0], dest, progress=progress, should_stop=should_stop, on_bytes=on_bytes)
     if not total:
         raise HTTPError(0, "download failed: the server didn't answer")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +252,8 @@ def fetch(link, dest: Path, progress=None, should_stop=None, connections: int = 
                             raise ConnectionError("download ended early")
                         f.write(buf)
                         got += len(buf)
+                        if on_bytes:
+                            on_bytes(len(buf))
                         with lock:
                             done[0] += len(buf)
                             if progress:

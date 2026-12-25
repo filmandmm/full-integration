@@ -19,6 +19,8 @@ RSS_FILE = PATHS.state / "rss_entries.csv"
 
 def fetch(user: str | None = None) -> list[dict]:
     user = user or SETTINGS.letterboxd_user
+    if not user:
+        raise ValueError("LETTERBOXD_USER isn't set")
     req = urllib.request.Request(f"https://letterboxd.com/{user}/rss/",
                                  headers={"User-Agent": "cinema-intelligence-personal/0.1"})
     with urllib.request.urlopen(req, timeout=30) as r:

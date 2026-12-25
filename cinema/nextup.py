@@ -142,7 +142,7 @@ def _ts(s: str | None) -> float:
 
 
 def _from_rss() -> dict | None:
-    if _C["rss"] is not None and time.time() - _C["rss_t"] < 600:
+    if time.time() - _C["rss_t"] < (600 if _C["rss"] is not None else 60):
         return _C["rss"]
     best = None
     try:
@@ -249,6 +249,24 @@ def _vector(tmdb_id: int):
     return None, "unknown"
 
 
+_TITLES: dict = {"cat": None, "idx": {}}
+
+
+def _title_index() -> dict[str, list[tuple[int, int]]]:
+    """Lower-cased title (and original title) -> [(year, tmdb id)] for every film in the catalogue. Built once per
+    catalogue: it took ~4 s, and _watched_ids rebuilt it every 10 minutes though only your export had changed."""
+    cat = _cat()
+    if _TITLES["cat"] is not cat:
+        idx: dict[str, list] = {}
+        for k, v in cat.items():
+            if v.get("media") == "movie":
+                for t in {str(v.get("title") or "").lower(), str(v.get("original_title") or "").lower()}:
+                    if t:
+                        idx.setdefault(t, []).append((int(str(v.get("year") or 0)[:4] or 0), int(k[1:])))
+        _TITLES.update(cat=cat, idx=idx)
+    return _TITLES["idx"]
+
+
 def _watched_ids() -> set[int]:
     """Every film you've logged on Letterboxd (watched, diary, ratings, reviews, RSS), rated or not, matched to TMDB.
     Matching is by the export's own TMDB match, then by title with the year allowed to differ by one (Letterboxd and
@@ -273,12 +291,7 @@ def _watched_ids() -> set[int]:
             mt = mt[mt["media_type"] == "movie"]
         except Exception:
             mt = None
-        idx: dict[str, list] = {}
-        for k, v in _cat().items():
-            if v.get("media") == "movie":
-                for t in {str(v.get("title") or "").lower(), str(v.get("original_title") or "").lower()}:
-                    if t:
-                        idx.setdefault(t, []).append((int(str(v.get("year") or 0)[:4] or 0), int(k[1:])))
+        idx = _title_index()
         mkeys: dict[str, int] = {}
         if mt is not None and len(mt):
             mkeys = {str(k): int(t) for k, t in zip(mt["key"], mt["tmdb_id"]) if pd.notna(t)}
@@ -426,8 +439,20 @@ def register(tmdb_id: int) -> float | None:
     """Where a film sits between contemplative art cinema (negative, e.g. Sátántangó -1.6, Erice ~0) and kinetic
     genre cinema (positive, e.g. Gamer 2.3, Hardcore Henry 3.0): genres, action/minimalism/long-take moods,
     runtime, English-language, how widely seen and how expensive it was."""
+    cat = _cat()
+    if _REG_MEMO["cat"] is not cat:
+        _REG_MEMO.update(cat=cat, v={})
+    memo = _REG_MEMO["v"]
+    if tmdb_id not in memo:      # pure in the film's catalogue entry; the pages asked for it ~9 times per film
+        memo[tmdb_id] = _register(cat.get(f"m{tmdb_id}"))
+    return memo[tmdb_id]
+
+
+_REG_MEMO: dict = {"cat": None, "v": {}}
+
+
+def _register(c: dict | None) -> float | None:
     import math
-    c = _cat().get(f"m{tmdb_id}")
     if not c:
         return None
     g, kw = _lit(c.get("genres"), []), _lit(c.get("keywords"), [])
@@ -456,7 +481,7 @@ def register(tmdb_id: int) -> float | None:
 def _registers():
     emb = _embeddings()
     if emb.get("K") is None:
-        emb["K"] = np.array([register(int(i)) if register(int(i)) is not None else np.nan for i in emb["pool"]["ids"]])
+        emb["K"] = np.array([np.nan if (r := register(int(i))) is None else r for i in emb["pool"]["ids"]])
     return emb["K"]
 
 

@@ -35,7 +35,7 @@ _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
 _LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
 BIG_GB = 30                                     # with a film this size copying, one fewer runs side by side
-HOME_LANES = 3      # private downloads (qBittorrent) that run besides the copy lanes: they come from other people, not
+HOME_LANES = 6      # private downloads (qBittorrent) that run besides the copy lanes: they come from other people, not
                     # TorBox, so they add to the total instead of sharing TorBox's speed (2026-12-24)
 SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
 TB_MAX: int | None = None                       # films downloading at TorBox at once; None = TORBOX_SLOTS (the plan's slots)
@@ -323,12 +323,15 @@ def set_rush(job_id: str, on: bool = True) -> dict | None:
 
 
 def _rush_ahead(j: dict) -> str:
-    """The title of a rushed film downloading to the PC right now that this film must make way for, or ''."""
+    """The title of a film you rushed, downloading to the PC right now, that this film must make way for, or ''.
+    Autopilot's rushes (close matches to a film you loved) go first in line but stop nothing: one of them held every
+    other download for hours on 2026-12-24, while 39 private films sat stopped."""
     if j.get("rush"):
         return ""
     with _LOCK:
         for x in _JOBS.values():
-            if x.get("rush") and x["id"] != j.get("id") and x.get("status") == "downloading":
+            if (x.get("rush") and x.get("origin") != "autopilot" and x["id"] != j.get("id")
+                    and x.get("status") == "downloading"):
                 return x.get("title") or "a rushed film"
     return ""
 
@@ -2023,10 +2026,10 @@ def _my_lane(j: dict) -> bool:
             return True
         # TorBox copies go ahead in the shared lanes (to free its slots), and with a dozen of them waiting no private
         # download ever got a turn: 39 sat stopped while TorBox alone gave 16 MB/s, however many lanes were open.
-        # So the first few private ones always run too, unless the PC is struggling (then n is already small).
+        # So the first few private ones always run too; only one while the PC is struggling (n down to 1).
         if j.get("home_hash"):
             homes = [i for i in _LANES if (_JOBS.get(i) or {}).get("home_hash")]
-            return j["id"] in homes[:min(HOME_LANES, n)]
+            return j["id"] in homes[:HOME_LANES if n > 1 else 1]
         return False
 
 

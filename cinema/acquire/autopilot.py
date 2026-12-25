@@ -977,7 +977,7 @@ def step(force: bool = False) -> str:
         if fu:                            # rushed: it goes ahead of every other download, the shelf and the lanes
             why = f"close match to {fu['seed_t']}, which you loved"
             j = jobs.submit(fu["id"], fu["t"], int(str(fu.get("y") or 0)[:4]) or None, max_gb=S["max_gb"], origin="autopilot",
-                            why=why, compact=True, rush=True)
+                            why=why, rush=True)       # the copy: tier.decide, as for every film
             st["history"].append({"tmdb": fu["id"], "title": fu["t"], "year": fu.get("y"), "why": why, "job": j["id"],
                                   "source": "follow", "seed": fu["seed"], "t": time.time(), "day": today,
                                   "c": fu.get("c"), "g": fu.get("g"), "dir": fu.get("dir"), "y": fu.get("y"),
@@ -996,14 +996,12 @@ def step(force: bool = False) -> str:
             listed = f is not None
         if not f and not prefer_plan:
             f = next(iter(plan(1, S)), None)
-        big = listed and bool(f.get("big"))      # the few films worth a full remux; every other one gets a sensible size
         if not f and _T.get("blind"):
             return _msg(f"waiting: {_T['blind']}")
         if not f:
             return _msg("nothing left to add above your quality floor")
         # films on your list have no size cap here
-        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"],
-                        compact=not big)
+        j = jobs.submit(f["id"], f["t"], f.get("y"), max_gb=None if listed else S["max_gb"], origin="autopilot", why=f["why"])
         st["history"].append({"tmdb": f["id"], "title": f["t"], "year": f.get("y"), "why": f["why"], "job": j["id"],
                               "source": "list" if listed else "plan",
                               "t": time.time(), "day": today, "c": f.get("c"), "g": f.get("g"), "dir": f.get("dir"),

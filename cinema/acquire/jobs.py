@@ -21,7 +21,7 @@ from pathlib import Path
 
 from ..config import PATHS, SHUTDOWN, register_thread
 from . import load as pc
-from . import hold, home, release, sources, store, watching
+from . import hold, home, release, sources, store, tier, watching
 from .http import HTTPError, fetch, request
 from .plex import Plex, folder_name, plex_path, release_name, safe_name
 from .settings import AcquireSettings, load
@@ -256,10 +256,12 @@ def resume(job_id: str) -> bool:
 
 def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: str | None = None,
            max_gb: float | None = None, origin: str = "button", why: str = "", upgrade: list[str] | None = None,
-           compact: bool = False, rush: bool = False) -> dict:
+           compact: bool = False, rush: bool = False, quality: str | None = None) -> dict:
     """``rush``: this film goes first and every other download waits for it (see set_rush).
-    ``compact``: aim for a sensible size instead of the biggest copy (release.compact). ``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
+    ``quality``: showcase, standard or light (tier.py); left out, tier.decide weighs the film. ``compact``: at most
+    a standard copy (release.compact). ``upgrade``: release names, best first, to fetch in place of the copy already in Plex. The old file is only
     replaced once the new one is complete on the drive."""
+    t = _tier_for(tmdb_id, quality, compact, rush, origin, pick_hash or upgrade)     # reads the catalogue: outside the lock
     with _LOCK:
         _load()
         for j in _JOBS.values():
@@ -279,7 +281,9 @@ def submit(tmdb_id: int, title: str = "", year: int | None = None, pick_hash: st
                  "max_gb": max_gb, "origin": origin, "why": why}
             if upgrade:
                 j.update(upgrade=list(upgrade))
-            if compact:
+            if t:
+                j.update(tier=t[0], tier_why=t[1], compact=t[0] != tier.SHOWCASE)
+            elif compact:
                 j.update(compact=True)
             _JOBS[j["id"]] = j
             _save()
@@ -358,9 +362,12 @@ def retry(job_id: str) -> dict | None:
     if run_now:
         start(job_id, now=True)
         return j
-    return submit(old["tmdb"], old.get("title", ""), old.get("year"), pick_hash=old.get("pick"),
+    new = submit(old["tmdb"], old.get("title", ""), old.get("year"), pick_hash=old.get("pick"),
                   max_gb=old.get("max_gb"), origin=old.get("origin") or "button", why=old.get("why") or "",
-                  upgrade=old.get("upgrade"), compact=bool(old.get("compact")))
+                  upgrade=old.get("upgrade"), compact=bool(old.get("compact")), quality=old.get("tier"))
+    if old.get("tier_why") and new.get("tier") == old.get("tier") and new.get("tier_why") != old["tier_why"]:
+        _upd(new, tier_why=old["tier_why"])      # a retry keeps the copy it had, and the reason for it
+    return new
 
 
 def seen_already(tmdb_id: int, title: str = "", year: int | None = None) -> bool:
@@ -511,7 +518,7 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
 
 
 def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None,
-                    compact: bool = False) -> tuple[list[dict], dict]:
+                    compact: bool = False, cap_gb: float | None = None) -> tuple[list[dict], dict]:
     cands, report = sources.search_all(s, film, log=log)
     cands = [c for c in cands if c.get("hash") or c.get("magnet") or c.get("torrent_url")]
     if s.torbox_key:
@@ -529,8 +536,31 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or 0 < (c.get("size") or 0) <= max_gb * 1e9]     # no size given = can't tell
     if compact:
-        return release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"))))), report
+        return release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb)))), report
     return release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked)))), report
+
+
+# ------------------------------------------------------------------ which copy (tier.py)
+def _tier_for(tmdb_id: int, quality: str | None, compact: bool, rush: bool, origin: str, chosen) -> tuple[str, str] | None:
+    """The copy a new film gets. None for a release you picked or an upgrade: those are fetched as asked."""
+    if chosen:
+        return None
+    if quality in tier.TIERS:
+        return quality, "as you asked" if origin != "autopilot" else "as set"
+    t = tier.safe_decide(tmdb_id, rush, origin)
+    return (tier.STANDARD, t[1] + "; capped at a standard copy") if compact and t[0] == tier.SHOWCASE else t
+
+
+def _settle_tier(j: dict) -> None:
+    """A film queued before the rationale existed gets weighed when it starts looking. Nothing on its way changes."""
+    if j.get("tier") or j.get("pick") or j.get("upgrade") or j.get("big_ok"):
+        return
+    t, why = tier.safe_decide(j["tmdb"], bool(j.get("rush")), j.get("origin") or "button")
+    _upd(j, tier=t, tier_why=why, compact=t != tier.SHOWCASE, msg=f"{t} copy: {why}")
+
+
+def _cap(j: dict) -> float | None:
+    return tier.LIGHT_GB if j.get("tier") == tier.LIGHT else None
 
 
 # ------------------------------------------------------------------ room on the drive
@@ -1208,12 +1238,13 @@ def _pipeline(j: dict) -> None:
                 if have:               # Plex is away, but the film is already on the drive: don't fetch it twice
                     return _upd(j, status="in_plex", progress=1.0, folder=str(have.parent),
                                 msg=f"already on your drive: {have.name}")
+        _settle_tier(j)
         _upd(j, msg="searching " + ", ".join(s.sources()))
         with _WORKERS:
             if _stopped(j):
                 raise InterruptedError
             cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m), max_gb=j.get("max_gb"),
-                                            compact=bool(j.get("compact")))
+                                            compact=bool(j.get("compact")), cap_gb=_cap(j))
         good = [c for c in cands if c["score"] != float("-inf")]
         _upd(j, sources=report, n_found=len(cands))
         if j.get("pick"):
@@ -1511,7 +1542,8 @@ def _switch(j: dict, s, tb, queued: dict | None, search: bool = False) -> bool:
         with _WORKERS:
             if _stopped(j):
                 raise InterruptedError
-            found, _ = find_candidates(s, film, log=lambda m: None, max_gb=j.get("max_gb"), compact=bool(j.get("compact")))
+            found, _ = find_candidates(s, film, log=lambda m: None, max_gb=j.get("max_gb"), compact=bool(j.get("compact")),
+                                       cap_gb=_cap(j))
         best = better([c for c in found if c["score"] != float("-inf") and
                        (j.get("big_ok") or release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9)])
     if best is None or _stopped(j):

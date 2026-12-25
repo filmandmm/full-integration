@@ -19,10 +19,10 @@ def test_list_goes_first_skips_old_drive_and_stops_at_target(monkeypatch, tmp_pa
     used, got = [1.0], []
     monkeypatch.setattr(A, "_used_tb", lambda: used[0])
     monkeypatch.setattr(A.jobs, "list_jobs", lambda: [])
-    monkeypatch.setattr(A.jobs, "submit", lambda i, t, y, **k: got.append((i, k["max_gb"], k["compact"])) or {"id": str(i)})
+    monkeypatch.setattr(A.jobs, "submit", lambda i, t, y, **k: got.append((i, k["max_gb"], k.get("compact"))) or {"id": str(i)})
     A.update_settings({"enabled": True, "target_tb": 7})
     A.step()
-    assert got == [(3, None, True)]                  # 1 is on the old drive, 2 is watched
+    assert got == [(3, None, None)]                  # 1 is on the old drive, 2 is watched; the copy is tier.py's call
     used[0] = 6.9                              # under the limit, but the films on their way would pass it
     monkeypatch.setattr(A.jobs, "list_jobs", lambda: [{"id": "9", "status": "downloading", "total_bytes": 90e9, "bytes": 1e9}])
     assert "done" in A.step() and len(got) == 1

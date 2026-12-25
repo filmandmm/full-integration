@@ -8,7 +8,7 @@ import pytest
 def _isolated_state(tmp_path_factory, monkeypatch):
     state = tmp_path_factory.mktemp("state")          # its own folder: tests that list tmp_path see only their files
     from cinema import config, plexhealth
-    from cinema.acquire import autopilot, hold, home, jobs, notify, store, watching
+    from cinema.acquire import autopilot, hold, home, jobs, notify, store, tier, watching
     config.SHUTDOWN.clear()
     monkeypatch.setattr(jobs, "FILE", state / "plex_jobs.json")
     monkeypatch.setattr(jobs, "_JOBS", {})
@@ -35,6 +35,9 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     # the owner's real last watch (Letterboxd, Plex) would make every autopilot step rush its close matches; only
     # tests/test_follow_up.py turns it back on, with made-up films
     monkeypatch.setattr(autopilot, "follow_up", lambda st, lib, now=None: None)
+    # nor do the owner's real catalogue, predictions and cinematographers pick a film's copy (tier.py); with no facts
+    # every film gets the standard copy. tests/test_tier.py brings the real lookup back, with made-up films
+    monkeypatch.setattr(tier, "facts", lambda tmdb: {})
     yield
     config.SHUTDOWN.clear()
     store.close_all()

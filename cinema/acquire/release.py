@@ -313,12 +313,15 @@ _EDITION = re.compile(r"(the)?(directorscut|directors|finalcut|extended|unrated|
                       r"theatrical|uncut)(edition|version|cut)?")
 
 
-def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None) -> list[dict]:
+def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None,
+            cap_gb: float | None = None) -> list[dict]:
     """Cedric's rules (2026-12-17): "not every single film you pick needs to be a large remux", but the smaller films are
     "still looking for 1080 remuxes", and "always take bluray over webdl if available". So for films not marked big:
     a 1080p remux first, then a Blu-ray encode (HDR/DV ahead), then web copies; trusted groups ahead of unknown ones,
     and above COMPACT_GB a copy is only used when nothing smaller is any good. Copies not named exactly after the film go last, as
-    they can be another film. Films marked ``big`` skip this."""
+    they can be another film. Films marked ``big`` skip this.
+    ``cap_gb`` lowers COMPACT_GB for a light copy (tier.LIGHT_GB): a Blu-ray encode then beats a remux that won't fit."""
+    cap = min(COMPACT_GB, cap_gb) if cap_gb else COMPACT_GB
     foreign = re.compile(r"(?i)\b(" + "|".join(v for k, v in _LANGS.items() if k != lang) + r")\b")
     tiers = {g.lower(): t for t in ("avoid", "good", "top", "first", "best") for g in release_prefs()["groups"].get(t, [])}
 
@@ -330,13 +333,13 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
             return None
         if not (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")) or res < 1080 or src not in ("remux", "bluray", "web-dl", "webrip"):
             return None
-        if gb > COMPACT_GB or gb < (10 if res == 2160 else 4):
+        if gb > cap or gb < (10 if res == 2160 else 4):
             return None
         w = {"best": 24, "first": 24, "top": 20, "good": 14}.get(tier, 0)
         w += 10 if is_hdr(c) else 0
         w += {"remux": 60, "bluray": 30, "web-dl": 0}.get(src, -5) + (6 if "fixed" in p["extras"] else 0)
         w += 1.5 * math.log2(1 + (c.get("seeders") or 0)) + (4 if c.get("cached") else 0)
-        w -= max(0.0, gb - (35 if src == "remux" else 20)) * 1.5 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
+        w -= max(0.0, gb - min(cap, 35 if src == "remux" else 20)) * 1.5 + max(0.0, 8 - gb) * 4 + max(0.0, 6 - gb) * 8
         w -= 10 if c.get("seeders") is not None and c["seeders"] < 2 and not c.get("cached") else 0      # may never finish
         w -= 30 if foreign.search(name) and not re.search(r"(?i)\b(multi|eng|english|dual|original)\b", name) else 0
         w -= 15 if re.search(r"(?i)\bav1\b", name) else 0       # few players handle it without converting
@@ -346,9 +349,11 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
     top = [c for w, c in sorted((x for x in got if x[0] is not None), key=lambda x: -x[0])]
     ids = {id(c) for c in top}
     rest = [c for c in ranked if id(c) not in ids]      # nothing sensible? the other small ones, then the smallest big one
-    big = [c for c in rest if (c.get("size") or 0) > COMPACT_GB * 1e9]
-    gone = {id(c) for c in big}
-    out = top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"])
+    junk = [c for c in rest if _POOR.search(c.get("title") or "") or tiers.get((c.get("group") or "").lower()) == "avoid"]
+    big = [c for c in rest if (c.get("size") or 0) > cap * 1e9 and c not in junk]
+    gone = {id(c) for c in big + junk}
+    # a YIFY or upscaled copy goes after the big good one: a film with only an 80 GB remux worth having gets that
+    out = top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"]) + junk
     return sorted(out, key=lambda c: not any(named(c.get("title") or "", t, year) for t in titles)) if titles else out
 
 

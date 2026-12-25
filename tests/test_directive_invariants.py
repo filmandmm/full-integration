@@ -1,13 +1,10 @@
 """Generalised invariants from the recommendation directive (principles, not memorised titles).
 
 Tests that need your built bundle are skipped on a machine without it."""
-import numpy as np
 import pytest
 
 from cinema import nextup
-from cinema.config import PATHS
 
-needs_bundle = pytest.mark.skipif(not PATHS.bundle.exists(), reason="no built bundle on this machine")
 
 
 def _rows(rs, start="2026-01-01"):
@@ -36,70 +33,55 @@ def test_one_film_cannot_make_a_genre_rule(monkeypatch):
     assert all(k != "person:Only Once" for k, _, _ in genres._effects(films, 3.25))
 
 
-@needs_bundle
-def test_discover_never_shows_watched_films_as_new():
-    from cinema import explore
-    d = explore.lanes("invariant")
-    seen = nextup._seen()
-    for L in d["lanes"]:
-        ids = [x["id"] for x in L["items"]]
-        if L.get("seen"):
-            assert all(i in nextup._embeddings()["rated"] for i in ids)   # rewatch row holds only films you've seen
+# The page invariants below run on the made-up sample viewer (tests/conftest.py: sample_pages), never on the owner's own
+# bundle: they used to read the real viewing history and write the real Discover shown-list on every run on the PC,
+# and were skipped everywhere else.
+
+def test_discover_never_shows_watched_films_as_new(sample_pages):
+    inv = sample_pages["inv"]
+    seen, rated = set(inv["seen"]), set(inv["rated"])
+    assert inv["lanes"]
+    for L in inv["lanes"]:
+        if L["seen"]:
+            assert set(L["ids"]) <= rated   # rewatch row holds only films you've seen
         else:
-            assert not set(ids) & seen
+            assert not set(L["ids"]) & seen
 
 
-@needs_bundle
-def test_no_film_twice_on_a_discover_page():
-    from cinema import explore
-    ids = [x["id"] for L in explore.lanes("invariant2")["lanes"] if not L.get("seen") for x in L["items"]]
-    assert len(ids) == len(set(ids))
+def test_no_film_twice_on_a_discover_page(sample_pages):
+    ids = [i for L in sample_pages["inv"]["lanes2"] if not L["seen"] for i in L["ids"]]
+    assert ids and len(ids) == len(set(ids))
 
 
-@needs_bundle
-def test_top_row_reaches_many_sides_of_your_taste():
-    from cinema import explore, territories
-    top = explore.lanes("invariant3")["lanes"]
-    row = next(L for L in top if L["k"] == "top")
-    assert territories.coverage([x["id"] for x in row["items"]]) >= 8   # at least 8 of your 17 territories
+def test_top_row_reaches_many_sides_of_your_taste(sample_pages):
+    assert sample_pages["inv"]["top_coverage"] >= 8   # at least 8 of your 17 territories
 
 
-@needs_bundle
-def test_engaged_films_count_as_wins_whatever_the_stars():
-    from cinema import appetite
-    eng = set(appetite.judgment().get("engaged", []))
+def test_engaged_films_count_as_wins_whatever_the_stars(sample_pages):
+    inv = sample_pages["inv"]
+    eng = set(inv["engaged"])
     if not eng:
         pytest.skip("no engaged films recorded")
-    assert eng <= set(appetite.model()["loved"]) | (eng - set(nextup._embeddings()["vec"]))
+    assert eng <= set(inv["loved"]) | (eng - set(inv["vec"]))
 
 
-@needs_bundle
-def test_art_house_cannot_dominate_by_predicted_rating_alone():
-    from cinema import appetite
-    P = nextup._embeddings()["pool"]
-    _, rel = appetite.relative(P["ids"], P["E"], np.asarray(P["mu"]))
-    top = np.argsort(-rel)[:300]
-    art = sum((nextup.register(int(P["ids"][i])) or 0) < 0.4 for i in top)
-    assert art / 300 < 0.6
+def test_art_house_cannot_dominate_by_predicted_rating_alone(sample_pages):
+    assert sample_pages["inv"]["art_share"] < 0.6
 
 
-@needs_bundle
-def test_watchlist_row_only_holds_unwatched_watchlist_films():
-    from cinema import explore
-    row = next((L for L in explore.lanes("invariant4")["lanes"] if L["k"] == "wl"), None)
+def test_watchlist_row_only_holds_unwatched_watchlist_films(sample_pages):
+    inv = sample_pages["inv"]
+    row = next((L for L in inv["lanes4"] if L["k"] == "wl"), None)
     if row:
-        ids = {x["id"] for x in row["items"]}
-        assert ids <= explore._watchlist() and not ids & nextup._seen()
+        assert set(row["ids"]) <= set(inv["watchlist"]) and not set(row["ids"]) & set(inv["seen"])
 
 
-@needs_bundle
-def test_next_keeps_rewatches_apart_from_new_films():
-    r = nextup.report()
-    if not r.get("last"):
-        pytest.skip("no last watch")
-    seen = nextup._seen()
-    for x in r["items"]:
-        if x.get("lane") == "rewatch":
-            assert x["id"] in nextup._embeddings()["rated"]
+def test_next_keeps_rewatches_apart_from_new_films(sample_pages):
+    inv = sample_pages["inv"]
+    assert inv["next_last"], "the sample has a last watch"
+    seen, rated = set(inv["seen"]), set(inv["rated"])
+    for x in inv["next_items"]:
+        if x["lane"] == "rewatch":
+            assert x["id"] in rated
         else:
-            assert x["id"] not in seen and x["id"] != r["last"]["id"]
+            assert x["id"] not in seen and x["id"] != inv["next_last"]

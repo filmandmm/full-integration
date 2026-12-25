@@ -415,7 +415,7 @@ def test_legacy_audit_splits_missing_vs_recoverable_and_acks_without_hiding_acti
     # Serve HTTP endpoints and verify GET + CSV export + POST ack
     monkeypatch.delenv("CINEMA_TOKEN", raising=False)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     try:
         with urllib.request.urlopen(f"{base}/api/seeding/legacy-audit", timeout=5) as r:

@@ -120,7 +120,7 @@ def test_the_endpoints_switch_it_and_refuse_other_websites(monkeypatch):
     monkeypatch.delenv("CINEMA_TOKEN", raising=False)
     monkeypatch.setattr(autopilot, "library", lambda *a, **k: (_ for _ in ()).throw(OSError("offline test")))
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}/api/plex/"
 
     def post(path, **headers):

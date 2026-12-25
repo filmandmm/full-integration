@@ -603,6 +603,78 @@ def _remember_abandoned(found: dict[int, dict]) -> None:
         LOG.warning("autopilot: couldn't save the films you stopped early: %s", e)
 
 
+# Cedric (2026-12-23), after Trespass came from Next's close matches to Hard Target: "that was a perfect
+# recommendation and more like that should take download priority", then: "less about the director and more about
+# exposing me to lesser known directors like that which are still clearly highly capable filmmakers. I do not watch
+# the same directors in close proximity". So after a film you loved, its closest Next matches are rushed, each by a
+# different director who is neither famous nor one you've watched lately.
+FOLLOW_N = 3              # follow-ups fetched for each film you loved
+FOLLOW_DAYS = 7           # only for a film watched in the last week
+FOLLOW_FLOOR = 3.0        # under min_stars on purpose: Trespass was predicted 3.23 and was a perfect pick
+FAMOUS_VOTES = 3000       # a director whose best-known film has this many TMDB votes is no discovery
+DIRECTOR_GAP_DAYS = 180   # nor is one you watched in the last six months
+FOLLOW_CROWD = 6.6        # "clearly highly capable": TMDB viewers rate it this well...
+FOLLOW_VOTES = 150        # ...and enough of them have seen it to say so
+FOLLOW_LANES = ("similar", "inspired")
+FOLLOW_LOOK = 25          # how far down Next's tiers to look: the crowd bar thins them out
+
+
+def _director_fame() -> dict[str, int]:
+    """Director -> TMDB votes on their best-known film in the catalogue."""
+    if _T.get("fame") is None:
+        from .. import nextup
+        fame: dict[str, int] = {}
+        for f in nextup._cat().values():
+            for p in nextup._lit(f.get("crew"), {}).get("director", []) or []:
+                n = p[1] if isinstance(p, (list, tuple)) else p
+                fame[n] = max(fame.get(n, 0), int(f.get("vote_count") or 0))
+        _T["fame"] = fame
+    return _T["fame"]
+
+
+def _recent_directors(st: dict, now: float) -> set[str]:
+    """Directors of films you rated in the last DIRECTOR_GAP_DAYS, and of films autopilot added in that time."""
+    from .. import nextup
+    cut = time.strftime("%Y-%m-%d", time.localtime(now - DIRECTOR_GAP_DAYS * 86400))
+    out = {d for r in nextup._embeddings()["rated"].values() if (r.get("d") or "") >= cut for d in r.get("dir") or []}
+    out |= {d for h in st["history"] if now - float(h.get("t") or 0) < DIRECTOR_GAP_DAYS * 86400 for d in h.get("dir") or []}
+    return out
+
+
+def _loved(last: dict) -> bool:
+    from .. import nextup
+    tell = nextup.tell_get(last["id"]) or {}
+    rating = tell.get("overall", last.get("rating"))
+    if rating is None:
+        return False
+    rs = [float(r["r"]) for r in nextup._embeddings()["rated"].values() if r.get("r") is not None]
+    return nextup._mode(float(rating), sum(rs) / len(rs) if rs else 3.4, tell) == "loved"
+
+
+def follow_up(st: dict, lib: dict, now: float | None = None) -> dict | None:
+    """The next close match to rush for the film you last watched, if you loved it; None otherwise."""
+    from .. import nextup
+    now = now or time.time()
+    last = nextup.last_watch()
+    if not last or not last.get("id") or now - float(last.get("at") or 0) > FOLLOW_DAYS * 86400 or not _loved(last):
+        return None
+    if sum(1 for h in st["history"] if h.get("seed") == last["id"]) >= FOLLOW_N:
+        return None
+    queued = {int(j["tmdb"]) for j in jobs.list_jobs() if j.get("tmdb") and j.get("status") != "cancelled"}
+    skip = set(lib.get("tmdb") or ()) | set(lib.get("away") or ()) | queued | abandoned() | _excluded_ids() \
+        | {h.get("tmdb") for h in st["history"]}
+    fame, recent = _director_fame(), _recent_directors(st, now) | set(nextup.details(last["id"]).get("dir") or [])
+    cat = nextup._cat()
+    for it in nextup.picks(last, n=FOLLOW_LOOK).get("items") or []:
+        ds, c = it.get("dir") or [], cat.get(f"m{it['id']}") or {}
+        if (it.get("lane") not in FOLLOW_LANES or not ds or it["id"] in skip or float(it.get("mu") or 0) < FOLLOW_FLOOR
+                or any(fame.get(d, 0) >= FAMOUS_VOTES for d in ds) or set(ds) & recent
+                or float(c.get("vote_avg") or 0) < FOLLOW_CROWD or int(c.get("vote_count") or 0) < FOLLOW_VOTES):
+            continue
+        return {**it, "seed": last["id"], "seed_t": last.get("t")}
+    return None
+
+
 def _owed_language(lang: str | None, so_far: list[str]) -> float:
     """The same for the split between English-language and foreign films."""
     if not lang:
@@ -877,13 +949,19 @@ def step(force: bool = False) -> str:
         if s.missing():
             return _msg("Add to Plex isn't set up: " + ", ".join(s.missing()))
         today = time.strftime("%Y-%m-%d")
-        sh = shelf(st, library(force=True))
+        lib = library(force=True)
+        sh = shelf(st, lib)
         n_shelf = len(sh["waiting"]) + len(sh["coming"])
-        if not force and n_shelf >= S["shelf"]:
+        try:
+            fu = follow_up(st, lib)
+        except Exception as e:            # never let the follow-up stop the rest of autopilot
+            LOG.info("follow-up skipped: %s", e)
+            fu = None
+        if not fu and not force and n_shelf >= S["shelf"]:
             return _msg(f"shelf full: {len(sh['waiting'])} unwatched in Plex + {len(sh['coming'])} on the way "
                         f"(target {S['shelf']}); watch or delete one to make room")
         lanes = in_flight_lanes(st, s=s)
-        if not force and not lanes["has_capacity"]:
+        if not fu and not force and not lanes["has_capacity"]:
             full = jobs.slots_why()      # more would only wait in the same line: say what really holds it up
             n_act = lanes["torbox_downloading"] + lanes["private_downloading"] + lanes["pending_dispatch"]
             return _msg(f"waiting: {n_act} autopilot download(s) on the way" + (f"; {full}" if full else " still running"))
@@ -896,6 +974,16 @@ def step(force: bool = False) -> str:
                         f"of it (keeping {S['min_free_gb']:.0f} GB free)")
         if S["target_tb"] and S["target_tb"] - used - coming < BIG_TB:
             return _msg(f"done: the movies drive holds {used:.1f} TB, and one more film could pass your {S['target_tb']:g} TB limit")
+        if fu:                            # rushed: it goes ahead of every other download, the shelf and the lanes
+            why = f"close match to {fu['seed_t']}, which you loved"
+            j = jobs.submit(fu["id"], fu["t"], int(str(fu.get("y") or 0)[:4]) or None, max_gb=S["max_gb"], origin="autopilot",
+                            why=why, compact=True, rush=True)
+            st["history"].append({"tmdb": fu["id"], "title": fu["t"], "year": fu.get("y"), "why": why, "job": j["id"],
+                                  "source": "follow", "seed": fu["seed"], "t": time.time(), "day": today,
+                                  "c": fu.get("c"), "g": fu.get("g"), "dir": fu.get("dir"), "y": fu.get("y"),
+                                  "p": fu.get("p"), "mu": fu.get("mu")})
+            _write(st)
+            return _msg(f"rushing {fu['t']} ({fu.get('y')}): {why}")
         prefer_plan = _last_was_listed(st)
         f, listed = None, False
         if prefer_plan:

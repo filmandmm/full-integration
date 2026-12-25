@@ -97,3 +97,26 @@ def test_a_broken_copy_lets_the_next_go_then_finishes(q, monkeypatch, tmp_path):
     for t in ts:
         t.join(10)
     assert calls == ["A", "B", "A"] and all(j["status"] == "scanning" for j in js)
+
+
+def test_private_downloads_run_besides_a_line_full_of_torbox_copies(monkeypatch):
+    """2026-12-24: TorBox copies go ahead in the shared lanes, and with a dozen waiting no private download ever ran
+    (39 stopped in qBittorrent while TorBox alone gave 16 MB/s). The first HOME_LANES private ones now always run."""
+    tb = [{"id": f"t{i}", "status": "downloading"} for i in range(6)]
+    home = [{"id": f"h{i}", "status": "downloading", "home_hash": f"x{i}"} for i in range(5)]
+    monkeypatch.setattr(jobs, "_JOBS", {j["id"]: j for j in tb + home})
+    monkeypatch.setattr(jobs, "_LANES", [j["id"] for j in tb + home])
+    monkeypatch.setattr(jobs, "_side_by_side", lambda: 4)
+    running = [j["id"] for j in tb + home if jobs._my_lane(j)]
+    assert running == ["t0", "t1", "t2", "t3", "h0", "h1", "h2"][:4 + jobs.HOME_LANES]
+    monkeypatch.setattr(jobs, "_side_by_side", lambda: 1)          # the PC is struggling: one private one at most
+    assert [j["id"] for j in tb + home if jobs._my_lane(j)] == ["t0", "h0"]
+
+
+def test_a_private_download_already_in_the_shared_lanes_doesnt_take_a_second_place(monkeypatch):
+    jobs_ = [{"id": "h0", "status": "downloading", "home_hash": "a"}, {"id": "t0", "status": "downloading"},
+             *({"id": f"h{i}", "status": "downloading", "home_hash": f"x{i}"} for i in range(1, 6))]
+    monkeypatch.setattr(jobs, "_JOBS", {j["id"]: j for j in jobs_})
+    monkeypatch.setattr(jobs, "_LANES", [j["id"] for j in jobs_])
+    monkeypatch.setattr(jobs, "_side_by_side", lambda: 2)
+    assert [j["id"] for j in jobs_ if jobs._my_lane(j)] == ["h0", "t0", "h1"]     # h0 counts as one of the private ones

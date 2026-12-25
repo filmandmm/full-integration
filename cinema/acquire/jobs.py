@@ -35,6 +35,8 @@ _PAUSE: set[str] = set()
 _WORKERS = threading.BoundedSemaphore(4)        # films being searched for at once
 _LANES: list[str] = []                          # films copying to the PC, in order; the first pc.lanes() of them run
 BIG_GB = 30                                     # with a film this size copying, one fewer runs side by side
+HOME_LANES = 3      # private downloads (qBittorrent) that run besides the copy lanes: they come from other people, not
+                    # TorBox, so they add to the total instead of sharing TorBox's speed (2026-12-24)
 SLOW, SLOW_FOR = 0.2, 5 * 60                    # MB/s over this many seconds: that copy is stuck, so reconnect or move on
 TB_MAX: int | None = None                       # films downloading at TorBox at once; None = TORBOX_SLOTS (the plan's slots)
 _TURN = threading.Condition()                   # guards the two sets below
@@ -2017,7 +2019,15 @@ def _my_lane(j: dict) -> bool:
         return False
     n = _side_by_side()
     with _LOCK:
-        return j["id"] in _LANES[:n]
+        if j["id"] in _LANES[:n]:
+            return True
+        # TorBox copies go ahead in the shared lanes (to free its slots), and with a dozen of them waiting no private
+        # download ever got a turn: 39 sat stopped while TorBox alone gave 16 MB/s, however many lanes were open.
+        # So the first few private ones always run too, unless the PC is struggling (then n is already small).
+        if j.get("home_hash"):
+            homes = [i for i in _LANES if (_JOBS.get(i) or {}).get("home_hash")]
+            return j["id"] in homes[:min(HOME_LANES, n)]
+        return False
 
 
 def _side_by_side() -> int:

@@ -219,7 +219,15 @@ def run_tests() -> tuple[bool, str]:
     try:
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                "--basetemp", str(work / "base"), "tests"]
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", RUNNING_ENV: "1"}
+        scrub = {
+            "TORBOX_API_KEY", "PLEX_TOKEN", "PLEX_URL", "PLEX_MOVIES_DIR", "PLEX_MOVIES_DIR_ON_PLEX",
+            "PLEX_SECTION_ID", "PROWLARR_URL", "PROWLARR_API_KEY", "PROWLARR_INDEXER_IDS",
+            "SEEDPOOL_API_KEY", "TMDB_API_KEY", "OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME",
+            "OPENSUBTITLES_PASSWORD", "QBIT_URL", "QBIT_USERNAME", "QBIT_PASSWORD", "HOME_SEED_DIR",
+            "CINEMA_DB_PATH", "NTFY_TOPIC", "CINEMA_TOKEN", "LETTERBOXD_USER", "MIN_FREE_GB",
+        }
+        env = {k: v for k, v in os.environ.items() if k not in scrub}
+        env.update({"PYTHONDONTWRITEBYTECODE": "1", RUNNING_ENV: "1", "CINEMA_NO_DOTENV": "1"})
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            cwd=ROOT, env=env)
         return r.returncode == 0, (r.stdout + r.stderr).strip()

@@ -84,7 +84,7 @@ class AcquireSettings:
     home_upload_kbps: float = field(default_factory=lambda: _f("HOME_UPLOAD_KBPS", 1500))   # kilobytes a second, all films together
     home_seed_dir: str = field(default_factory=lambda: _s("HOME_SEED_DIR"))                # blank = CinemaSeeding on each film's drive
     max_private_downloads: int = field(default_factory=lambda: max(1, int(_f("MAX_CONCURRENT_PRIVATE_DOWNLOADS", 4))))
-    max_local_copies: int = field(default_factory=lambda: max(1, int(_f("MAX_CONCURRENT_LOCAL_COPIES", 3))))
+    max_local_copies: int = field(default_factory=lambda: max(1, int(_f("MAX_CONCURRENT_LOCAL_COPIES", 4))))
     # --- Phone alerts via ntfy (free; off unless NTFY_TOPIC is set). Pick a long, unguessable topic name.
     ntfy_topic: str = field(default_factory=lambda: _s("NTFY_TOPIC"))
     ntfy_url: str = field(default_factory=lambda: _s("NTFY_URL", "https://ntfy.sh").rstrip("/"))

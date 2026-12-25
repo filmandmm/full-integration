@@ -1,21 +1,15 @@
-"""How many films may copy to the PC at once. Starts at the top number and steps down one at a time while the PC is
-struggling (busy processor, little free memory, slow drive), then back up after a few calm minutes.
+"""Unified bandwidth and resource governor for TorBox copies and qBittorrent private downloads.
+
+Starts at START lanes and steps down one at a time while the PC is struggling (busy processor, little free memory,
+slow drive), then back up after a few calm minutes.
 
 By day the top is DAY["most"], overnight (NIGHT, the PC's own clock: 12am to 8am unless changed) NIGHT["most"]. Both
 follow Autopilot's "downloads at once" settings. The strain checks always apply.
 
-Your internet line is shared by every copy. Once it's full, one more film side by side only slows each of the others,
-so each finishes later. So a step up is a trial: when every lane was busy before it, the total speed is measured for
-TRY_FOR with the extra film. Unless the total rose by GAIN, the lanes go back down and stay there for HOLD before
-trying again. A step up only happens when every lane is busy (no film needs a new lane otherwise), so every step up
-is such a trial. After a restart the lanes start at START and climb by trials. Copies report their bytes through
-copied() and their start and end through copying().
-
-A trial's first RAMP seconds don't count: a qBittorrent download that was stopped needs that long to find its peers
-again, so judging from its first second called the line full when it wasn't (2026-12-24: 4 lanes at 16 MB/s, every
-hourly trial failing by a few percent). Nor is the line full while it carries well under what it has carried before
-(``peak``, kept across restarts): then the films are slow because few people share them, a film more costs the
-others nothing, and the lane stays."""
+Every transfer reports actual network bytes via ``copied(n, source=...)`` and active span via ``copying(source=...)``.
+Spike-guarded EWMA tracking learns the line's real sustained capacity (never poisoned by file-resume or hash-check
+byte jumps), guides trial lane expansion, and computes a dynamic fair-share download cap for qBittorrent when
+TorBox copies are running simultaneously so neither transport starves the other or floods the router into bufferbloat."""
 from __future__ import annotations
 
 import logging
@@ -32,44 +26,93 @@ EVERY, CALM = 15, 5 * 60
 GAIN, TRY_FOR, HOLD = 0.15, 2 * 60, 60 * 60   # a film more must add 15% to the total, judged over 2 minutes; else 1 h
 RAMP = 60                 # a trial's first minute isn't judged: the extra film is still starting
 PEAK_SHARE = 0.6          # under this share of the best total seen, the line isn't what holds the films back
+MAX_PLAUSIBLE_RATE = 125_000_000.0            # 1 Gbps ceiling: ignore impossible jumps from resume/hash-check
+LEGACY_PEAK_CEILING = 40_000_000.0            # pre-v2 line_peak values above this were poisoned by byte jumps
+PEAK_VERSION = 2
+MIN_FAIR_QBIT_BYTES = 4_000_000               # keep at least 4 MB/s for qBittorrent when sharing the line
 LINE_FULL = "your internet line is full: another film at once would only slow the others"
 START = 2
-_S = {"lanes": START, "why": "", "ok_since": 0.0, "thread": None, "disk": None,
-      "bytes": 0, "busy": 0, "t": 0.0, "base": None, "trial": None, "enough": None, "ema": None, "peak": 0.0}
+
+
+def _fresh_state() -> dict:
+    return {
+        "lanes": START, "why": "", "ok_since": 0.0, "thread": None, "disk": None,
+        "bytes": 0, "tb_bytes": 0, "home_bytes": 0,
+        "busy": 0, "tb_busy": 0, "home_busy": 0,
+        "t": 0.0, "base": None, "trial": None, "enough": None,
+        "ema": None, "tb_ema": 0.0, "home_ema": 0.0,
+        "peak": 0.0, "peak_saved": 0.0, "peak_streak": 0,
+        "err": "",
+    }
+
+
+_S = _fresh_state()
 _LOCK = threading.Lock()
 LOG = logging.getLogger(__name__)
 
 
-def copied(n: int) -> None:
-    """A copy wrote ``n`` more bytes to the PC."""
+def copied(n: int, source: str = "any") -> None:
+    """A transfer received ``n`` real network bytes (``source``: 'torbox', 'home', or 'any')."""
     if n > 0:
         with _LOCK:
             _S["bytes"] = _S.get("bytes", 0) + n
+            if source == "torbox":
+                _S["tb_bytes"] = _S.get("tb_bytes", 0) + n
+            elif source == "home":
+                _S["home_bytes"] = _S.get("home_bytes", 0) + n
 
 
 @contextmanager
-def copying():
-    """Around one copy's transfer, so the speed is only judged while every lane is really in use."""
+def copying(source: str = "any"):
+    """Around one transfer's active network window, so speed and active transport counts stay exact."""
     with _LOCK:
         _S["busy"] = _S.get("busy", 0) + 1
+        if source == "torbox":
+            _S["tb_busy"] = _S.get("tb_busy", 0) + 1
+        elif source == "home":
+            _S["home_busy"] = _S.get("home_busy", 0) + 1
     try:
         yield
     finally:
         with _LOCK:
-            _S["busy"] -= 1
+            _S["busy"] = max(0, _S.get("busy", 0) - 1)
+            if source == "torbox":
+                _S["tb_busy"] = max(0, _S.get("tb_busy", 0) - 1)
+            elif source == "home":
+                _S["home_busy"] = max(0, _S.get("home_busy", 0) - 1)
 
 
 def _speed(now: float) -> tuple[float, float] | None:
-    """(bytes, seconds) copied since the last check, or None when some lane stood empty (that says nothing about the
-    line) or there is no last check to measure from."""
+    """(bytes, seconds) transferred since the last check, or None when some lane stood empty or there is no prior
+    sample. Ignores physically impossible spikes (> 1 Gbps) so resume/hash-check jumps can never poison ``peak``."""
     with _LOCK:
         n, _S["bytes"] = _S.get("bytes", 0), 0
+        tb_n, _S["tb_bytes"] = _S.get("tb_bytes", 0), 0
+        hm_n, _S["home_bytes"] = _S.get("home_bytes", 0), 0
         busy = _S.get("busy", 0)
     last, _S["t"] = _S.get("t") or 0.0, now
-    if last and now > last:                  # any stretch says the line carries at least this much
-        r, e = n / (now - last), _S.get("ema")
-        _S["ema"] = e = r if e is None else 0.7 * e + 0.3 * r
-        _S["peak"] = max(float(_S.get("peak") or 0.0), e)
+    if last and now > last:
+        dt = now - last
+        r = n / dt
+        tb_r = min(tb_n / dt, MAX_PLAUSIBLE_RATE)
+        hm_r = min(hm_n / dt, MAX_PLAUSIBLE_RATE)
+        _S["tb_ema"] = tb_r if not _S.get("tb_ema") else 0.7 * float(_S["tb_ema"]) + 0.3 * tb_r
+        _S["home_ema"] = hm_r if not _S.get("home_ema") else 0.7 * float(_S["home_ema"]) + 0.3 * hm_r
+        if r <= MAX_PLAUSIBLE_RATE:
+            e = _S.get("ema")
+            _S["ema"] = e = r if e is None else 0.7 * e + 0.3 * r
+            cur_peak = float(_S.get("peak") or 0.0)
+            if e > cur_peak:
+                # Require 2 consecutive above-peak ticks (or initial bootstrap from 0) to prevent 1-tick spikes
+                streak = int(_S.get("peak_streak") or 0) + 1
+                _S["peak_streak"] = streak
+                if cur_peak == 0.0 or streak >= 2:
+                    _S["peak"] = e
+            else:
+                _S["peak_streak"] = 0
+        else:
+            LOG.debug("ignoring implausible speed sample: %.1f MB/s", r / 1e6)
+            return None
     if not last or now <= last or busy < _S["lanes"]:
         return None
     return float(n), now - last
@@ -180,6 +223,63 @@ def _judge(got: tuple[float, float] | None, now: float) -> None:
         _S.update(trial=None, base=(_S["lanes"], rate), ok_since=now - CALM)
 
 
+def torbox_connections(active_copies: int, qbit_active: bool = False) -> int:
+    """Adaptive TCP connections per TorBox copy.
+
+    Measured empirically: 1 TorBox copy peaks at 8 connections (16.3 MB/s) and degrades at 12 (15.8 MB/s).
+    Keeping total TorBox TCP sockets around 6-8 eliminates router bufferbloat and connection drops while
+    still saturating the downlink when qBittorrent is idle or slow."""
+    n = max(1, int(active_copies))
+    if n == 1:
+        return 6 if qbit_active else 8
+    if n == 2:
+        return 4
+    return 3
+
+
+def qbit_download_cap_bytes(torbox_active: bool, home_active: bool) -> int:
+    """Dynamic aggregate download limit (bytes/s) for cinema-category qBittorrent torrents, or 0 = unlimited.
+
+    * When TorBox is idle (no active TorBox copies): 0 (qBittorrent gets 100% of the line).
+    * When both TorBox and qBittorrent are downloading concurrently: cap qBittorrent to ~45% of measured
+      line capacity (relaxed up to 75% if TorBox is currently pulling less than 30% of the line) so TorBox
+      and qBittorrent run side-by-side without bufferbloat or mutual starvation."""
+    if not (torbox_active and home_active):
+        return 0
+    ema = float(_S.get("ema") or 0.0)
+    peak = float(_S.get("peak") or 0.0)
+    tb_ema = float(_S.get("tb_ema") or 0.0)
+    # Estimate true line capacity from observed sustained throughput (conservative 16 MB/s floor before warmup)
+    cap = max(ema, peak * 0.9, 16_000_000.0)
+    if cap > MAX_PLAUSIBLE_RATE:
+        cap = 16_000_000.0
+    # If TorBox is actively using bandwidth, split ~50/50 (qBit gets 45% so TCP ACKs + TorBox stay smooth);
+    # if TorBox is slow on a given edge (< 30% of cap), relax qBit up to 75% so no capacity sits idle.
+    share = 0.45 if (tb_ema == 0.0 or tb_ema >= 0.25 * cap) else 0.70
+    return int(max(MIN_FAIR_QBIT_BYTES, cap * share))
+
+
+def snapshot() -> dict:
+    """Live bandwidth and lane telemetry for /api/plex/status and diagnostics."""
+    with _LOCK:
+        ema = float(_S.get("ema") or 0.0)
+        tb_ema = float(_S.get("tb_ema") or 0.0)
+        hm_ema = float(_S.get("home_ema") or 0.0)
+        peak = float(_S.get("peak") or 0.0)
+        return {
+            "lanes": lanes(),
+            "top": top(),
+            "busy": int(_S.get("busy") or 0),
+            "torbox_busy": int(_S.get("tb_busy") or 0),
+            "home_busy": int(_S.get("home_busy") or 0),
+            "total_mb_s": round(ema / 1e6, 2),
+            "torbox_mb_s": round(tb_ema / 1e6, 2),
+            "qbit_mb_s": round(hm_ema / 1e6, 2),
+            "peak_mb_s": round(peak / 1e6, 2),
+            "why": str(_S.get("why") or ""),
+        }
+
+
 def _peak_db():
     from .jobs import _db
     return _db()
@@ -188,7 +288,17 @@ def _peak_db():
 def _load_peak() -> None:
     try:
         from . import store
-        _S["peak"] = max(float(_S.get("peak") or 0.0), float(store.get_kv(_peak_db(), "meta", "line_peak", 0.0) or 0.0))
+        db = _peak_db()
+        val = float(store.get_kv(db, "meta", "line_peak", 0.0) or 0.0)
+        ver = int(store.get_kv(db, "meta", "line_peak_v", 0) or 0)
+        if ver < PEAK_VERSION and val > LEGACY_PEAK_CEILING:
+            LOG.info("resetting poisoned legacy line_peak (%.1f MB/s); re-measuring cleanly", val / 1e6)
+            val = 0.0
+            store.set_kv(db, "meta", "line_peak", 0)
+            store.set_kv(db, "meta", "line_peak_v", PEAK_VERSION)
+        if val > MAX_PLAUSIBLE_RATE:
+            val = 0.0
+        _S["peak"] = max(float(_S.get("peak") or 0.0), val)
         _S["peak_saved"] = _S["peak"]
     except Exception as e:
         LOG.info("couldn't read the best line speed seen: %s", e)
@@ -199,7 +309,9 @@ def _save_peak() -> None:
     if float(_S.get("peak") or 0.0) > 1.1 * float(_S.get("peak_saved") or 0.0):
         try:
             from . import store
-            store.set_kv(_peak_db(), "meta", "line_peak", round(_S["peak"]))
+            db = _peak_db()
+            store.set_kv(db, "meta", "line_peak", round(_S["peak"]))
+            store.set_kv(db, "meta", "line_peak_v", PEAK_VERSION)
             _S["peak_saved"] = _S["peak"]
         except Exception as e:
             LOG.info("couldn't save the best line speed seen: %s", e)

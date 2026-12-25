@@ -324,12 +324,17 @@ def _free_port() -> int:
 
 
 def test_graceful_shutdown_via_cinema_stop_exits_zero_within_5_seconds(tmp_path):
-    """Spins up a real `python -m cinema serve` subprocess in an isolated temp CINEMA_HOME, sends `cinema stop`
-    (POST /api/shutdown), and verifies clean exit code 0 in under 5 seconds — no taskkill /F needed."""
+    """Spins up a real `python -m cinema serve` subprocess in an isolated temp CINEMA_HOME with CINEMA_NO_DOTENV=1,
+    sends `cinema stop` (POST /api/shutdown), and verifies clean exit code 0 in under 5 seconds — no live services."""
     port = _free_port()
-    env = {**os.environ, "CINEMA_HOME": str(tmp_path), "PYTHONUNBUFFERED": "1", "QBIT_URL": "", "NTFY_TOPIC": ""}
-    env.pop("CINEMA_TOKEN", None)
-    env.pop("CINEMA_DB_PATH", None)
+    scrub = {
+        "CINEMA_TOKEN", "CINEMA_DB_PATH", "TORBOX_API_KEY", "PLEX_TOKEN", "PLEX_URL",
+        "PLEX_MOVIES_DIR", "PROWLARR_URL", "PROWLARR_API_KEY", "SEEDPOOL_API_KEY",
+        "TMDB_API_KEY", "OPENSUBTITLES_API_KEY", "QBIT_URL", "NTFY_TOPIC", "LETTERBOXD_USER",
+    }
+    env = {k: v for k, v in os.environ.items() if k not in scrub}
+    env.update({"CINEMA_HOME": str(tmp_path), "CINEMA_NO_DOTENV": "1", "PYTHONUNBUFFERED": "1",
+                "QBIT_URL": "", "NTFY_TOPIC": ""})
     proc = subprocess.Popen(
         [sys.executable, "-m", "cinema", "serve", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(config.ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

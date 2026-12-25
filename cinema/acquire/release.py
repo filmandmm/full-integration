@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 import unicodedata
 
 from .settings import release_prefs
@@ -506,3 +507,51 @@ def pick_files(files: list[dict], subtitles: bool = True) -> list[dict]:
     if subtitles:
         out += [f for f in files if str(f.get("name", "")).lower().endswith(SUB_EXT)][:20]
     return out
+
+
+# ------------------------------------------------------------------ the release types Cedric ranked (2026-12-24)
+# "1-7 are the main priority, I'd love to avoid 8-10 unless they are brand new 2026/27 release, never anything that says
+# AI enhanced or whatever." His list: 1 4K Dolby Vision remux, 2 4K HDR remux, 3 4K Dolby Vision encode, 4 4K HDR encode,
+# 5 1080p remux, 6 1080p Blu-ray encode, 7 4K web copy; then 8 1080p web copy, 9 1080p webrip, 10 tiny encodes (YIFY...).
+_NEVER = re.compile(r"(?i)\bai[ ._-]*(enhanc|upscal|remaster|restor|generat)\w*|\bupscal\w*|\btopaz\b|\b4klight\b|"
+                    r"\bai[ ._-]?(4k|uhd|hd)\b|\benhanced[ ._-]?(by[ ._-]?)?ai\b")
+
+
+def never(c: dict) -> bool:
+    """AI-enhanced or upscaled: never fetched, whatever else is on offer."""
+    return bool(_NEVER.search(c.get("title") or ""))
+
+
+def main_type(c: dict) -> bool:
+    """One of types 1-7: a disc copy (remux or Blu-ray encode) at 1080p or 4K, or a 4K web copy. A squeezed encode
+    (_POOR groups, or under 4 GB at 1080p / 8 GB at 4K) is type 10, whatever its label."""
+    name, src = c.get("title") or "", fmt(c)
+    res = c.get("res") or parse(name)["res"] or 0
+    gb = (c.get("size") or 0) / 1e9
+    if _POOR.search(name) or res < 1080:
+        return False
+    if src == "remux":
+        return True
+    if src == "bluray":
+        return not 0 < gb < (8 if res >= 2160 else 4)
+    return src in ("web-dl", "webrip") and res >= 2160
+
+
+def brand_new(year) -> bool:
+    """Released this year (or, in the first half of a year, last year too): often no disc exists yet, so a web copy
+    is the best there is."""
+    try:
+        y = int(str(year)[:4])
+    except (TypeError, ValueError):
+        return False
+    now = time.localtime()
+    return y >= now.tm_year - (1 if now.tm_mon <= 6 else 0)
+
+
+def main_first(ranked: list[dict], year=None) -> list[dict]:
+    """The last word on the order: AI-enhanced copies go, and for a film that isn't brand new, every type 1-7 copy goes
+    ahead of every type 8-10 one, which stay only as the very last resort. Order within each part is kept."""
+    ranked = [c for c in ranked if not never(c)]
+    if brand_new(year):
+        return ranked
+    return [c for c in ranked if main_type(c)] + [c for c in ranked if not main_type(c)]

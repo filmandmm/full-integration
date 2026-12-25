@@ -536,8 +536,10 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or 0 < (c.get("size") or 0) <= max_gb * 1e9]     # no size given = can't tell
     if compact:
-        return release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb)))), report
-    return release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked)))), report
+        out = release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb))))
+    else:
+        out = release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked))))
+    return release.main_first(out, film.get("year")), report        # your release types 1-7 first; never AI-enhanced
 
 
 # ------------------------------------------------------------------ which copy (tier.py)

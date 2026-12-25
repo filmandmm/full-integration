@@ -161,7 +161,7 @@ def blob_server():
     _Blob.data = bytes(rnd.randrange(1, 256) for _ in range(4 * 8192))
     _Blob.ranges = []
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Blob)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}/f.mkv"
     srv.shutdown()
 
@@ -426,7 +426,7 @@ def test_undone_rating_never_reaches_training(monkeypatch, tmp_path):
 def srv(monkeypatch):
     from cinema import server
     s = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     yield f"http://127.0.0.1:{s.server_address[1]}", server
     s.shutdown()
 

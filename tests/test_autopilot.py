@@ -70,3 +70,42 @@ def test_autopilot_skips_films_played_in_plex(monkeypatch, tmp_path):
     assert [p["id"] for p in autopilot.plan(3)] == [6]
     lib["watched_keys"] = None                                            # the history couldn't be read: add nothing
     assert autopilot.plan(3) == []
+
+
+def _sim_reference(a, b):
+    """_sim as it was before plan() worked out each film's features once (2026-12-25)."""
+    s = 0.0
+    if set(a.get("dir") or []) & set(b.get("dir") or []):
+        s += 1.0
+    ca, cb = (a.get("c") or [None])[0], (b.get("c") or [None])[0]
+    if ca and ca == cb and ca != "US":
+        s += 0.45
+    ya, yb = autopilot._year_int(a.get("y")), autopilot._year_int(b.get("y"))
+    if ya and yb and ya // 10 == yb // 10:
+        s += 0.3
+    if a.get("l") and a.get("l") == b.get("l"):
+        s += 0.2
+    ga, gb = set(a.get("g") or []), set(b.get("g") or [])
+    if ga and gb:
+        s += 0.5 * len(ga & gb) / len(ga | gb)
+    return s
+
+
+def test_sim_on_precomputed_features_matches_the_original_formula():
+    import itertools
+    import random
+    rnd = random.Random(7)
+    pick = lambda xs: rnd.choice(xs)  # noqa: E731
+    films = [{"dir": pick([[], None, ["A"], ["B"], ["A", "C"]]), "c": pick([[], None, ["US"], ["FR"], ["FR", "US"]]),
+              "y": pick([None, "", 0, 1968, 1975, "1979", "2024-05-01", 2021.0, "n/a"]), "l": pick([None, "", "en", "fr"]),
+              "g": pick([[], None, ["Drama"], ["Drama", "Crime"], ["Horror"]])} for _ in range(60)]
+    films.append({})   # history entries may lack every field
+    for a, b in itertools.product(films, repeat=2):
+        assert autopilot._sim(a, b) == _sim_reference(a, b)
+
+
+def test_each_pick_steers_away_from_the_one_before_it(monkeypatch, tmp_path):
+    # 11 and 12 share a director, decade and genre: once 11 is picked, 13 (a little lower rated, unlike 11) goes next
+    pool = [f(11, 4.40, "DE", 1975, "Same"), f(12, 4.39, "DE", 1976, "Same"), f(13, 4.30, "DE", 1995, "Other", ("Comedy",))]
+    _setup(monkeypatch, tmp_path, pool)
+    assert [p["id"] for p in autopilot.plan(2)] == [11, 13]

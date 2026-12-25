@@ -147,7 +147,7 @@ def test_add_refuses_a_quality_it_doesnt_know(monkeypatch):
     monkeypatch.delenv("CINEMA_TOKEN", raising=False)
     monkeypatch.setattr(jobs, "submit", lambda *a, **k: pytest.fail("added with an unknown quality"))
     s = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{s.server_address[1]}/api/plex/add", method="POST",
                                      data=json.dumps({"tmdb_id": 1, "quality": "huge", "seen_ok": True}).encode(),

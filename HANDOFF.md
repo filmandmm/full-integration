@@ -81,3 +81,20 @@ on the NVMe system drive; `doctor` confirms it) and acknowledged the 54 legacy a
 ### Throughput notes (measured live, 2026-12-22)
 - The PC's line saturates at about 17–20 MB/s. `load.py` trials of 2, 3 and 4 lanes all land in that band, so more lanes won't add speed. TorBox CDN copies get ~2–3 MB/s each while qBittorrent takes the rest.
 - Next things worth watching: whether TorBox "lost files" recurs for particular releases, and the qBittorrent backlog (backpressure caps admissions at 8).
+
+## Session 2026-12-23 (PRs #33–#36, merged and live)
+
+- **#33** The watchdog task starts qBittorrent when it isn't running.
+- **#34** Rush: `POST /api/plex/rush {id, on}` and a Rush button on active or paused cards. A rushed film starts at once and every other download waits for it. `/api/plex/add` also takes `rush`.
+- **#35** Recommendation tuning.
+  - Live settings: variety 0.85 → 0.5, min_stars 3.0 → 3.4.
+  - `cinema/genrebias.py` learns per-genre offsets from the newest 20% of ratings. Backtest: top-pick 4★+ rate 50.7% → 53.3%, Spearman 0.300 → 0.311. A recency half-life was tested too and rejected.
+  - Autopilot gives 25% of its picks to new films out on digital (TMDB release types 4/5) and gives watchlist films a +0.25 bonus.
+  - Films started and stopped within 20 min (and over 2 days old) are remembered in meta `autopilot_abandoned` and never fetched again.
+  - Genre-page films now face the star floor.
+- **#36** `release.cut_first` no longer promotes dub packs (Dub/MVO/AVO/DVO/lektor). Example: a Russian-tracker 1080p BDRip of The Wages of Fear tagged "[director's cut]" had beaten the BFI 4K remux.
+- **Owner taste note:** they want to get into classic-era film (Welles, Hitchcock).
+  - On 2026-12-23, 22 pre-1970 films were queued as a "path in" through what already works for them: Kurosawa, Kobayashi, epics, noir, then Welles and Hitchcock.
+  - The model predicts Hitchcock low (2.8–3.3★), because Vertigo, Psycho and Rear Window were rated 3–3.5★.
+  - Possible follow-up: a classics share in autopilot, like the new-on-digital share.
+- **Out-of-repo helpers** in `%LOCALAPPDATA%\Cinema\tv\`: `sequence.py` and `tvget.yield` are retired now that Rush exists. `tvget.py` still yields to any rushed job.

@@ -9,7 +9,13 @@ so each finishes later. So a step up is a trial: when every lane was busy before
 TRY_FOR with the extra film. Unless the total rose by GAIN, the lanes go back down and stay there for HOLD before
 trying again. A step up only happens when every lane is busy (no film needs a new lane otherwise), so every step up
 is such a trial. After a restart the lanes start at START and climb by trials. Copies report their bytes through
-copied() and their start and end through copying()."""
+copied() and their start and end through copying().
+
+A trial's first RAMP seconds don't count: a qBittorrent download that was stopped needs that long to find its peers
+again, so judging from its first second called the line full when it wasn't (2026-12-24: 4 lanes at 16 MB/s, every
+hourly trial failing by a few percent). Nor is the line full while it carries well under what it has carried before
+(``peak``, kept across restarts): then the films are slow because few people share them, a film more costs the
+others nothing, and the lane stays."""
 from __future__ import annotations
 
 import logging
@@ -24,10 +30,12 @@ NIGHT = {"from": 0, "to": 8, "most": 4}    # hours on the PC's clock, [from, to)
 CPU, FREE_GB, DISK_MS = 85, 1.2, 250       # processor %, memory left, average wait for one read or write
 EVERY, CALM = 15, 5 * 60
 GAIN, TRY_FOR, HOLD = 0.15, 2 * 60, 60 * 60   # a film more must add 15% to the total, judged over 2 minutes; else 1 h
+RAMP = 60                 # a trial's first minute isn't judged: the extra film is still starting
+PEAK_SHARE = 0.6          # under this share of the best total seen, the line isn't what holds the films back
 LINE_FULL = "your internet line is full: another film at once would only slow the others"
 START = 2
 _S = {"lanes": START, "why": "", "ok_since": 0.0, "thread": None, "disk": None,
-      "bytes": 0, "busy": 0, "t": 0.0, "base": None, "trial": None, "enough": None}
+      "bytes": 0, "busy": 0, "t": 0.0, "base": None, "trial": None, "enough": None, "ema": None, "peak": 0.0}
 _LOCK = threading.Lock()
 LOG = logging.getLogger(__name__)
 
@@ -58,6 +66,10 @@ def _speed(now: float) -> tuple[float, float] | None:
         n, _S["bytes"] = _S.get("bytes", 0), 0
         busy = _S.get("busy", 0)
     last, _S["t"] = _S.get("t") or 0.0, now
+    if last and now > last:                  # any stretch says the line carries at least this much
+        r, e = n / (now - last), _S.get("ema")
+        _S["ema"] = e = r if e is None else 0.7 * e + 0.3 * r
+        _S["peak"] = max(float(_S.get("peak") or 0.0), e)
     if not last or now <= last or busy < _S["lanes"]:
         return None
     return float(n), now - last
@@ -143,15 +155,21 @@ def _judge(got: tuple[float, float] | None, now: float) -> None:
     """During a trial: add up what the line gave with the extra film, then keep it or go back."""
     t = _S["trial"]
     if got is None:                            # a lane stood empty: this stretch says nothing
-        if now - t["since"] > 3 * TRY_FOR:     # never enough films to fill the lanes: no verdict, keep the number
+        if now - t["since"] > 3 * TRY_FOR + RAMP:   # never enough films to fill the lanes: no verdict, keep the number
             _S["trial"] = None
+        return
+    if now - t["since"] < RAMP:                # the extra film is still finding its peers
         return
     t["bytes"] += got[0]
     t["secs"] += got[1]
     if t["secs"] < TRY_FOR:
         return
     rate = t["bytes"] / t["secs"]
-    if rate < t["base"] * (1 + GAIN):
+    if rate < t["base"] * (1 + GAIN) and rate < PEAK_SHARE * float(_S.get("peak") or 0.0):
+        _S.update(trial=None, base=(_S["lanes"], rate), ok_since=now - CALM)
+        LOG.info("copy lanes: %d films at once give %.1f MB/s, far under the %.1f MB/s the line has carried: the films "
+                 "are slow because few share them, so the lane stays", _S["lanes"], rate / 1e6, _S["peak"] / 1e6)
+    elif rate < t["base"] * (1 + GAIN):
         _set(_S["lanes"] - 1, now)
         _S["base"] = (_S["lanes"], t["base"])
         _S["enough"] = {"lanes": _S["lanes"], "until": now + HOLD}
@@ -162,10 +180,37 @@ def _judge(got: tuple[float, float] | None, now: float) -> None:
         _S.update(trial=None, base=(_S["lanes"], rate), ok_since=now - CALM)
 
 
+def _peak_db():
+    from .jobs import _db
+    return _db()
+
+
+def _load_peak() -> None:
+    try:
+        from . import store
+        _S["peak"] = max(float(_S.get("peak") or 0.0), float(store.get_kv(_peak_db(), "meta", "line_peak", 0.0) or 0.0))
+        _S["peak_saved"] = _S["peak"]
+    except Exception as e:
+        LOG.info("couldn't read the best line speed seen: %s", e)
+
+
+def _save_peak() -> None:
+    """Keep the best total speed across restarts, written only when it has grown by a tenth."""
+    if float(_S.get("peak") or 0.0) > 1.1 * float(_S.get("peak_saved") or 0.0):
+        try:
+            from . import store
+            store.set_kv(_peak_db(), "meta", "line_peak", round(_S["peak"]))
+            _S["peak_saved"] = _S["peak"]
+        except Exception as e:
+            LOG.info("couldn't save the best line speed seen: %s", e)
+
+
 def _loop() -> None:
+    _load_peak()
     while not SHUTDOWN.is_set():
         try:
             step(measure())
+            _save_peak()
             _S["err"] = ""
         except Exception as e:             # said once per new problem, not every 15 s; copies keep their lanes
             if str(e) != _S.get("err"):

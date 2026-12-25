@@ -29,6 +29,7 @@ def _run(t0, t1, mb_s):
 
 
 def test_a_film_more_that_adds_no_speed_goes_back_and_waits_an_hour(monkeypatch):
+    monkeypatch.setattr(pc, "RAMP", 0)
     _fresh(monkeypatch, t=1000 - pc.EVERY)
     assert _run(1000, 1000 + pc.CALM, 40) == 2               # measuring two films: 40 MB/s
     assert _run(1000 + pc.CALM, 1000 + pc.CALM + 1, 40) == 3  # calm and every lane busy: try a third
@@ -41,6 +42,7 @@ def test_a_film_more_that_adds_no_speed_goes_back_and_waits_an_hour(monkeypatch)
 
 
 def test_a_film_more_that_speeds_things_up_stays_and_the_next_try_follows(monkeypatch):
+    monkeypatch.setattr(pc, "RAMP", 0)
     _fresh(monkeypatch, t=1000 - pc.EVERY)
     _run(1000, 1000 + pc.CALM + 1, 20)
     assert pc._S["lanes"] == 3 and pc._S["trial"]
@@ -168,3 +170,41 @@ def test_qbittorrent_downloads_report_busy_and_bytes_so_lanes_climb_back_up(q, m
     # Confirm load.step() climbs back from 1 -> 2 when calm with a busy home download
     pc._S["busy"] = 1
     assert _run(1000, 1000 + pc.CALM + 1, 10) == 2
+
+
+def test_a_trials_first_minute_isnt_judged(monkeypatch):
+    """2026-12-24: a stopped qBittorrent download needs a minute to find its peers. Counted from its first second,
+    every hourly trial fell a few percent short and the lanes stayed at four."""
+    _fresh(monkeypatch, t=1000 - pc.EVERY)
+    _run(1000, 1000 + pc.CALM + 1, 16)
+    assert pc._S["lanes"] == 3 and pc._S["trial"]
+    t = 1000 + pc.CALM + pc.EVERY
+    _run(t, t + pc.RAMP, 16)                                  # starting up: nothing added yet
+    assert _run(t + pc.RAMP, t + pc.RAMP + pc.TRY_FOR, 19) >= 3     # 19 >= 16 * 1.15 once it runs: kept
+    assert pc._S["why"] == "" and not pc._S["enough"]
+
+
+def test_far_under_the_best_speed_seen_the_line_isnt_full(monkeypatch):
+    """Slow swarms, not a full line: a film more that adds little still costs the others nothing, so it stays."""
+    monkeypatch.setattr(pc, "RAMP", 0)
+    _fresh(monkeypatch, t=1000 - pc.EVERY)
+    pc._S["peak"] = 75 * MB                                   # what the line carried yesterday
+    _run(1000, 1000 + pc.CALM + 1, 16)
+    t = 1000 + pc.CALM + pc.EVERY
+    assert _run(t, t + pc.TRY_FOR, 17) == 3                   # 17 < 16 * 1.15, but far under 75: keep the lane
+    assert pc._S["why"] == "" and not pc._S["enough"]
+    assert _run(t + pc.TRY_FOR, t + pc.TRY_FOR + pc.EVERY, 17) == 4   # and try the next one straight away
+
+
+def test_the_best_speed_is_learned_and_kept_across_restarts(monkeypatch, tmp_path):
+    from cinema.acquire import store
+    db = tmp_path / "s.db"
+    monkeypatch.setattr(pc, "_peak_db", lambda: db)
+    store.set_kv(db, "meta", "line_peak", 0)
+    _fresh(monkeypatch, t=1000 - pc.EVERY)
+    _run(1000, 1000 + 20 * pc.EVERY, 60)
+    assert 55 * MB < pc._S["peak"] <= 60 * MB
+    pc._save_peak()
+    pc._S["peak"], pc._S["peak_saved"] = 0.0, 0.0
+    pc._load_peak()
+    assert pc._S["peak"] > 55 * MB

@@ -57,3 +57,14 @@ def test_without_cinema_db_path_nothing_moves(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PATHS", SimpleNamespace(state=tmp_path))
     monkeypatch.delenv("CINEMA_DB_PATH", raising=False)
     assert store.db_for(tmp_path / "jobs.json") == tmp_path / "cinema.db"
+
+
+def test_a_sample_or_test_home_never_opens_the_live_database(tmp_path, monkeypatch):
+    """2026-12-24: the shutdown test starts a server with CINEMA_HOME in a temp folder and drops CINEMA_DB_PATH, but
+    .env is read again at import and put it back. That server opened the live database and ran the real queue."""
+    state, live = tmp_path / "home" / "data" / "state", tmp_path / "ssd" / "state.db"
+    monkeypatch.setattr(config, "PATHS", SimpleNamespace(state=state))
+    monkeypatch.setattr(config, "HOME", tmp_path / "home")
+    monkeypatch.setenv("CINEMA_DB_PATH", str(live))
+    assert store.db_for(state / "jobs.json") == state / "cinema.db"
+    assert not live.exists()

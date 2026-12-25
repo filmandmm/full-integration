@@ -32,6 +32,9 @@ def _isolated_state(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(jobs, "_SLOTS_TELEMETRY", {})
     jobs._CONTROL_WAKE.clear()
     monkeypatch.setenv("BACKUP_DIR", str(state / "backups"))   # never the real backup folder
+    # the owner's real last watch (Letterboxd, Plex) would make every autopilot step rush its close matches; only
+    # tests/test_follow_up.py turns it back on, with made-up films
+    monkeypatch.setattr(autopilot, "follow_up", lambda st, lib, now=None: None)
     yield
     config.SHUTDOWN.clear()
     store.close_all()

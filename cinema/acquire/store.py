@@ -66,10 +66,18 @@ def db_for(anchor: str | Path) -> Path:
 
 
 def _override(here: Path) -> Path | None:
+    from .. import config
     from ..config import PATHS
     from .settings import db_path
     want = db_path()
     if not want:
+        return None
+    # A CINEMA_HOME elsewhere (the sample, a test's server) is never the live app, even though .env, read at import,
+    # brings CINEMA_DB_PATH back: 2026-12-24, the shutdown test's server opened the live database and ran the real queue.
+    try:
+        if Path(config.HOME).resolve() != Path(config.ROOT).resolve():
+            return None
+    except OSError:
         return None
     try:
         if here.parent.resolve() != Path(PATHS.state).resolve():

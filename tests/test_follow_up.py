@@ -8,6 +8,7 @@ from cinema import nextup
 from cinema.acquire import autopilot
 
 NOW = time.time()
+REAL = autopilot.follow_up        # conftest switches it off for every other test
 
 
 def item(i, d, lane="similar", mu=3.3):
@@ -18,6 +19,7 @@ def item(i, d, lane="similar", mu=3.3):
 def fake(monkeypatch):
     w = {"last": {"id": 1, "t": "Trespass", "rating": 4.5, "at": NOW - 3600},
          "items": [], "cat": {}, "rated": {7: {"id": 7, "r": 3.0, "d": "2020-01-01", "dir": ["Old"]}}, "jobs": []}
+    monkeypatch.setattr(autopilot, "follow_up", REAL)
     monkeypatch.setattr(nextup, "last_watch", lambda: w["last"])
     monkeypatch.setattr(nextup, "tell_get", lambda i: None)
     monkeypatch.setattr(nextup, "picks", lambda last, n=10: {"items": w["items"]})
@@ -79,3 +81,22 @@ def test_the_crowd_has_to_rate_it_well_too(fake):
     fake["cat"]["m30"] = {"vote_avg": 6.2, "vote_count": 900}      # well seen, middling: not "clearly highly capable"
     fake["cat"]["m31"] = {"vote_avg": 7.4, "vote_count": 600}
     assert autopilot.follow_up(st(), LIB, NOW)["id"] == 31
+
+
+def test_autopilot_steps_follow_up_by_rushing_the_match(fake, monkeypatch, tmp_path):
+    """step() submits the follow-up rushed, ahead of the shelf, and records it with its seed film."""
+    from tests.test_autopilot import _setup
+    _setup(monkeypatch, tmp_path, [])
+    fake["items"] = [item(12, "Quiet")]
+    monkeypatch.setattr(autopilot, "follow_up", lambda st, lib, now=None: {**item(12, "Quiet"), "seed": 1, "seed_t": "Trespass"})
+    got = []
+    monkeypatch.setattr(autopilot.jobs, "submit", lambda tid, *a, **k: got.append((tid, k.get("rush"))) or {"id": "j1"})
+    monkeypatch.setattr(autopilot, "_free_gb", lambda: 9000.0)
+    monkeypatch.setattr(autopilot, "_used_tb", lambda: 1.0)
+    monkeypatch.setattr(autopilot, "_coming_tb", lambda: 0.0)
+    monkeypatch.setattr(autopilot, "load", lambda: type("S", (), {"missing": lambda self: []})())
+    monkeypatch.setattr(autopilot.hold, "on", lambda: False)
+    autopilot.update_settings({"enabled": True, "shelf": 0, "min_free_gb": 100})
+    msg = autopilot.step()
+    assert msg.startswith("rushing Film 12") and got == [(12, True)]
+    assert autopilot.state()["history"][-1]["source"] == "follow" and autopilot.state()["history"][-1]["seed"] == 1

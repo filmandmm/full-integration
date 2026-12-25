@@ -121,3 +121,21 @@ def test_a_private_download_already_in_the_shared_lanes_doesnt_take_a_second_pla
     monkeypatch.setattr(jobs, "HOME_LANES", 2)
     monkeypatch.setattr(jobs, "_side_by_side", lambda: 2)
     assert [j["id"] for j in jobs_ if jobs._my_lane(j)] == ["h0", "t0", "h1"]     # h0 counts as one of the private ones
+
+
+def test_a_torbox_copy_that_broke_off_still_goes_ahead_of_private_downloads(monkeypatch):
+    """2026-12-25: a TorBox copy stepped aside once sat behind every private download all night, ten copies waiting."""
+    tb = [{"id": f"t{i}", "status": "downloading", "_stepped": 1} for i in range(3)]
+    home = [{"id": f"h{i}", "status": "downloading", "home_hash": f"x{i}"} for i in range(8)]
+    tb.append({"id": "t3", "status": "downloading", "_stepped": 2, "progress": 0.9})
+    tb.append({"id": "t4", "status": "downloading"})
+    monkeypatch.setattr(jobs, "_JOBS", {j["id"]: j for j in home + tb})
+    monkeypatch.setattr(jobs, "_LANES", [])
+    for j in home + tb:
+        jobs._enter_lane(j["id"])
+    assert jobs._LANES[:5] == ["t4", "t0", "t1", "t2", "t3"]       # every copy first; among them, unbroken ones lead
+    assert all(i.startswith("h") for i in jobs._LANES[5:])
+    monkeypatch.setattr(jobs, "_side_by_side", lambda: 4)
+    running = [j["id"] for j in home + tb if jobs._my_lane(j)]
+    assert {"t4", "t0", "t1", "t2"} <= set(running) and "t3" not in running
+    assert sum(i.startswith("h") for i in running) == min(8, jobs.HOME_LANES)

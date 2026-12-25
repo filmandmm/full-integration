@@ -2079,10 +2079,14 @@ def _side_by_side() -> int:
 
 
 def _lane_key(job_id: str, order: dict[str, int]) -> tuple:
-    """Priority inside _LANES: rushed first, non-stepped-aside before stepped-aside, fast TorBox CDN copies ahead of
-    qBittorrent downloads (to free TorBox slots immediately), then highest progress first so nearly-done films finish."""
+    """Priority inside _LANES: rushed first, fast TorBox CDN copies ahead of qBittorrent downloads (to free TorBox slots
+    immediately), then non-stepped-aside before stepped-aside, then highest progress first so nearly-done films finish.
+
+    TorBox before stepping aside: a copy whose connection broke once used to go behind every private download that never
+    had, and with ~30 slow private ones waiting it never got a lane back (2026-12-25: Police Story 3 waited from 22:59
+    to past 08:00 at 53%, ten copies waiting, the line at 11 MB/s). Private downloads have HOME_LANES of their own."""
     j = _JOBS.get(job_id) or {}
-    return (not j.get("rush"), int(j.get("_stepped") or 0), bool(j.get("home_hash")),
+    return (not j.get("rush"), bool(j.get("home_hash")), int(j.get("_stepped") or 0),
             -round(float(j.get("progress") or 0), 2), order.get(job_id, 0))
 
 

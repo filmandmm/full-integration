@@ -2128,7 +2128,7 @@ def _held() -> bool:
 
 
 def _wait_for_film(j: dict) -> None:
-    """Hold this copy while a big film plays in Plex, and for 15 minutes after. What's already copied is kept."""
+    """Hold this copy while a film is active in Plex, and for 5 minutes after it stops. What's already copied is kept."""
     told = ""
     while t := watching.holding():
         if _stopped(j):

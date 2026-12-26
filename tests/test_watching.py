@@ -24,19 +24,24 @@ def fresh(monkeypatch, tmp_path):
     monkeypatch.setattr(watching, "_S", {"t": 0.0, "title": "", "read": False, "thread": None})
 
 
-def test_anything_playing_holds_until_15_minutes_after_it_stops(monkeypatch, tmp_path):
+def test_anything_active_in_plex_holds_until_5_minutes_after_it_stops(monkeypatch, tmp_path):
     fresh(monkeypatch, tmp_path)
-    watching.check([film("paused")], now=1000)
+    watching.check([], now=1000)
     assert not watching.holding(1000)
     watching.check([film(size=3 * GB, kbps=5000)], now=1000)     # any size counts
     assert watching.holding(1000) == "Desperado"
-    watching.check([film("paused")], now=1300)              # paused counts as stopped
-    assert watching.holding(1899) and not watching.holding(1901)
-    watching.check([film("buffering")], now=1890)
-    assert watching.holding(2700)
+    watching.check([film("paused")], now=1200)              # paused is still active playback, not stopped
+    assert watching.holding(1499) == "Desperado"
+    watching.check([], now=1250)                            # fully stopped (no longer in active Plex sessions)
+    assert watching.holding(1499) == "Desperado"            # still within 5 min of last active poll (t=1200)
+    assert not watching.holding(1501)                       # released 5 min after last active session
+    watching.check([film("buffering")], now=1600)
+    assert watching.holding(1899) == "Desperado"
+    assert not watching.holding(1901)
     monkeypatch.setattr(watching, "_S", {"t": 0.0, "title": "", "read": False, "thread": None})
-    watching.check([], now=2000)                            # the app restarted mid-film
-    assert watching.holding(2000) == "Desperado"
+    watching.check([], now=1800)                            # the app restarted mid-cooldown
+    assert watching.holding(1800) == "Desperado"
+    assert not watching.holding(1901)
 
 
 def test_copy_stops_for_a_film_then_carries_on(q, monkeypatch, tmp_path):  # noqa: F811

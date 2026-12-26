@@ -1053,16 +1053,29 @@ def _limit(q: Qbit, s) -> None:
 
 def balance_download_limit(q: Qbit | None = None, s=None) -> int:
     """Dynamically share downlink bandwidth between TorBox copies and cinema-category qBittorrent downloads.
-    Sets per-torrent download limits ONLY on active cinema downloading torrents (0 = unlimited when TorBox is idle).
-    Returns the aggregate cap applied (0 = unlimited)."""
+    Stops incomplete cinema downloads immediately while Plex is playing or all downloads are paused (never touches
+    completed seeding torrents). Otherwise sets per-torrent download limits ONLY on active cinema downloading torrents
+    (0 = unlimited when TorBox is idle). Returns the aggregate cap applied (0 = unlimited)."""
     from . import load as pc
-    if not hasattr(q, "torrent_download_limit"):
+    if q is None:
         return 0
     s = s or load()
     with _LOCK:
         dl_hs = sorted(_S.get("downloading_hashes") or ())
     if not dl_hs:
         _S["dl_limit"] = None
+        return 0
+    if watching.holding() or hold.on():
+        for h in dl_hs:
+            try:
+                q.stop(h)
+            except Exception as e:
+                LOG.debug("balance_download_limit stop %s failed: %s", h[:8], e)
+        with _LOCK:
+            _S["downloading_hashes"] = set()
+        _S["dl_limit"] = None
+        return 0
+    if not hasattr(q, "torrent_download_limit"):
         return 0
     tb_busy = int(pc._S.get("tb_busy") or 0) > 0
     cap = pc.qbit_download_cap_bytes(torbox_active=tb_busy, home_active=True)

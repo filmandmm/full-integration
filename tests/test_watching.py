@@ -65,3 +65,33 @@ def test_copy_stops_for_a_film_then_carries_on(q, monkeypatch, tmp_path):  # noq
     on[0] = False
     t.join(5)
     assert calls == [1, 1] and j["status"] == "scanning"
+
+
+def test_balance_download_limit_stops_incomplete_qbit_downloads_while_plex_plays(monkeypatch):
+    from cinema.acquire import home
+    stopped = []
+
+    class FakeQbit:
+        def stop(self, h):
+            stopped.append(h)
+
+        def torrent_download_limit(self, hs, limit):
+            raise AssertionError("should stop downloads instead of setting download limits while Plex plays")
+
+    monkeypatch.setattr(watching, "holding", lambda now=None: "Two-Lane Blacktop")
+    monkeypatch.setitem(home._S, "downloading_hashes", {"aaa111", "bbb222"})
+    assert home.balance_download_limit(FakeQbit()) == 0
+    assert sorted(stopped) == ["aaa111", "bbb222"]
+    assert not home._S["downloading_hashes"]
+
+
+def test_4k_webdl_prefers_higher_bitrate_without_beating_bluray_remux():
+    from cinema.acquire import release
+    small = {"title": "Club.Kid.2026.2160p.AMZN.WEB-DL.DDP5.1.DV.H.265-GroupA.mkv", "size": int(14.3e9), "seeders": 50}
+    big = {"title": "Club.Kid.2026.2160p.AMZN.WEB-DL.DDP5.1.DV.H.265-Kitsune.mkv", "size": int(18.93e9), "seeders": 50}
+    remux = {"title": "Club.Kid.2026.2160p.UHD.BluRay.REMUX.DV.HEVC-FraMeSToR.mkv", "size": int(60e9), "seeders": 10}
+    s_small, _ = release.score(small)
+    s_big, why_big = release.score(big)
+    s_remux, _ = release.score(remux)
+    assert s_big > s_small + 5.0, (s_big, s_small, why_big)
+    assert s_remux > s_big

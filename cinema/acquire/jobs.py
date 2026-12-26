@@ -1718,6 +1718,8 @@ def _copy_home(j: dict, s) -> None:
         raise RuntimeError("its torrent isn't in qBittorrent any more; press retry")
     total = sum(f.get("size") or 0 for f in j["files"]) or 1
     if not home.complete(t):
+        if _held() and not home.stopped(t):
+            q.stop(h)
         _claim_room(j, s, float(t.get("amount_left") or total))
     _enter_lane(j["id"])
     best, since, told = -1.0, time.time(), None

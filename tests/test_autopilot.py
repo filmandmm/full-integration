@@ -109,3 +109,26 @@ def test_each_pick_steers_away_from_the_one_before_it(monkeypatch, tmp_path):
     pool = [f(11, 4.40, "DE", 1975, "Same"), f(12, 4.39, "DE", 1976, "Same"), f(13, 4.30, "DE", 1995, "Other", ("Comedy",))]
     _setup(monkeypatch, tmp_path, pool)
     assert [p["id"] for p in autopilot.plan(2)] == [11, 13]
+
+
+def test_autopilot_skips_sequels_with_unseen_prequels(monkeypatch, tmp_path):
+    from cinema import nextup
+    fake_cat = {
+        "m100": {"title": "The Accountant", "year": 2016, "media": "movie", "collection": "The Accountant Collection"},
+        "m101": {"title": "The Accountant²", "year": 2025, "media": "movie", "collection": "The Accountant Collection"},
+        "m200": {"title": "Original Film", "year": 1990, "media": "movie"},
+        "m201": {"title": "Original Film 2", "year": 1995, "media": "movie"},
+        "m300": {"title": "Standalone", "year": 2020, "media": "movie"},
+    }
+    pool = [
+        {**f(101, 4.5, "US", 2025, "Dir A"), "t": "The Accountant²"},
+        {**f(201, 4.4, "US", 1995, "Dir B"), "t": "Original Film 2"},
+        {**f(300, 4.2, "FR", 2020, "Dir C"), "t": "Standalone"},
+    ]
+    _setup(monkeypatch, tmp_path, pool)
+    monkeypatch.setattr(nextup, "_cat", lambda: fake_cat)
+    monkeypatch.setattr(nextup, "seen_strict", lambda: set())
+    assert [p["id"] for p in autopilot.plan(3)] == [300]
+    # Once the first film is seen, the sequel becomes eligible
+    monkeypatch.setattr(nextup, "seen_strict", lambda: {100, 200})
+    assert set(p["id"] for p in autopilot.plan(3)) == {101, 201, 300}

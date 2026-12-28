@@ -390,7 +390,8 @@ def _build(force: bool = False) -> dict:
                                "y": str((cat.get(f"m{ids[cand[j]]}") or {}).get("year") or "")[:4],
                                "p": (cat.get(f"m{ids[cand[j]]}") or {}).get("poster"),
                                "b": (cat.get(f"m{ids[cand[j]]}") or {}).get("backdrop"),
-                               "mu": round(float(mu[cand[j]] + adj[cand[j]]), 2), "lo": float(lo[cand[j]]),
+                               "mu": round(float(mu[cand[j]]), 2), "lo": float(lo[cand[j]]),
+                               "preference": float(adj[cand[j]]), "preferenceReasons": T["adj"].get(ids[cand[j]], [0, []])[1],
                                "hi": float(hi[cand[j]]), "dir": [], "c": nextup._lit((cat.get(f"m{ids[cand[j]]}") or {}).get("countries"), [])[:1],
                                "short": f"in your Plex · like {rated[topids[nn[j]]].get('t')} ({rated[topids[nn[j]]].get('r'):g}★)",
                                "risk": ""} for j in own_js[:NREC]]
@@ -414,7 +415,8 @@ def _build(force: bool = False) -> dict:
                         dirs[d[0]] += 1
                     recs.append({"id": t, "t": c.get("title"), "y": str(c.get("year") or "")[:4], "p": c.get("poster"),
                                  "b": c.get("backdrop"), "dir": d, "c": nextup._lit(c.get("countries"), [])[:1],
-                                 "mu": round(float(mu[i] + adj[i]), 2), "lo": float(lo[i]), "hi": float(hi[i]),
+                                 "mu": round(float(mu[i]), 2), "lo": float(lo[i]), "hi": float(hi[i]),
+                                 "preference": float(adj[i]), "preferenceReasons": T["adj"].get(t, [0, []])[1],
                                  "short": f"like {fav.get('t')} ({fav.get('r'):g}★)" + (" · " + ", ".join(_label(k) for k, _ in shared) if shared else ""),
                                  "risk": ("watch out: " + _label(risk[0][0])) if risk else ""})
                     recs[-1]["_v"] = int(c.get("vote_count") or 0)

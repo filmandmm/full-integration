@@ -533,7 +533,7 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .fcard:hover .fc-img img { transform: scale(1.06); }
 .fc-tc { position: absolute; inset: auto 8px 8px; font: 800 18px/1 var(--display); text-transform: uppercase; color: #fff; text-shadow: 0 2px 8px rgba(0,0,0,.6); }
 .fc-img img + .fc-tc { display: none; }
-.fc-pred { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.62); backdrop-filter: blur(6px); color: var(--gold); font: 700 13px var(--mono); padding: 3px 7px; border-radius: 8px; }
+.fc-pred { position: absolute; top: 8px; right: 8px; white-space: nowrap; background: rgba(0,0,0,.8); backdrop-filter: blur(6px); color: var(--gold); font: 700 13px var(--mono); padding: 3px 7px; border-radius: 8px; }
 .fc-pred small { font-size: 10px; }
 .fc-body { display: flex; flex-direction: column; gap: 3px; padding: 9px 10px 11px; border-top: 3px solid var(--c1); min-height: 112px; }
 .fc-body b { font-size: 14px; line-height: 1.2; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }

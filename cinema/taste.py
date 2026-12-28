@@ -238,6 +238,12 @@ def features(tmdb_id: int) -> set[str]:
 
 
 def _matches(rule_key: str, feats: set[str]) -> bool:
+    if rule_key == "concept:intensity.spectacle_action":
+        # Keep the training vocabulary intact. Only concrete action tags count for a request.
+        from .lexicon import evidence
+        tags = [x[3:] for x in feats if x.startswith("kw:")]
+        return any(k.lower() not in {"sequel", "franchise", "blockbuster", "based on comic"}
+                   for k in evidence(tags, "intensity", "spectacle_action"))
     if rule_key.startswith("runtime:"):
         rt = next((int(x[4:]) for x in feats if x.startswith("_rt:")), None)
         if rt is None:
@@ -250,21 +256,28 @@ def _matches(rule_key: str, feats: set[str]) -> bool:
 
 
 def adjust(tmdb_id: int, d: dict | None = None) -> tuple[float | None, list[str]]:
-    """Stars to add to a film's prediction and the rules behind it; None means blocked or reported as bad."""
+    """Ordering preference and reasons. None means blocked or reported as bad."""
     d = d or load()
     if any(b.get("id") == tmdb_id for b in d["bad"]):
         return None, ["you said this was a bad suggestion"]
     if not d["rules"]:
         return 0.0, []
     feats = features(tmdb_id)
-    delta, why = 0.0, []
-    for r in d["rules"]:
-        if not _matches(r["key"], feats):
-            continue
+    matches = [r for r in d["rules"] if _matches(r["key"], feats)]
+    for r in matches:
         if r["w"] <= -3:
             return None, [f"you never want {r['label']}"]
-        delta += STEP * r["w"]
-        why.append(f"{'+' if r['w'] > 0 else '−'}{abs(STEP * r['w']):.1f}★ your rule: {'more' if r['w'] > 0 else 'less'} {r['label']}")
+
+    # The layered tag requires Mystery or Thriller. Pair it with the strongest overlapping
+    # request in the same direction. Preserve independent genre choices and opposing requests.
+    layered = next((r for r in matches if r["key"] == "combo:layered-mystery"), None)
+    if layered:
+        genre = max((r for r in matches if r["key"] in {"genre:Mystery", "genre:Thriller"}
+                     and r["w"] * layered["w"] > 0), key=lambda r: abs(r["w"]), default=None)
+        if genre:
+            matches.remove(genre if abs(layered["w"]) >= abs(genre["w"]) else layered)
+    delta = STEP * sum(r["w"] for r in matches)
+    why = [f"You asked for {'more' if r['w'] > 0 else 'less'} {r['label']}." for r in matches]
     return max(-CAP, min(CAP, delta)), why
 
 

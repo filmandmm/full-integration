@@ -79,8 +79,11 @@
   }
   function pred(it) {
     const a = S.adj.get(it.id); const p = a ? { mu: a.mu, lo: a.lo, hi: a.hi, upd: a.delta } : { mu: it.mu, lo: it.lo, hi: it.hi };
-    const t = S.tadj.get(it.id);   // your Profile rules
-    if (t && p.mu != null) { const c = (v) => Math.min(5, Math.max(0.5, v + t[0])); p.mu = c(p.mu); p.lo = p.lo != null ? c(p.lo) : p.lo; p.hi = p.hi != null ? c(p.hi) : p.hi; p.rule = t[0]; p.rules = t[1]; }
+    const t = S.tadj.get(it.id);
+    // A genre response can cover films outside the device pool. Use one preference total.
+    const preference = it.preference ?? t?.[0] ?? 0;
+    p.order = p.mu == null ? null : p.mu + preference;
+    p.rules = it.preferenceReasons ?? t?.[1];
     return p;
   }
   function addEvent(e) { e.ts = new Date().toISOString(); S.events.push(e); store.set("cinema.events.v1", S.events); deviceUpdate(); pushEvents().then(() => { if (e.type === "rate" || e.type === "seen") { S.nx = null; window.CinemaBlindspots?.invalidate?.(); } }); saveCloud(e); render(); }
@@ -470,10 +473,11 @@
   }
   function fcard(it, i, why) {
     const p = pred(it); const c = (it.sw || []).map(hex).filter(Boolean);
+    const label = "Predicted rating: what the app expects you to give this film.";
     const src = it.p ? (S.b?.posters?.[it.p] || (window.__BUNDLE__ ? "" : IMG + "w342" + it.p)) : "";
     return `<button class="fcard" data-film="${it.id}" style="--i:${i};--c1:${c[0] || "var(--amb)"};--c2:${c[1] || c[0] || "var(--amb2)"};--h:${hue(it.id)}">
       <span class="fc-img">${src ? `<img loading="lazy" decoding="async" alt="" src="${h(src)}" onerror="this.remove()">` : ""}<span class="fc-tc">${h(it.t)}</span></span>
-      <span class="fc-pred">${fmt(p.mu, 1)}<small>★</small></span>
+      ${Number.isFinite(p.mu) && myRating(it.id) == null ? `<span class="fc-pred" title="${label}" aria-label="${label}">Predicted: ${fmt(p.mu, 1)}<small>★</small></span>` : ""}
       <span class="fc-body"><b>${h(it.t)}</b><span class="fc-sub">${h([it.y, it.dir?.[0]].filter(Boolean).join(" · "))}</span>
         <span class="fc-why">${h(why ?? it.short ?? it.why?.[0] ?? "")}</span>${plexBtn(it.id, it.t, it.y)}</span></button>`;
   }
@@ -603,7 +607,7 @@
     const out = (list || []).map((x) => POOL.get(x.id) ? { ...POOL.get(x.id), ...x } : x)
       .filter((it) => it && !ex.has(it.id) && !laneUsed.has(it.id) && !seen.has(it.id) && seen.add(it.id) && (!filt || filt(it)))
       .map((it) => { const sh = shownMap[it.id]; const days = sh ? sh.filter((d) => d !== DAY).length : 0;
-        return { it, k: pred(it).mu - generic(it) - 0.12 * Math.min(days, 6) - (S.plex.lib?.has(it.id) ? 0.25 : 0) + 0.25 * jit(it.id) }; })
+        return { it, k: pred(it).order - generic(it) - 0.12 * Math.min(days, 6) - (S.plex.lib?.has(it.id) ? 0.25 : 0) + 0.25 * jit(it.id) }; })
       .sort((a, b) => b.k - a.k).slice(0, n).map((x) => x.it);
     out.forEach((it) => laneUsed.add(it.id));
     return out;
@@ -615,7 +619,7 @@
   }
   function whyOf(it) {
     const p = pred(it);
-    if (p.rules?.length) return p.rules[0].replace(/^[+−]\d\.\d★ your rule: /, "your rule: ");
+    if (p.rules?.length) return p.rules[0];
     if (it.reasons?.length) return it.reasons[0];
     const l = it.like?.[0]; if (l) return `close to ${l.t}${l.r ? ` (you: ${fmt(l.r, 1)}★)` : ""}`;
     const f = plainList(it.explain?.for, it)[0]; return f ? f[0] : "";
@@ -1336,7 +1340,8 @@
       <div class="film-head">${poster({ id, t, p: base.p }, 96, "w342")}<div class="stack" style="gap:6px"><span class="eyebrow">${h(y)}${f?.rt ? " · " + f.rt + " min" : ""}${f?.c?.length ? " · " + h(f.c.join(", ")) : ""}</span><h2>${h(t)}</h2>${crew.director?.length ? `<span class="small">Directed by ${h(crew.director.join(", "))}</span>` : ""}</div></div>
       ${plexPanel(id, t, y)}
       ${seen ? `<div class="panel"><div class="bigpred"><b>${fmt(mine, 1)}★</b><span class="muted">your rating${r?.nv > 1 ? ` · seen ${r.nv} times` : ""}${r?.d ? " · first logged " + h(r.d) : ""}</span></div>${recent ? `<p class="small muted" style="margin:6px 0 0">Forecast before you watched: ${fmt(recent.pred, 1)}★.</p>` : r?.oof ? `<p class="small muted" style="margin:6px 0 0">Model estimate without seeing your rating: ${fmt(r.oof, 1)}★.</p>` : ""}</div>` : ""}
-      ${p && !seen ? `<div class="panel stack"><span class="eyebrow">Predicted for you</span><div class="bigpred"><b>${fmt(p.mu, 1)}★</b><span class="mono">80% range ${fmt(p.lo, 1)}–${fmt(p.hi, 1)}</span></div>${strip(p.lo, p.hi, p.mu)}${p.upd ? `<span class="updated">Adjusted ${sgn(p.upd, 2)}★ on this phone</span>` : ""}</div>` : ""}
+      ${Number.isFinite(p?.mu) && !seen ? `<div class="panel stack"><span class="eyebrow">Predicted rating · what the app expects you to give this film</span><div class="bigpred"><b>${fmt(p.mu, 1)}★</b><span class="mono">80% range ${fmt(p.lo, 1)}–${fmt(p.hi, 1)}</span></div>${strip(p.lo, p.hi, p.mu)}${p.upd ? `<span class="updated">Adjusted ${sgn(p.upd, 2)}★ on this phone</span>` : ""}
+        ${(p.rules || []).filter(r => !reasons.includes(r)).map(r => `<span class="small muted">${h(r)}</span>`).join("")}</div>` : ""}
       ${reasons.length ? `<div class="panel"><span class="eyebrow">Why it's here</span><ul class="why-list">${reasons.map((x) => `<li>${h(x)}</li>`).join("")}</ul></div>` : ""}
       ${ex && (ex.for.length || ex.against.length) ? `<div class="panel stack"><span class="eyebrow">What the model weighs</span><div class="reasons">${ex.for.map((x) => `<div class="reason"><span class="v p">${sgn(x.v)}</span><span>${h(x.label)}</span>${tier(x.tier)}</div>`).join("")}${ex.against.map((x) => `<div class="reason"><span class="v n">${sgn(x.v)}</span><span>${h(x.label)}</span>${tier(x.tier)}</div>`).join("")}</div></div>` : ""}
       ${it?.notes?.length ? `<div class="panel stack"><span class="eyebrow">Before you press play</span>${it.notes.map((n) => `<p class="note-era">${h(n)}</p>`).join("")}</div>` : ""}

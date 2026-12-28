@@ -510,7 +510,9 @@ def _pages() -> list[dict]:
                 had.add(r["id"])
                 _KIND[r["id"]] = g["g"]
                 c = nextup._cat().get(f"m{r['id']}") or {}
-                out.append({**r, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
+                # Keep the historical selection score private to Autopilot. "ready" prevents a second adjustment.
+                score = round(r["mu"] + r.get("preference", 0.0), 2)
+                out.append({**r, "mu": score, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
                             "c": nextup._lit(c.get("countries"), []), "wl": r["id"] in saved,
                             "page": 1 - n / max(1, len(g["recs"])), "ready": True})
         return out

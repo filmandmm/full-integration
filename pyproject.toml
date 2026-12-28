@@ -22,4 +22,4 @@ desktop = ["pywebview>=5"]
 cinema = "cinema.cli:main"
 
 [tool.setuptools]
-packages = ["cinema", "cinema.plugins", "cinema.acquire", "cinema.blindspots"]
+packages = ["cinema", "cinema.plugins", "cinema.acquire", "cinema.blindspots", "cinema.craft"]

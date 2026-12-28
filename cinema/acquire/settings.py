@@ -34,6 +34,11 @@ def db_path() -> str:
     return os.path.expandvars(_s("CINEMA_DB_PATH"))
 
 
+def craft_db_path() -> str:
+    """CINEMA_CRAFT_DB_PATH: the same for Craft Studio's database (cinema/craft/db.py)."""
+    return os.path.expandvars(_s("CINEMA_CRAFT_DB_PATH"))
+
+
 @dataclass
 class AcquireSettings:
     # --- TorBox (required) ---

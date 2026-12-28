@@ -29,6 +29,13 @@ def ffprobe_path() -> str | None:
     return shutil.which("ffprobe")
 
 
+def ffmpeg_path() -> str | None:
+    p = (os.environ.get("FFMPEG_PATH") or "").strip()
+    if p and Path(p).is_file():
+        return p
+    return shutil.which("ffmpeg")
+
+
 def probe(path: str | Path, timeout: float = 90) -> dict | None:
     """ffprobe's JSON for the file (streams and format), or None when ffprobe is missing or can't read it."""
     exe = ffprobe_path()
@@ -94,6 +101,66 @@ def parse(data: dict | None) -> dict | None:
 def inspect(path: str | Path) -> dict | None:
     """parse(probe(path)): None when ffprobe isn't installed or the file can't be read."""
     return parse(probe(path))
+
+
+TEXT_SUBS = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+
+
+def _num(v) -> float | None:
+    try:
+        return float(v) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rate(v) -> float | None:
+    a, _, b = str(v or "").partition("/")
+    n, d = _num(a), _num(b or 1)
+    return round(n / d, 3) if n and d else None
+
+
+def _bitrate(s: dict) -> float | None:
+    """A stream's bits per second: its own field, or the statistics mkvmerge writes as tags."""
+    t = s.get("tags") or {}
+    return _num(s.get("bit_rate")) or next((_num(t[k]) for k in t if k.upper().split("-")[0] == "BPS"), None)
+
+
+def details(data: dict | None) -> dict | None:
+    """parse(), plus what Craft Studio grades: picture size and bitrate, every audio track, every subtitle track."""
+    base = parse(data)
+    if base is None:
+        return None
+    streams, fmt = data.get("streams") or [], data.get("format") or {}
+    v = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), {})
+    audio = [{"codec": s.get("codec_name"), "profile": s.get("profile"), "channels": s.get("channels"), "lang": _lang(s),
+              "bps": _bitrate(s), "commentary": "comment" in str((s.get("tags") or {}).get("title") or "").lower()
+              or bool((s.get("disposition") or {}).get("comment"))} for s in streams if s.get("codec_type") == "audio"]
+    subs = [{"index": s.get("index"), "lang": _lang(s), "codec": s.get("codec_name"), "text": s.get("codec_name") in TEXT_SUBS,
+             "forced": bool((s.get("disposition") or {}).get("forced"))} for s in streams if s.get("codec_type") == "subtitle"]
+    total, vbps, exact = _num(fmt.get("bit_rate")), _bitrate(v), True
+    if not vbps and total:                     # no per-stream figure: the whole file less its known audio
+        vbps, exact = max(0.0, total - sum(a["bps"] or 0 for a in audio)) or None, False
+    return {**base, "width": v.get("width"), "fps": _rate(v.get("avg_frame_rate")) or _rate(v.get("r_frame_rate")),
+            "video_bps": vbps, "video_bps_exact": exact, "total_bps": total, "audio": audio, "subs": subs,
+            "pix_fmt": v.get("pix_fmt")}
+
+
+def hdr10plus(path: str | Path, timeout: float = 60) -> bool | None:
+    """Does the first frame carry HDR10+ metadata? None when it can't be told."""
+    exe = ffprobe_path()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-v", "error", "-print_format", "json", "-select_streams", "v:0", "-read_intervals", "%+#1",
+                            "-show_frames", str(path)], capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        frames = json.loads(r.stdout.decode("utf-8", "replace") or "{}").get("frames") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not frames:
+        return None
+    return any("2094-40" in str(sd.get("side_data_type")) or "hdr10+" in str(sd.get("side_data_type")).lower()
+               for f in frames for sd in f.get("side_data_list") or [])
 
 
 def runtime_ok(info: dict | None, runtime_min: float | None, tolerance: float = TOLERANCE) -> tuple[bool, str]:

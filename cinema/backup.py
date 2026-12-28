@@ -75,6 +75,10 @@ def _active_db() -> Path | None:
 def _files() -> list[Path]:
     out = [p for p in sorted(PATHS.state.iterdir()) if p.is_file()] if PATHS.state.is_dir() else []
     out += [p for p in sorted(PATHS.export.rglob("*")) if p.is_file()] if PATHS.export.is_dir() else []
+    from .craft import db as craft_db
+    moved = craft_db.path()                       # Craft Studio's records, when CINEMA_CRAFT_DB_PATH keeps them elsewhere
+    if moved.parent != PATHS.state and moved.is_file():
+        out = [p for p in out if p.name != craft_db.DB_NAME] + [moved]
     skip = (".lock", ".part", ".tmp", "-wal", "-shm", "-journal")
     return [p for p in out if not p.name.endswith(skip) and p.stat().st_size <= MAX_FILE]
 
@@ -104,9 +108,9 @@ def run(d: Path | None = None, now: float | None = None) -> Path:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
             wrote_live_db = False
             for p in files:
-                arc = p.relative_to(HOME).as_posix()
+                arc = (p if p.is_relative_to(HOME) else PATHS.state / "craft_lab.sqlite").relative_to(HOME).as_posix()
                 src = p
-                if p.suffix == ".db":
+                if p.suffix in (".db", ".sqlite", ".sqlite3"):
                     if live_db and p.name == "cinema.db":
                         src = Path(tmp) / "cinema.db"
                         _copy_db(live_db, src)    # always archive the LIVE DB, even when CINEMA_DB_PATH moved it

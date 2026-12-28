@@ -95,3 +95,16 @@ def test_4k_webdl_prefers_higher_bitrate_without_beating_bluray_remux():
     s_remux, _ = release.score(remux)
     assert s_big > s_small + 5.0, (s_big, s_small, why_big)
     assert s_remux > s_big
+
+
+def test_rushed_job_bypasses_plex_playback_hold_and_1tb_reserve(monkeypatch, tmp_path):
+    monkeypatch.setattr(watching, "holding", lambda now=None: "Outland")
+    assert jobs._held({"rush": False}) is True
+    assert jobs._held({"rush": True}) is False
+    # Drive has 500 GB free (below 1,000 GB reserve): normal job sees 0 room, rushed job bypasses 1 TB reserve
+    fake_du = type("DU", (), {"free": 500 * GB})()
+    monkeypatch.setattr(jobs.shutil, "disk_usage", lambda _p: fake_du)
+    monkeypatch.setattr(jobs.storage, "effective_reserve_gb", lambda _s: 1000.0)
+    S = type("S", (), {"movies_dir": str(tmp_path)})()
+    assert jobs._room(S, rush=False) == 0.0
+    assert jobs._room(S, rush=True) == 490 * GB

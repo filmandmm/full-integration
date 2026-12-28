@@ -606,12 +606,13 @@ def _cap(j: dict) -> float | None:
 
 
 # ------------------------------------------------------------------ room on the drive
-def _room(s) -> float:
+def _room(s, rush: bool = False) -> float:
     """Bytes that can still be written before the drive reaches the authoritative free-space floor
-    (max of MIN_FREE_GB and Autopilot's saved min_free_gb, e.g. 1,000 GB). A drive that can't be read
-    (unplugged) has no room: copies wait for it instead of assuming endless space."""
+    (max of MIN_FREE_GB and Autopilot's saved min_free_gb, e.g. 1,000 GB). Rushed films bypass the
+    1 TB reserve (keeping only a 10 GB OS safety buffer). A drive that can't be read (unplugged)
+    has no room: copies wait for it instead of assuming endless space."""
     try:
-        reserve_gb = storage.effective_reserve_gb(s)
+        reserve_gb = 10.0 if rush else storage.effective_reserve_gb(s)
         return max(0.0, shutil.disk_usage(Path(s.movies_dir).anchor or s.movies_dir).free - reserve_gb * 1e9)
     except OSError:
         return 0.0
@@ -645,9 +646,10 @@ def _claim_room(j: dict, s, need: float) -> None:
         while True:
             if _stopped(j):
                 raise InterruptedError
-            spoken = sum(v for k, v in _SPACE.items() if k != j["id"] and
-                         (k in _COPYING or (not j.get("rush") and (_JOBS.get(k) or {}).get("rush"))))
-            room = _room(s)
+            is_rush = bool(j.get("rush"))
+            spoken = 0 if is_rush else sum(v for k, v in _SPACE.items() if k != j["id"] and
+                         (k in _COPYING or (_JOBS.get(k) or {}).get("rush")))
+            room = _room(s, rush=is_rush)
             if need <= room - spoken - _promised(j):
                 _COPYING.add(j["id"])
                 return
@@ -1718,7 +1720,7 @@ def _copy_home(j: dict, s) -> None:
         raise RuntimeError("its torrent isn't in qBittorrent any more; press retry")
     total = sum(f.get("size") or 0 for f in j["files"]) or 1
     if not home.complete(t):
-        if _held() and not home.stopped(t):
+        if _held(j) and not home.stopped(t):
             q.stop(h)
         _claim_room(j, s, float(t.get("amount_left") or total))
     _enter_lane(j["id"])
@@ -1733,7 +1735,7 @@ def _copy_home(j: dict, s) -> None:
                 if float(t.get("progress") or 0) < home.EARLY and j["id"] in _STOP:
                     q.delete(h, files=True)            # its own partial file; too little of it to owe anything
                 raise InterruptedError
-            go = not _held() and _my_lane(j)
+            go = not _held(j) and _my_lane(j)
             p = float(t.get("progress") or 0)
             done_b = int(t["completed"]) if t.get("completed") is not None else int(p * total)
             if go:
@@ -1763,9 +1765,9 @@ def _copy_home(j: dict, s) -> None:
             if p >= best + 0.005:
                 best, since = p, time.time()
                 _clear_cooldown(j["id"])
-            ahead = "" if go or _held() else _rush_ahead(j)
+            ahead = "" if go or _held(j) else _rush_ahead(j)
             why = ("downloading to your PC" if go else hold.MSG if hold.on() else
-                   "on hold while a film plays in Plex" if _held() else
+                   "on hold while a film plays in Plex" if _held(j) else
                    f"waiting while {ahead} (rushed) downloads first" if ahead else "waiting its turn to download to your PC")
             if go and time.time() - since > SLOW_FOR:
                 _step_aside(j)
@@ -2124,13 +2126,15 @@ def _wait_for_resume(j: dict) -> None:
         SHUTDOWN.wait(1)
 
 
-def _held() -> bool:
-    """Nothing may copy to the PC right now: you paused everything, or a film is playing in Plex."""
-    return hold.on() or bool(watching.holding())
+def _held(j: dict | None = None) -> bool:
+    """Nothing may copy to the PC right now: you paused everything, or a film is playing in Plex (rushed films bypass Plex hold)."""
+    return hold.on() or (not (j and j.get("rush")) and bool(watching.holding()))
 
 
 def _wait_for_film(j: dict) -> None:
-    """Hold this copy while a film is active in Plex, and for 5 minutes after it stops. What's already copied is kept."""
+    """Hold this copy while a film is active in Plex, and for 5 minutes after it stops. Rushed films bypass this hold."""
+    if j.get("rush"):
+        return
     told = ""
     while t := watching.holding():
         if _stopped(j):
@@ -2322,7 +2326,7 @@ def _copy_files(j: dict, s, tb) -> None:
                 _wait_for_resume(j)
                 _wait_for_film(j)
                 _wait_lane(j)
-                if _held():                            # it started again while this one waited for its lane
+                if _held(j):                            # it started again while this one waited for its lane
                     continue
                 _upd(j, msg="copying to your PC", total_bytes=total)
                 with prog_lock:
@@ -2334,14 +2338,14 @@ def _copy_files(j: dict, s, tb) -> None:
                 try:
                     with pc.copying("torbox"):
                         fetch(lambda f=f: tb.link(j["torbox_id"], f["id"]), dest, progress=prog,
-                              should_stop=lambda: _stopped(j, tok) or _held() or not _my_lane(j) or stuck(),
+                              should_stop=lambda: _stopped(j, tok) or _held(j) or not _my_lane(j) or stuck(),
                               connections=conns)
                     _clear_cooldown(j["id"])
                     break
                 except InterruptedError:
                     if _stopped(j):
                         raise                      # you paused or stopped it; otherwise a film started or the PC is busy: wait, then carry on
-                    if not _held() and stuck():
+                    if not _held(j) and stuck():
                         _step_aside(j)
                 except HTTPError as e:             # the connection broke: let the next film go, then pick up where this one was
                     tries = 1 if mark[2] - mark[1] > 5e7 else tries + 1

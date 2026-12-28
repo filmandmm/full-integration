@@ -83,7 +83,7 @@
     if (t && p.mu != null) { const c = (v) => Math.min(5, Math.max(0.5, v + t[0])); p.mu = c(p.mu); p.lo = p.lo != null ? c(p.lo) : p.lo; p.hi = p.hi != null ? c(p.hi) : p.hi; p.rule = t[0]; p.rules = t[1]; }
     return p;
   }
-  function addEvent(e) { e.ts = new Date().toISOString(); S.events.push(e); store.set("cinema.events.v1", S.events); deviceUpdate(); pushEvents().then(() => { if (e.type === "rate" || e.type === "seen") { S.nx = null; } }); saveCloud(e); render(); }
+  function addEvent(e) { e.ts = new Date().toISOString(); S.events.push(e); store.set("cinema.events.v1", S.events); deviceUpdate(); pushEvents().then(() => { if (e.type === "rate" || e.type === "seen") { S.nx = null; window.CinemaBlindspots?.invalidate?.(); } }); saveCloud(e); render(); }
   async function pushEvents() {
     if (!S.server) return; const unsent = S.events.filter((e) => !e.sent); if (!unsent.length) return;
     try { const r = await fetch("api/feedback", { method: "POST", headers: { "Content-Type": "application/json", ...tokenHeader() }, body: JSON.stringify({ events: unsent }) });
@@ -96,7 +96,7 @@
   }
   // a page left open keeps its old code after the app is updated: notice the new files and reload, on the same tab
   const webVersion = async () => {
-    const v = await Promise.all(["app.js", "styles.css"].map(async (u) => { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return r.ok ? r.headers.get("Last-Modified") : null; }));
+    const v = await Promise.all(["app.js", "blindspots.js", "styles.css"].map(async (u) => { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return r.ok ? r.headers.get("Last-Modified") : null; }));
     return v.every(Boolean) ? v.join("|") : null;
   };
   let webSeen = null, webTimer = null;
@@ -1310,6 +1310,9 @@
       <div class="section"><h2>Data &amp; AI</h2><div class="plain scroll-x"><table><tbody>${(b.meta.features || []).map((c) => `<tr><td><b>${h(c.name)}</b><br><span class="small muted">${h(c.description)}</span></td><td><span class="status ${c.active ? "robust" : "weak"}">${c.active ? "active · free" : c.cost === "free" ? "optional" : "off · would cost"}</span></td></tr>`).join("")}</tbody></table></div>
       <p class="small muted">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></div>`;
   };
+  V.blindspots = () => window.CinemaBlindspots
+    ? window.CinemaBlindspots.render({ h, plexBtn, tokenHeader, toast, rerender: render })
+    : `<div class="panel"><h2>Blindspots</h2><p class="muted">Blindspots module failed to load.</p></div>`;
 
   // ---------------------------------------------------------------- film sheet (log anything)
   function findAny(id) {
@@ -1391,7 +1394,8 @@
     const m = $("main"), y = window.scrollY;
     if (["favorites", "taste", "directors"].includes(S.tab)) S.tab = "forme";   // folded into For Me
     if (!V[S.tab]) S.tab = "next";
-    if (!S.b) S.tab = "health";       // recommendations not built yet: Plex health still works
+    if (!S.b && S.tab !== "blindspots") S.tab = "health";       // recommendations not built yet: Plex health & Blindspots still work
+    document.body.classList.toggle("bs-wide", S.tab === "blindspots");
     m.innerHTML = V[S.tab]();
     const tabsHtml = TABS.map(([k, l, ic]) => `<button data-tab="${k}" aria-current="${S.tab === k ? "page" : "false"}"><svg viewBox="0 0 24 24" aria-hidden="true">${ic}</svg>${l}</button>`).join("");
     if ($(".tabs").innerHTML !== tabsHtml) $(".tabs").innerHTML = tabsHtml;

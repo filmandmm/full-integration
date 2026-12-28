@@ -628,3 +628,147 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 .slot-pill[data-cls="duplicate"] { border-color: var(--bad); color: var(--bad); }
 .audit-box { margin: 10px 0; }
 .audit-actions { margin-top: 8px; gap: 8px; flex-wrap: wrap; }
+
+/* ---------- Film Savant & Blindspots (scoped .bs-*) */
+body.bs-wide main { max-width: 1360px; }
+.bs-view { display: flex; flex-direction: column; gap: 22px; }
+.bs-telemetry { display: flex; flex-direction: column; gap: 16px; border-left: 3px solid var(--accent); }
+.bs-tele-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; flex-wrap: wrap; }
+.bs-overall-badge {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
+  padding: 12px 16px; border-radius: var(--r); background: var(--panel-2); border: 1px solid var(--line);
+}
+.bs-overall-num { font-size: 38px; font-weight: 700; line-height: 1; color: var(--accent); }
+.bs-health-pill { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.bs-tele-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.bs-tele-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+.bs-tele-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.bs-tele-label { font-weight: 600; font-size: 14px; }
+.bs-tele-pct { font-size: 18px; font-weight: 600; color: var(--accent); }
+.bs-bar { height: 7px; border-radius: 999px; background: color-mix(in srgb, var(--line) 75%, transparent); overflow: hidden; }
+.bs-bar i { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width .4s ease; }
+
+.bs-controls { display: flex; flex-direction: column; gap: 12px; }
+.bs-ctrl-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bs-search {
+  flex: 1 1 260px; min-width: 200px; padding: 8px 12px; border-radius: var(--r);
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--fg);
+}
+.bs-secnav { flex-wrap: wrap; }
+.bs-selects { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.bs-selects select {
+  padding: 7px 10px; border-radius: var(--r); border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--fg); font-size: 13px; max-width: 210px;
+}
+
+.bs-section { display: flex; flex-direction: column; gap: 14px; }
+.bs-sec-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.bs-film-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
+.bs-person-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
+@media (max-width: 480px) {
+  .bs-film-grid, .bs-person-grid { grid-template-columns: 1fr; }
+}
+
+.bs-film-card, .bs-person-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.bs-film-top { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 14px; align-items: start; }
+.bs-poster-btn { padding: 0; border: 0; background: none; display: block; border-radius: 8px; overflow: hidden; }
+.bs-poster { width: 84px; height: 126px; object-fit: cover; display: block; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); }
+.bs-poster-fb {
+  display: grid; place-items: center; font: 700 22px var(--display); color: var(--muted);
+  letter-spacing: .04em; background: var(--panel-2);
+}
+.bs-film-meta { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.bs-rank-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bs-rank { font-size: 13px; font-weight: 700; color: var(--accent); }
+.bs-gap-chip { border-color: var(--accent); color: var(--accent); }
+.bs-title { font-size: 17px; line-height: 1.25; margin: 0; }
+.bs-link-h {
+  padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left;
+  text-decoration: none;
+}
+.bs-link-h:hover { color: var(--accent); }
+.bs-blurb { margin: 2px 0 0; font-size: 14px; line-height: 1.48; color: color-mix(in srgb, var(--fg) 88%, var(--muted)); }
+.bs-card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+
+.bs-person-head { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; align-items: center; }
+.bs-portrait {
+  width: 64px; height: 64px; border-radius: 50%; object-fit: cover; object-position: center 20%;
+  background: var(--panel-2); border: 1px solid var(--line); display: block;
+}
+.bs-avatar {
+  display: grid; place-items: center; font: 700 20px var(--display); color: var(--accent);
+  background: var(--panel-2); letter-spacing: .04em;
+}
+.bs-person-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.bs-person-info h3 { font-size: 18px; line-height: 1.2; }
+
+.bs-ess-list { display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 4px; }
+.bs-film-pill {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line);
+  min-width: 0;
+}
+.bs-film-link {
+  display: flex; align-items: baseline; gap: 7px; min-width: 0; flex: 1 1 auto;
+  background: none; border: 0; padding: 0; text-align: left; color: inherit;
+}
+.bs-film-link:hover .bs-pill-title { color: var(--accent); }
+.bs-pill-tag {
+  font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .06em;
+  color: var(--accent); white-space: nowrap; flex-shrink: 0;
+}
+.bs-pill-title { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bs-pill-yr { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+.bs-pill-act { flex-shrink: 0; display: flex; align-items: center; gap: 4px; }
+.bs-more-wrap { display: flex; justify-content: center; padding-top: 4px; }
+
+/* Section F: Muted genres, weakest genres grid, Decade x Genre heatmap, Crash course */
+.bs-mute-bar { display: flex; flex-direction: column; gap: 10px; }
+.bs-mute-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.bs-mute-chip { border: 1px solid var(--line); transition: border-color .15s, opacity .15s; }
+.bs-mute-chip.is-muted { opacity: .55; border-color: var(--bad); color: var(--bad); text-decoration: line-through; }
+
+.bs-genre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.bs-genre-card {
+  text-align: left; display: flex; flex-direction: column; gap: 6px;
+  transition: border-color .15s, transform .15s;
+}
+.bs-genre-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.bs-deficit { margin-left: auto; font-size: 13px; font-weight: 700; }
+.bs-deficit.bad { color: var(--bad); }
+.bs-deficit.good { color: var(--good); }
+.bs-cta { color: var(--accent); font-weight: 500; margin-top: 2px; }
+
+.bs-heatmap-wrap { display: flex; flex-direction: column; gap: 8px; }
+.bs-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bs-leg { display: inline-flex; align-items: center; gap: 5px; }
+.bs-leg::before { content: ""; width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.bs-leg.severe::before { background: color-mix(in srgb, var(--bad) 55%, var(--panel-2)); border: 1px solid var(--bad); }
+.bs-leg.high::before { background: color-mix(in srgb, var(--accent) 42%, var(--panel-2)); border: 1px solid var(--accent); }
+.bs-leg.moderate::before { background: color-mix(in srgb, var(--cool) 30%, var(--panel-2)); border: 1px solid var(--cool); }
+.bs-leg.covered::before { background: color-mix(in srgb, var(--good) 28%, var(--panel-2)); border: 1px solid var(--good); }
+
+.bs-table-scroll { overflow-x: auto; max-width: 100%; }
+.bs-heatmap { width: 100%; border-collapse: separate; border-spacing: 4px; font-size: 12.5px; }
+.bs-heatmap th { font-weight: 600; padding: 6px 6px; text-align: center; color: var(--muted); white-space: nowrap; }
+.bs-heatmap th.bs-hm-genre { text-align: left; color: var(--fg); padding-right: 12px; position: sticky; left: 0; background: var(--panel); z-index: 1; }
+.bs-heatmap td { padding: 0; text-align: center; }
+.bs-hm-cell {
+  width: 100%; min-width: 54px; padding: 7px 5px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--fg); font-size: 12px; transition: transform .12s, border-color .12s;
+}
+.bs-hm-cell:hover { transform: scale(1.04); border-color: var(--fg); }
+.bs-hm-cell.lvl-severe { background: color-mix(in srgb, var(--bad) 34%, var(--panel-2)); border-color: color-mix(in srgb, var(--bad) 75%, var(--line)); }
+.bs-hm-cell.lvl-high { background: color-mix(in srgb, var(--accent) 26%, var(--panel-2)); border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
+.bs-hm-cell.lvl-moderate { background: color-mix(in srgb, var(--cool) 20%, var(--panel-2)); border-color: color-mix(in srgb, var(--cool) 60%, var(--line)); }
+.bs-hm-cell.lvl-covered { background: color-mix(in srgb, var(--good) 20%, var(--panel-2)); border-color: color-mix(in srgb, var(--good) 55%, var(--line)); }
+.bs-hm-empty { color: var(--muted); opacity: .35; }
+.bs-crash-panel { border-left: 3px solid var(--accent); }
+
+/* Large 100-inch TV / 1080p+ generous reading typography */
+@media (min-width: 1700px) {
+  body.bs-wide { font-size: 16px; }
+  body.bs-wide main { max-width: 1520px; }
+  .bs-blurb { font-size: 15px; }
+  .bs-title { font-size: 18px; }
+}

@@ -255,7 +255,7 @@
     return `<div class="panel stack plexpanel" data-plexpanel="${id}"><span class="eyebrow">Plex</span>
       <div class="row">${busy ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : `<button class="btn primary" data-plex="${id}" data-pt="${h(t)}" data-py="${h(y || "")}">${j && (j.status === "done" || j.status === "in_plex") ? "In Plex ✓" : "Add to Plex"}</button>`}
       <button class="btn ghost" data-plexrel="${id}">Choose release</button>${plexUrl(id) ? `<a class="btn" href="${h(plexUrl(id))}" target="_blank" rel="noopener">▶ Play in Plex</a>` : ""}</div>
-      ${j?.media_warn ? `<div class="small bad">${h(j.media_warn)}</div>` : ""}
+      ${j?.media_warn ? `<div class="small bad">${h(j.media_warn)}</div>` : ""}${j?.sound_warn ? `<div class="small bad">Check the sound: ${h(j.sound_warn)}</div>` : ""}
       ${j ? `<div class="small"><b>${h(plexLabel(j))}</b>${j.error ? ` · <span class="bad">${h(j.error)}</span>` : ""}</div>${j.progress != null && busy ? `<div class="plexbar"><i style="width:${Math.round((j.progress || 0) * 100)}%"></i></div>` : ""}` : ""}
       ${ch ? `<div class="small muted mono" style="word-break:break-all">${h(ch.title)}${ch.size ? " · " + (ch.size / 1e9).toFixed(1) + " GB" : ""}${ch.source ? " · " + h(ch.source) : ""}</div>` : ""}
       ${j?.log?.length ? `<details class="small muted"><summary>Log</summary><pre class="mono" style="white-space:pre-wrap;margin:4px 0 0">${h(j.log.slice(-12).join("\n"))}</pre></details>` : ""}

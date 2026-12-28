@@ -294,3 +294,60 @@ def test_a_slot_is_freed_and_filled_even_when_no_waiting_film_holds_a_runner(q, 
     assert jobs.free_slots_now() and TB.stopped == [3]
     assert TB.started == [71]                     # 2 slots, 1 still busy: one free, so only the oldest is started
     assert a["msg"].startswith("a TorBox slot was free") and b["msg"].startswith("freed a TorBox slot")
+
+
+# ------------------------------------------------------------------ replacing a copy: language, and copies kept elsewhere
+def _swap(monkeypatch, tmp_path, langs, film=None, size=9, minutes=100, **job):
+    from cinema.acquire import probe
+    folder = tmp_path / "Movies" / "F (2020)"
+    folder.mkdir(parents=True, exist_ok=True)
+    new = folder / "F.2160p.upgrade.mkv"
+    new.write_bytes(b"n" * size)
+    monkeypatch.setattr(jobs, "_catalog", lambda: {"m5": film or {"lang": "en", "countries": ["US"], "runtime": 100}})
+    monkeypatch.setattr(jobs, "_save", lambda *a, **k: None)
+    monkeypatch.setattr(probe, "inspect", lambda p: {"duration_s": minutes * 60, "audio_langs": langs})
+    j = {"id": "a", "tmdb": 5, "title": "F", "year": 2020, "media": {"file": "F.2160p.mkv", "duration_s": minutes * 60, "audio_langs": langs}, **job}
+    jobs._swap_in(j, new, size)
+    return j, folder / "F.2160p.mkv"
+
+
+def test_a_dubbed_copy_never_replaces_yours(q, monkeypatch, tmp_path):
+    old = tmp_path / "Movies" / "F (2020)" / "old.mkv"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"o")
+    with pytest.raises(RuntimeError, match="Spanish.*old copy was kept"):
+        _swap(monkeypatch, tmp_path, ["spa"], replaces=["old.mkv"])
+    assert old.exists()
+    _swap(monkeypatch, tmp_path, ["eng"], replaces=["old.mkv"])
+    assert not old.exists()
+
+
+def test_the_old_copy_on_another_drive_goes_once_the_new_one_is_proven(q, monkeypatch, tmp_path):
+    other = tmp_path / "Other"
+    other.mkdir()
+    old, big, notes, unread = other / "old.mp4", other / "big.mkv", other / "old.srt", other / "unread.mkv"
+    old.write_bytes(b"o"); big.write_bytes(b"b" * 50); notes.write_bytes(b"s"); unread.write_bytes(b"u")
+    _, new = _swap(monkeypatch, tmp_path, ["eng"], replaces_at=[str(old), str(big), str(notes), str(other / "gone.mkv")])
+    assert new.exists() and not old.exists() and big.exists() and notes.exists()
+    _swap(monkeypatch, tmp_path, ["eng"], media=None, replaces_at=[str(unread)])                 # ffprobe couldn't read the new one
+    assert unread.exists()
+    _swap(monkeypatch, tmp_path, ["eng"], film={"lang": "en", "countries": ["US"]}, replaces_at=[str(unread)])   # length unknown
+    assert unread.exists()
+
+
+def test_only_this_films_files_outside_its_folder_count(monkeypatch, tmp_path):
+    from cinema.acquire import audit
+    home = tmp_path / "Movies" / "F (2020)"
+    rows = [{"tmdb": 5, "file": str(home / "a.mkv")}, {"tmdb": 5, "file": str(tmp_path / "Other" / "b.mkv")}, {"tmdb": 6, "file": str(tmp_path / "Other" / "c.mkv")},
+            {"tmdb": None, "file": str(tmp_path / "Other" / "d.mkv")}]
+    monkeypatch.setattr(jobs, "Plex", lambda *a: None)
+    monkeypatch.setattr(audit, "plex_items", lambda p: rows)
+    s = type("S", (), {"movies_dir": str(tmp_path / "Movies"), "plex_url": "", "plex_token": ""})()
+    assert jobs._elsewhere({"tmdb": 5, "title": "F", "year": 2020}, s) == [str(tmp_path / "Other" / "b.mkv")]
+    monkeypatch.setattr(audit, "plex_items", lambda p: 1 / 0)
+    assert jobs._elsewhere({"tmdb": 5, "title": "F", "year": 2020}, s) == []
+
+
+def test_an_upgrade_finds_the_release_it_named_with_or_without_the_file_ending():
+    good = [{"title": "F.2020.1080p-A.mkv"}, {"title": "F 2020 2160p-B"}, {"title": "F 2020 720p-C"}]
+    assert jobs._asked_for(good, ["F 2020 2160p-B.mkv", "F.2020.1080p-A.mkv", "F.2020.1080p-A", "gone"]) == [good[1], good[0]]

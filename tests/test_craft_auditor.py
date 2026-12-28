@@ -299,3 +299,51 @@ def test_reserved_but_unwritten_space_is_measured(tmp_path):
         f.write(b"x" * 1_048_576)
         f.truncate(4 * 1_048_576)
     assert B.unwritten_pct(str(whole)) == 0 and 60 < B.unwritten_pct(str(part)) <= 75.1
+
+
+# ------------------------------------------------------------------------------------------ the right film, in its language
+def said(*langs):
+    return facts(audio=[{"codec": "truehd", "profile": "", "channels": 6, "lang": x} for x in langs])
+
+
+def test_a_dub_fails_and_english_only_asks_you_to_check():
+    film = {"lang": "id", "countries": ["ID"], "runtime": 100}
+    dub, eng, both = (A.grade(said(*x), 2024, room(truehd="yes"), film=film) for x in (["fre"], ["eng"], ["fre", "ind"]))
+    assert dub["grade"] == "F" and "French" in texts(dub, "bad") and "Indonesian" in texts(dub, "bad")
+    assert eng["grade"] == "A" and "Check the language" in texts(eng, "unverified") and eng["confidence"] != "high"
+    assert "language" not in texts(both) and both["grade"] == "A"
+
+
+def test_language_is_only_judged_when_it_can_be_told():
+    ok = lambda langs, **film: probe.dubbed(langs, film) == ("", "")
+    assert ok(["ara"], lang="en", countries=["DK", "MA"])            # paid for in Europe, made in Morocco
+    assert ok(["per"], lang="fr", countries=["IR", "FR"]) and ok(["eng"], lang="it", countries=["IT", "US"])
+    assert ok(["und"], lang="ja", countries=["JP"]) and ok(["fre"], lang="xx", countries=["US"]) and ok(["fre"], lang="ja", countries=["ZZ"])
+    assert ok([], lang="ja", countries=["JP"]) and probe.dubbed(["fre"], None) == ("", "")
+    assert ok(["en-gb"], lang="en", countries=["GB"])
+    assert probe.dubbed(["spa"], {"lang": "en", "countries": ["US"]})[0] == "dub"
+
+
+def test_a_length_that_doesnt_match_is_pointed_out():
+    f = lambda m: A.grade(facts(duration_s=m * 60), 2020, room(truehd="yes"), film={"runtime": 112, "lang": "en", "countries": ["US"]})
+    assert "Runs 97 minutes" in texts(f(97), "unverified") and f(97)["score"] == f(110)["score"] and "Runs" not in texts(f(110))
+
+
+def test_4k_with_hardly_any_data_is_called_out():
+    f = lambda bps: A.grade(facts(video_bps=bps), 2020, room(truehd="yes"))
+    assert "4K in size only" in texts(f(1.9e6)) and "4K in size only" in texts(f(5e6)) and "4K in size only" not in texts(f(60e6))
+    assert f(1.9e6)["score"] < f(5e6)["score"]
+
+
+def test_the_library_page_uses_the_catalogue(craft_db, monkeypatch, tmp_path):  # noqa: F811
+    from cinema.acquire import jobs
+    p = tmp_path / "f.mkv"
+    p.write_bytes(b"x")
+    A.db.upsert_files([{"path": str(p), "tmdb": 77, "title": "F", "year": 2024, "size": 1, "mtime_ns": 5}])
+    m = A.db.files()[0]
+    monkeypatch.setattr(A.db, "scans", lambda *a: [{"file_id": m["id"], "kind": "facts", "status": "done", "size": 1, "mtime_ns": 5, "result": said("spa"),
+                                                    "progress": 1, "note": ""}])
+    monkeypatch.setattr(jobs, "_catalog", lambda: {"m77": {"lang": "en", "countries": ["US"]}})
+    assert A.library()[0]["rooms"][0]["grade"] == "F"
+    monkeypatch.setattr(jobs, "_catalog", lambda: 1 / 0)
+    assert A.library()[0]["rooms"][0]["grade"] == "A" or A.library()[0]["rooms"][0]["score"] > 80

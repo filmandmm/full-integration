@@ -7,10 +7,13 @@ catalogue, so it is always "unverified".
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from ..acquire import probe
 from . import bitstream, db
+
+LOG = logging.getLogger(__name__)
 
 FLAGS = {"dolby_vision": "Dolby Vision", "dv_profile7": "Dolby Vision from discs (profile 7)", "hdr10": "HDR10", "hdr10plus": "HDR10+",
          "av1": "AV1 video in hardware", "truehd": "Dolby TrueHD", "dts_hd": "DTS-HD Master Audio", "dts": "DTS", "atmos": "Dolby Atmos"}
@@ -19,6 +22,8 @@ STATES = ("ready", "planned", "off")
 DEFAULT = {"id": None, "name": "Example room", "state": "ready", "screen_in": None, "notes": "", "generic": True,
            "flags": {**{k: "unverified" for k in FLAGS}, "hdr10": "yes", "channels": 2}}
 UNVERIFIED = "unverified"
+LENGTH_OFF = 0.10                       # further than this from the listed runtime is worth a look
+HOLLOW_4K = 3                           # Mb/s: under this, a 4K file holds no more than an ordinary small copy
 
 # How much picture each codec gets out of a bit, against H.264.
 CODEC = {"h264": 1.0, "hevc": 1.6, "av1": 2.0, "vp9": 1.5, "vc1": 0.9, "mpeg2video": 0.55, "mpeg4": 0.8}
@@ -135,14 +140,29 @@ def _sound(f: dict, flags: dict) -> tuple[list[dict], dict | None]:
     return out, best
 
 
-def grade(f: dict | None, year: int | None, room: dict, shape: dict | None = None) -> dict:
-    """The file's grade in one room, with every reason. ``f``: the ffprobe facts (bitstream.facts)."""
+def _same_film(f: dict, film: dict | None) -> list[dict]:
+    """Is it the film, in its own language? ``film``: its catalogue entry."""
+    out = []
+    kind, why = probe.dubbed([a.get("lang") or "und" for a in f.get("audio") or [] if not a.get("commentary")], film)
+    if kind == "dub":
+        out.append(_find("sound", "bad", f"Dubbed: {why}", 60))
+    elif kind:
+        out.append(_find("sound", UNVERIFIED, f"Check the language: {why}. Some films made abroad were shot in English"))
+    want, got = (film or {}).get("runtime"), (f.get("duration_s") or 0) / 60
+    if want and got and abs(got - want) > LENGTH_OFF * want:
+        out.append(_find("picture", UNVERIFIED, f"Runs {got:.0f} minutes, but the film is listed at {want:.0f}: another cut, part of the film, or a different film"))
+    return out
+
+
+def grade(f: dict | None, year: int | None, room: dict, shape: dict | None = None, film: dict | None = None) -> dict:
+    """The file's grade in one room, with every reason. ``f``: the ffprobe facts (bitstream.facts). ``film``: its catalogue
+    entry, to check the language and length."""
     if not f:
         return {"grade": UNVERIFIED, "score": None, "confidence": "none", "findings": [], "sound": None, "bitrate": None}
     if f.get("blank_pct"):
         return {"grade": "F", "score": 0, "confidence": "high", "sound": None, "bitrate": None, "findings": [
             _find("picture", "bad", f"About {f['blank_pct']}% of this file is empty: it looks like an unfinished download", 100)]}
-    fl, out = room["flags"], []
+    fl, out = room["flags"], _same_film(f, film)
     # light range
     hdr, p = f.get("hdr"), f.get("dv_profile")
     has10 = hdr == "hdr10" or hdr == "dv" and (p in (7, 8) and f.get("dv_compat") in (1, 6) or p == 7)
@@ -195,6 +215,8 @@ def grade(f: dict | None, year: int | None, room: dict, shape: dict | None = Non
     if rate:
         cost = {"excellent": 0, "good": 4, "thin": 14, "starved": 26}[rate["level"]]
         out.append(_find("picture", "ok" if cost < 10 else "warn", f"{rate['mbps']} Mb/s is {rate['level']} for this codec, size and era ({'measured' if rate['exact'] else 'estimated from the file size'}; a rule of thumb)", cost))
+        if size == "4K" and rate["level"] == "starved":
+            out.append(_find("picture", "warn", "4K in size only: far too little data for 4K detail, so it may be a smaller picture blown up", 10 if rate["mbps"] < HOLLOW_4K else 0))
     else:
         out.append(_find("picture", UNVERIFIED, "Bitrate unknown"))
     sound, best = _sound(f, fl)
@@ -235,11 +257,20 @@ def sync_library() -> int:
     return db.upsert_files(rows)
 
 
+def _catalog() -> dict:
+    from ..acquire import jobs
+    try:
+        return jobs._catalog()
+    except Exception as e:                        # without it, language and length just aren't checked
+        LOG.warning("craft: the film catalogue couldn't be read: %s", e)
+        return {}
+
+
 def _reports(files: list[dict]) -> list[dict]:
     by: dict[int, dict] = {}
     for s in db.scans():
         by.setdefault(s["file_id"], {})[s["kind"]] = s
-    rs, out = rooms(), []
+    rs, out, cat = rooms(), [], _catalog()
     for m in files:
         sc = by.get(m["id"], {})
 
@@ -252,7 +283,7 @@ def _reports(files: list[dict]) -> list[dict]:
         out.append({"file_id": m["id"], "tmdb": m["tmdb"], "title": m["title"], "year": m["year"], "file": Path(m["path"]).name,
                     "gb": round(m["size"] / 1e9, 1), "facts": f, "shape": shape, "subs": load, "subs_why": (subs or {}).get("why"), "deep": deep,
                     "scans": {k: {"status": s["status"], "progress": s["progress"], "note": s["note"]} for k, s in sc.items()},
-                    "rooms": [{"id": r["id"], "name": r["name"], "state": r["state"], **grade(f, m["year"], r, shape)} for r in rs]})
+                    "rooms": [{"id": r["id"], "name": r["name"], "state": r["state"], **grade(f, m["year"], r, shape, cat.get(f"m{m['tmdb']}"))} for r in rs]})
     return out
 
 

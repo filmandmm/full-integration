@@ -1339,8 +1339,7 @@ def _pipeline(j: dict) -> None:
         if j.get("pick"):
             good = [c for c in good if c.get("hash") == j["pick"]] + [c for c in good if c.get("hash") != j["pick"]]
         if j.get("upgrade"):
-            by = {release.norm(c["title"].removesuffix(".mkv")): c for c in reversed(good)}
-            good = [by[k] for k in (release.norm(t) for t in j["upgrade"]) if k in by]
+            good = _asked_for(good, j["upgrade"])
         if not good:
             raise RuntimeError(f"no usable release found ({len(cands)} seen)")
         if _ask_first(j, good):
@@ -1376,6 +1375,12 @@ def _pipeline(j: dict) -> None:
         _claim_room(j, s, _to_write(j, s))
         _copy(j, s, tb)
     _finish(j, s, tb, plex)
+
+
+def _asked_for(good: list[dict], names: list[str]) -> list[dict]:
+    """The releases an upgrade named, in its order. Either side may carry the file's ending."""
+    by = {release.norm(c["title"].removesuffix(".mkv")): c for c in reversed(good)}
+    return [by[k] for k in dict.fromkeys(release.norm(t.removesuffix(".mkv")) for t in names) if k in by]
 
 
 def _sleep_unless_stopped(j: dict, secs: float) -> None:
@@ -2115,13 +2120,26 @@ def _inspect(j: dict, video: Path) -> dict | None:
     if not info:
         return None
     media = {k: info.get(k) for k in ("duration_s", "duration_min", "english_subs", "sub_langs", "dv_profile", "hdr", "video_codec",
-                                      "height", "dv_warning")}
+                                      "height", "dv_warning", "audio_langs")}
     media["file"] = video.name.replace(".upgrade", "")
     if info.get("dv_warning"):
         _upd(j, media=media, media_warn=info["dv_warning"], msg="warning: " + info["dv_warning"])
     else:
         _upd(j, media=media)
+    kind, why = probe.dubbed(media.get("audio_langs"), _film_facts(j.get("tmdb")))
+    if kind:
+        _upd(j, sound_warn=why, msg="warning: " + why)
+    else:
+        j.pop("sound_warn", None)
     return media
+
+
+def _film_facts(tmdb_id) -> dict | None:
+    """The catalogue's original language and countries, for probe.dubbed. None when the film isn't in it."""
+    try:
+        return _catalog().get(f"m{tmdb_id}")
+    except Exception:
+        return None
 
 
 def _runtime_guard(j: dict, new: Path) -> None:
@@ -2132,6 +2150,9 @@ def _runtime_guard(j: dict, new: Path) -> None:
     info = media or probe.inspect(new)
     ok, why = probe.runtime_ok(info, _runtime_minutes(j.get("tmdb")))
     if not ok:
+        raise RuntimeError(f"{why}; the old copy was kept and the new file left as {new.name}")
+    kind, why = probe.dubbed((info or {}).get("audio_langs"), _film_facts(j.get("tmdb")))
+    if kind:
         raise RuntimeError(f"{why}; the old copy was kept and the new file left as {new.name}")
 
 
@@ -2152,6 +2173,41 @@ def _swap_in(j: dict, new: Path, size: int | None) -> None:
     for old in final.parent.iterdir():      # the copy it replaces, which has another name
         if old != final and (old.stem == final.stem or old.name in j.get("replaces", [])) and old.suffix.lower() in release.VIDEO_EXT:
             old.unlink()
+    _drop_elsewhere(j, final)
+
+
+def _elsewhere(j: dict, s) -> list[str]:
+    """This film's files outside its folder, as Plex lists them: a film can sit on another drive, or loose in a folder."""
+    from . import audit
+    if not j.get("tmdb"):
+        return []
+    here = os.path.normcase(str(Path(s.movies_dir) / folder_name(j["title"], j.get("year"))))
+    try:
+        items = audit.plex_items(Plex(s.plex_url, s.plex_token))
+    except Exception as e:
+        LOG.warning("couldn't ask Plex where %s is: %s", j.get("title"), e)
+        return []
+    return sorted({str(i["file"]) for i in items if i.get("tmdb") == j["tmdb"] and i.get("file")
+                   and os.path.normcase(os.path.dirname(str(i["file"]))) != here})
+
+
+def _drop_elsewhere(j: dict, final: Path) -> None:
+    """Remove the old copies kept in other places, only once the new file has been read and is as long as the film."""
+    from . import probe
+    media = j.get("media") if (j.get("media") or {}).get("file") == final.name else None
+    ok, why = probe.runtime_ok(media, _runtime_minutes(j.get("tmdb"))) if j.get("replaces_at") else (False, "")
+    if not ok or why == "length not checked":
+        return
+    for p in map(Path, j["replaces_at"]):
+        if p.suffix.lower() not in release.VIDEO_EXT or not p.is_file() or os.path.samefile(p, final):
+            continue
+        if p.stat().st_size >= final.stat().st_size:       # a bigger copy may well be the better one: yours to decide
+            _upd(j, msg=f"kept the other copy at {p.parent}: it's bigger than the new one")
+            continue
+        try:
+            p.unlink()
+        except OSError as e:
+            _upd(j, msg=f"couldn't remove the old copy at {p.parent}: {e}")
 
 
 def _right_film(j: dict, plex, sec: str, video: Path, s, looks: int = 24) -> None:
@@ -2424,6 +2480,8 @@ def _replaces(j: dict, s, f: dict) -> Path:
     folder = _dest(j, s, f).parent
     if j.get("upgrade") and "replaces" not in j and folder.is_dir():
         j["replaces"] = [x.name for x in folder.iterdir() if x.suffix.lower() in release.VIDEO_EXT and ".upgrade" not in x.name]
+    if j.get("upgrade") and "replaces_at" not in j:
+        j["replaces_at"] = _elsewhere(j, s)
     return folder
 
 

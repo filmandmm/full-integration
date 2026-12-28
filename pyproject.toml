@@ -11,6 +11,7 @@ dependencies = [
   "vaderSentiment>=3.3",
   "psutil>=5.9",
   "pillow>=10",
+  "pydantic>=2",
 ]
 
 [project.optional-dependencies]
@@ -21,4 +22,4 @@ desktop = ["pywebview>=5"]
 cinema = "cinema.cli:main"
 
 [tool.setuptools]
-packages = ["cinema", "cinema.plugins", "cinema.acquire"]
+packages = ["cinema", "cinema.plugins", "cinema.acquire", "cinema.blindspots"]

@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import stat
 import statistics
 import subprocess
 import tempfile
@@ -25,16 +26,17 @@ from collections import Counter
 from pathlib import Path
 
 from .. import config
-from ..acquire import probe
+from ..acquire import probe, storage
 from . import db
 
 LOG = logging.getLogger(__name__)
-KINDS = {"facts": 2, "aspect": 1, "subs": 1, "deep": 1}
+KINDS = {"facts": 3, "aspect": 1, "subs": 1, "deep": 1}
 QUICK = ("facts", "aspect", "subs")
 SEGMENT = 300
 WINDOWS = (0.12, 0.27, 0.42, 0.57, 0.72, 0.87)
 WINDOW_S = 4
 UNFINISHED = 10                         # percent empty. Whole disc copies can hold a few blank blocks (2% seen)
+GAP = 0.1                               # percent of the file never written: a finished film has none
 SHOT_MIN = 0.2                          # two cuts closer than this are one flash or dissolve
 _WAKE = threading.Event()
 _S: dict = {"thread": None, "now": None}
@@ -110,11 +112,23 @@ def blank_pct(path: str, samples: int = 40) -> int:
     return round(100 * blank / samples)
 
 
+def unwritten_pct(path: str) -> float:
+    """How much of the file was reserved but never written. Exact, so it catches one small gap that sampling misses, and
+    a finished film with blank blocks of its own still counts as whole. 0 when Windows doesn't keep count."""
+    st = os.stat(path)
+    if not st.st_size or not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_SPARSE_FILE:
+        return 0.0
+    return max(0.0, 100 * (1 - storage.allocated_bytes(path) / st.st_size))
+
+
 def facts(path: str) -> dict:
     if not probe.ffprobe_path():
         raise Unavailable("ffprobe isn't installed")
     if not Path(path).is_file():
         raise Unavailable("the file isn't there")
+    gap = unwritten_pct(path)
+    if gap >= GAP:
+        return {"blank_pct": max(1, round(gap)), "audio": [], "subs": []}
     blank = blank_pct(path)
     if blank >= UNFINISHED:                      # nothing else about it can be trusted, and ffmpeg would search it for ages
         return {"blank_pct": blank, "audio": [], "subs": []}

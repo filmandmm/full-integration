@@ -76,15 +76,18 @@ def test_the_nightly_backup_copies_it_whole(craft_db, tmp_path, monkeypatch, mov
     state = tmp_path / "home" / "data" / "state"
     state.mkdir(parents=True)
     (tmp_path / "ssd").mkdir()
-    monkeypatch.setattr(craft_db, "FILE", (tmp_path / "ssd" / "mine.sqlite") if moved else state / "craft_lab.sqlite")
+    monkeypatch.setattr(craft_db, "FILE", state / "craft_lab.sqlite")
+    if moved:
+        monkeypatch.setattr(craft_db, "path", lambda: tmp_path / "ssd" / "mine.sqlite")
     craft_db.add_debrief({"tmdb": 7, "watched_on": "2026-01-02", "scores": {"sound_score": 4}, "tags": [], "note": ""})   # still in the WAL
-    monkeypatch.setattr(backup, "PATHS", replace(backup.PATHS, state=state))
+    monkeypatch.setattr(backup, "PATHS", replace(backup.PATHS, state=state, export=tmp_path / "home" / "data" / "raw" / "export"))
     monkeypatch.setattr(backup, "HOME", tmp_path / "home")
     monkeypatch.setattr(backup, "MIN_FREE", 0)
     monkeypatch.setattr(backup, "_active_db", lambda: None)
     out = backup.run(tmp_path / "backups")
     with zipfile.ZipFile(out) as z:
-        name = next(n for n in z.namelist() if n.endswith("craft_lab.sqlite"))
+        (name,) = z.namelist()
+        assert name == "data/state/craft_lab.sqlite", "its usual place, wherever it was kept, and nobody's real files"
         z.extract(name, tmp_path / "x")
     con = sqlite3.connect(tmp_path / "x" / name)
     assert con.execute("SELECT tmdb FROM debriefs").fetchall() == [(7,)]

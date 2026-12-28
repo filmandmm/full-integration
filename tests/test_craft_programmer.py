@@ -108,6 +108,8 @@ def test_plex_only_says_when_plex_cant_be_read(world, monkeypatch):
     from cinema.acquire import autopilot
     monkeypatch.setattr(autopilot, "owned_unwatched", lambda: {2, 5})
     assert P.eligible("plex_only") == [2], "an animation you own is still never suggested"
+    monkeypatch.setattr(P, "_measured", lambda i: {"facts": {"blank_pct": 90}})
+    assert P.eligible("plex_only") == [], "nor a copy that's mostly empty"
 
     def away():
         raise ConnectionError("away")

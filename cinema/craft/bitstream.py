@@ -29,11 +29,12 @@ from ..acquire import probe
 from . import db
 
 LOG = logging.getLogger(__name__)
-KINDS = {"facts": 1, "aspect": 1, "subs": 1, "deep": 1}
+KINDS = {"facts": 2, "aspect": 1, "subs": 1, "deep": 1}
 QUICK = ("facts", "aspect", "subs")
 SEGMENT = 300
 WINDOWS = (0.12, 0.27, 0.42, 0.57, 0.72, 0.87)
 WINDOW_S = 4
+UNFINISHED = 10                         # percent empty. Whole disc copies can hold a few blank blocks (2% seen)
 SHOT_MIN = 0.2                          # two cuts closer than this are one flash or dissolve
 _WAKE = threading.Event()
 _S: dict = {"thread": None, "now": None}
@@ -98,11 +99,25 @@ def ffmpeg(args: list[str], cwd: str | None = None, timeout: float = 1800) -> st
 
 
 # ------------------------------------------------------------------------------------------ quick scans
+def blank_pct(path: str, samples: int = 40) -> int:
+    """How much of the file is empty. A torrent client reserves a film's full size first, so an unfinished download looks
+    whole by its size, and often by its header too."""
+    size, blank = os.path.getsize(path), 0
+    with open(path, "rb") as f:
+        for i in range(samples):
+            f.seek(int(size * (i + 0.5) / samples))
+            blank += not any(f.read(65536))
+    return round(100 * blank / samples)
+
+
 def facts(path: str) -> dict:
     if not probe.ffprobe_path():
         raise Unavailable("ffprobe isn't installed")
     if not Path(path).is_file():
         raise Unavailable("the file isn't there")
+    blank = blank_pct(path)
+    if blank >= UNFINISHED:                      # nothing else about it can be trusted, and ffmpeg would search it for ages
+        return {"blank_pct": blank, "audio": [], "subs": []}
     d = probe.details(probe.probe(path))
     if d is None or not d.get("video_codec"):
         raise Unavailable("ffprobe couldn't read this file")
@@ -325,6 +340,8 @@ def run_one(s: dict) -> str:
             res = facts(m["path"])
         else:
             f = next((x["result"] for x in db.scans(fid) if x["kind"] == "facts" and x["status"] == "done"), None) or facts(m["path"])
+            if f.get("blank_pct"):
+                raise Unavailable(f"about {f['blank_pct']}% of the file is empty: it looks like an unfinished download")
             res = aspect(m["path"], f) if kind == "aspect" else subs(m["path"], f) if kind == "subs" else deep(fid, m["path"], f, s["result"])
         db.save_scan(fid, kind, "done", res, 1.0)
         return "done"

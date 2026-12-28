@@ -139,6 +139,9 @@ def grade(f: dict | None, year: int | None, room: dict, shape: dict | None = Non
     """The file's grade in one room, with every reason. ``f``: the ffprobe facts (bitstream.facts)."""
     if not f:
         return {"grade": UNVERIFIED, "score": None, "confidence": "none", "findings": [], "sound": None, "bitrate": None}
+    if f.get("blank_pct"):
+        return {"grade": "F", "score": 0, "confidence": "high", "sound": None, "bitrate": None, "findings": [
+            _find("picture", "bad", f"About {f['blank_pct']}% of this file is empty: it looks like an unfinished download", 100)]}
     fl, out = room["flags"], []
     # light range
     hdr, p = f.get("hdr"), f.get("dv_profile")

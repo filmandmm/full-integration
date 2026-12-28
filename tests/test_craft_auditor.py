@@ -165,6 +165,21 @@ def test_a_missing_tool_is_unavailable_not_a_crash(craft_db, monkeypatch, tmp_pa
     assert s["status"] == "unavailable" and "isn't installed" in s["note"] and A.tools()[tool[:-5]] == "unavailable"
 
 
+@pytest.mark.parametrize("empty,kept", [(0.9, False), (0.02, True)])
+def test_an_unfinished_download_is_an_f_and_ffmpeg_never_opens_it(craft_db, monkeypatch, tmp_path, empty, kept):
+    f = tmp_path / "a.mkv"
+    f.write_bytes(b"x" * int(8e6 * (1 - empty)) + bytes(int(8e6 * empty)))
+    monkeypatch.setattr(probe, "ffprobe_path", lambda: "ffprobe")
+    monkeypatch.setattr(probe, "probe", lambda p: PROBE)
+    monkeypatch.setattr(probe, "hdr10plus", lambda p: False)
+    monkeypatch.setattr(B, "ffmpeg", lambda *a, **k: "" if kept else pytest.fail("ffmpeg was started"))
+    _queued(craft_db, f, "facts", "aspect")
+    first, second = (B.run_one(craft_db.next_scan(list(B.KINDS))) for _ in range(2))
+    (rep,) = A.library()
+    assert (first, second) == ("done", "done" if kept else "unavailable") and (rep["rooms"][0]["grade"] == "F") != kept
+    assert kept or "unfinished download" in rep["rooms"][0]["findings"][0]["text"] and "unfinished" in rep["scans"]["aspect"]["note"]
+
+
 def _playing(monkeypatch):
     from cinema.acquire import watching
     monkeypatch.setattr(watching, "_S", {"t": time.time(), "title": "Some Film", "read": True, "thread": None})

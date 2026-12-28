@@ -1,7 +1,7 @@
 /* Craft Studio: how each film file you own will look and sound in your rooms. Files are only ever read. */
 const NAME = { h264: "H.264", hevc: "HEVC", av1: "AV1", vc1: "VC-1", mpeg2video: "MPEG-2", mpeg4: "MPEG-4", vp9: "VP9" };
 const HDR = { dv: "Dolby Vision", hdr10: "HDR10", hlg: "HLG" };
-const size = (f) => !f.width ? "size unknown" : f.width >= 3000 ? "4K" : f.width >= 1700 ? "1080p" : f.width >= 1100 ? "720p" : "SD";
+const size = (f) => !f.width && f.rooms[0]?.score === 0 ? "unfinished file" : !f.width ? "size unknown" : f.width >= 3000 ? "4K" : f.width >= 1700 ? "1080p" : f.width >= 1100 ? "720p" : "SD";
 const LEVEL = { ok: "Fine", warn: "Weak", bad: "Problem", info: "Note", unverified: "Unverified" };
 
 const badge = (r) => `<span class="cf-grade" data-g="${r.grade[0]}" title="${r.score == null ? "Not measured yet" : `${r.score} of 100, ${r.confidence} confidence`}">${r.grade === "unverified" ? "?" : r.grade}</span>`;

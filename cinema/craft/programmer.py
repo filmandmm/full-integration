@@ -137,7 +137,7 @@ def eligible(source: str = "all_unseen") -> list[int]:
     emb, cat, seen = nextup._embeddings(), nextup._cat(), nextup._seen()
     if source == "plex_only":
         from ..acquire import autopilot
-        ids = sorted(autopilot.owned_unwatched())          # raises when Plex can't be reached: "nothing owned" would be a lie
+        ids = sorted(i for i in autopilot.owned_unwatched() if not (((_measured(i) or {}).get("facts") or {}).get("blank_pct")))          # raises when Plex can't be reached: "nothing owned" would be a lie
     else:
         ids = [int(i) for i in emb["pool"]["ids"]]
     rules_now = taste.load()

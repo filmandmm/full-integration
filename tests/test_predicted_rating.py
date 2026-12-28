@@ -51,6 +51,14 @@ def test_autopilot_receives_one_preference_total(monkeypatch):
     assert row["mu"] == 3.29
 
 
+def test_change_of_pace_explains_differences_without_another_rating(sample_pages):
+    reasons = sample_pages["direct"]["flip_reasons"]
+    assert reasons
+    for why in reasons:
+        assert "→" in why[0]
+        assert all("★" not in line for line in why)
+
+
 def test_render_prediction_and_order(monkeypatch):
     """Run the app's actual functions with no boot, browser storage, or service calls."""
     node = shutil.which("node")
@@ -89,6 +97,12 @@ def test_render_prediction_and_order(monkeypatch):
     const p = pred(genre);
     assert.deepEqual([p.mu, p.lo, p.hi], [3.82, 2.8, 4.8]);
     assert.ok(fcard(film, 0).includes("Predicted: 3.8"));
+    S.server = true;
+    S.T = {rules: [{id: 1, key: "genre:Crime", label: "Crime", w: 1}], bad: []};
+    const profile = controlsView();
+    assert.ok(profile.includes("Never hides them from recommendations"));
+    assert.ok(profile.includes("predicted ratings stay the same"));
+    assert.ok(!profile.includes("★"));
     })();
     """
     subprocess.run([node, "-"], input=script, encoding="utf-8", check=True, timeout=15)

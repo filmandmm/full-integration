@@ -131,7 +131,7 @@ def fake(tmp_path, monkeypatch):
 
 def test_pipeline_end_to_end(fake, monkeypatch):
     from cinema.acquire import jobs
-    monkeypatch.setattr(jobs, "_room", lambda s: 1e15)
+    monkeypatch.setattr(jobs, "_room", lambda s, rush=False: 1e15)
     j = jobs.submit(157336, "Interstellar", 2014)
     for _ in range(1600):      # the first run on a busy PC can take a while
         j = jobs.get(j["id"])

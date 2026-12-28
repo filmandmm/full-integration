@@ -10,7 +10,7 @@ from cinema.acquire import jobs
 def q(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "FILE", tmp_path / "jobs.json")
     for n, v in (("_JOBS", {}), ("_HOLD", set()), ("_WAIT", {}), ("_STOP", set()), ("_PAUSE", set()),
-                 ("_SPACE", {}), ("_COPYING", set()), ("TB_MAX", 2), ("_room", lambda s: 1e15)):
+                 ("_SPACE", {}), ("_COPYING", set()), ("TB_MAX", 2), ("_room", lambda s, rush=False: 1e15)):
         monkeypatch.setattr(jobs, n, v)
 
     def mk(i, **kw):
@@ -83,7 +83,7 @@ def _until(cond, secs=10.0):
 
 def test_films_that_dont_fit_step_aside_and_start_when_there_is_room(q, monkeypatch):
     room = [30 * GB]
-    monkeypatch.setattr(jobs, "_room", lambda s: room[0])
+    monkeypatch.setattr(jobs, "_room", lambda s, rush=False: room[0])
     got = []
 
     def go(i, gb, t):
@@ -103,7 +103,7 @@ def test_films_that_dont_fit_step_aside_and_start_when_there_is_room(q, monkeypa
 
 
 def test_two_copies_at_once_cannot_both_claim_the_same_space(q, monkeypatch):
-    monkeypatch.setattr(jobs, "_room", lambda s: 40 * GB)
+    monkeypatch.setattr(jobs, "_room", lambda s, rush=False: 40 * GB)
     got = []
     S = type("S", (), {"min_free_gb": 50})()
     ja, jb = q("a"), q("b")
@@ -169,7 +169,7 @@ def test_a_locked_job_file_never_fails_a_film(q, monkeypatch):
 
 
 def test_space_is_kept_for_films_asked_for_by_name(q, monkeypatch):
-    monkeypatch.setattr(jobs, "_room", lambda s: 30 * GB)
+    monkeypatch.setattr(jobs, "_room", lambda s, rush=False: 30 * GB)
     now = q("now", rush=True, status="downloading", files=[{"name": "a.mkv", "size": 20 * GB}])
     other = q("other", candidates=[{"size": 15 * GB}])
     assert not jobs._fits(other, 30 * GB)

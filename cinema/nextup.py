@@ -997,8 +997,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None, owned_only: bool = F
             continue
         sw_ = lambda t: t.replace("slow and contemplative", "slow").replace("fast and kinetic", "fast").replace("genre-paced", "punchy").replace("warm, funny or thrilling", "light").replace("heavy and melancholic", "heavy").replace("even-tempered", "calm")
         short = " · ".join(sw_(a[1]) for a in axes if a[0] in ("pace", "tone", "genre"))[:70]
-        out["flip"].append(item(i, d, "flip", ["flips it: " + " · ".join(a[1] for a in axes),
-                                                f"almost nothing in common in theme, and predicted {mu[i]:.1f}★ for you"], short))
+        out["flip"].append(item(i, d, "flip", [" · ".join(a[1] for a in axes)], short))
 
     # ---- Tier 3: inspired follow-ups, each with its own reason
     used_types: dict[str, int] = {}

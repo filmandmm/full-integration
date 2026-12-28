@@ -231,6 +231,23 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, {**autopilot.status(), "plan": autopilot.plan(12)})
             except Exception as e:
                 return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/blindspots":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .blindspots import engine
+                mw = int((parse_qs(u.query).get("max_watches") or ["0"])[0])
+                return self._json(200, engine.report(max_watches=mw))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
+        if u.path == "/api/blindspots/health":
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            try:
+                from .blindspots import engine
+                return self._json(200, engine.health())
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:300]})
         if u.path == "/api/plex/health":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -468,6 +485,13 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/plex/cancel":
             from .acquire import jobs
             return self._json(200, {"cancelled": jobs.cancel(str(body.get("id") or ""))})
+        if self.path == "/api/blindspots/prefs":
+            from .blindspots import prefs
+            muted = body.get("muted_genres")
+            if not isinstance(muted, list):
+                return self._json(400, {"error": "muted_genres must be a list of genre names"})
+            saved = prefs.save_prefs([str(g) for g in muted])
+            return self._json(200, saved.model_dump())
         if self.path == "/api/seeding/legacy-audit/ack":
             from .acquire import home
             hashes = body.get("hashes") if isinstance(body.get("hashes"), list) else None

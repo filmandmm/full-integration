@@ -276,7 +276,7 @@
         const by = new Map(); for (const j of jobs.slice().reverse()) by.set(j.tmdb, j); S.plex.by = by; S.plex.all = jobs;
         const sig = JSON.stringify([S.plex.pausedAll, S.plex.slots, S.plex.storage, S.plex.throughput, S.plex.home && [S.plex.home.up, S.plex.home.checked, S.plex.home.workers, S.plex.home.error, S.plex.home.seeding, S.plex.home.downloading, S.plex.home.owed, S.plex.home.uploaded, S.plex.home.upspeed, S.plex.home.broken, S.plex.home.unpaid, S.plex.home.legacy_audit_count, S.plex.home.legacy_ack_count, S.plex.home.paused, S.plex.home.recoveries, S.plex.home.torrents, S.plex.home.downloads], jobs.map((j) => [j.id, j.status, j.progress, j.live_msg || "", (j.log || []).length])]);
         if (sig !== plexSig) { plexSig = sig; paintPlex(); if (S.tab === "downloads") render(); }
-        const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"]'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
+        const n = jobs.filter((j) => PLEX_ACTIVE.has(j.status) || j.status === "asking").length, b = document.querySelector('.labbtn[data-tab="downloads"] span'); if (b) b.textContent = n ? `Downloads ${n}` : "Downloads";
       }
     } catch { /* PC unreachable: try again later */ }
     const active = [...S.plex.by.values()].some((j) => PLEX_ACTIVE.has(j.status));
@@ -556,7 +556,7 @@
   }, true);
   V.next = () => {
     const R = S.b.recent || {}; const st = R.streak; const films = R.films || [];
-    if (!films.length) return `${afterView()}<div class="panel">${h(R.note || "No recent analysis yet. Retrain to build it.")}</div>`;
+    if (!films.length) return `<div class="next">${afterView()}<div class="panel">${h(R.note || "No recent analysis yet. Retrain to build it.")}</div></div>`;
     const modeTxt = { hot: "Riding high", rough: "Rough patch", mixed: "Mixed run" }[st.mode];
     const bar = films.slice(0, st.window).slice().reverse().map((f) => `<i class="${f.r >= 3.5 ? "hi" : f.r <= 2.5 ? "lo" : "mid"}" title="${h(f.t)} ${f.r}★"><b style="height:${(f.r / 5) * 100}%"></b></i>`).join("");
     const sm = R.summary?.[S.win];
@@ -565,17 +565,17 @@
       return `<button class="log" data-rec="${f.id}" aria-expanded="${!!open}">${poster(f, 44)}<div style="min-width:0"><b>${h(f.t)}</b> <span class="muted small">${h(f.y)}</span><div class="small muted">${h(f.d)}${f.dir?.[0] ? " · " + h(f.dir[0]) : ""}</div></div>
         <div class="vs">${fmt(myRating(f.id) ?? f.r, 1)}★<small>pred ${fmt(f.pred, 1)} · <span class="verdict ${f.verdict}">${{ beat: "beat it", short: "fell short", close: "as expected" }[f.verdict]}</span></small></div></button>${open ? recentDetail(f) : ""}`;
     }).join("");
-    return `${afterView()}<div class="section"><h2>Your streak · last ${st.window} films</h2></div>
+    return `<div class="next">${afterView()}<section class="section streak"><h2>Your streak · last ${st.window} films</h2>
       <div class="panel stack"><div class="row"><span class="mode ${st.mode}">${modeTxt}</span><span class="small muted">last 5 avg ${fmt(st.last5, 1)}★ · ${st.high10} of 10 at 3.5★+ · ${st.low10} at 2.5★ or less${st.run >= 2 ? ` · ${st.run} in a row at 3.5★+` : ""}</span></div>
         <div class="streakbar" aria-label="Your last ${st.window} ratings, oldest to newest">${bar}</div>
         ${st.landing.length ? `<div class="small"><b>Landing:</b> <span class="chips">${st.landing.map((t) => `<span class="chip good">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}
-        ${st.missing.length ? `<div class="small"><b>Missing:</b> <span class="chips">${st.missing.map((t) => `<span class="chip badc">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}</div>
+        ${st.missing.length ? `<div class="small"><b>Missing:</b> <span class="chips">${st.missing.map((t) => `<span class="chip badc">${h(t.t)} · ${fmt(t.avg, 1)}★</span>`).join("")}</span></div>` : ""}</div></section>
       ${S.server && S.nx?.items?.length ? "" : (R.lanes || []).map((L) => `<div class="section lane"><div class="lane-h"><h2>${h(L.title)}</h2></div><p class="lede small">${h(L.blurb)}</p>${pickList(L.items, { p3: L.key === "back" || L.key === "steady" })}</div>`).join("")}
       <div class="section"><div class="row"><h2>Your recent films</h2><span class="spacer"></span>${seg("win", [["30", "Last 30"], ["50", "Last 50"]], S.win)}</div>
         ${sm ? `<div class="stats"><div class="stat"><b>${fmt(sm.mae, 2)}</b><span>forecast error (★); your usual ${fmt(sm.mae_base, 2)}</span></div><div class="stat"><b>${pct(sm.within_range)}</b><span>inside the 80% range</span></div><div class="stat"><b>${sm.worked}/${sm.didnt}</b><span>worked / didn't</span></div></div>
         ${sm.strengths.length ? `<div class="small"><b>Working lately:</b> <span class="chips">${sm.strengths.map((r) => `<button class="chip good" data-trait-name="${h(r.name)}" style="border:0">${h(r.name)} ${sgn(r.diff, 1)}</button>`).join("")}</span></div>` : ""}
         ${sm.weak.length ? `<div class="small"><b>Not working lately:</b> <span class="chips">${sm.weak.map((r) => `<button class="chip badc" data-trait-name="${h(r.name)}" style="border:0">${h(r.name)} ${sgn(r.diff, 1)}</button>`).join("")}</span></div>` : ""}` : ""}
-        <p class="small muted">${h(R.method)}</p><div class="plain">${recentRows}</div></div>`;
+        <p class="small muted">${h(R.method)}</p><div class="plain">${recentRows}</div></div></div>`;
   };
   function recentDetail(f) {
     const nx = f.next; const w = f.words || {};
@@ -763,12 +763,12 @@
     const pr = P.progress || {};
     return `<p class="lede small">Each film's look, read from a still: its five main colours and its light. Films are grouped into palette families, ranked by how much more (or less) you like them than your ${fmt(P.mean, 2)}★ average.</p>
       ${pr.running ? `<div class="panel small">Reading stills: ${pr.done} of ${pr.total}…</div>` : ""}
-      ${(P.palettes || []).map((p) => { const open = S.open["pal:" + p.key];
+      <div class="cards">${(P.palettes || []).map((p) => { const open = S.open["pal:" + p.key];
         return `<div class="panel stack palcard"><button class="row" data-pal="${p.key}" aria-expanded="${!!open}" style="background:none;border:0;padding:0;text-align:left;width:100%"><div style="min-width:0;flex:1"><b>${h(p.name)}</b><div class="small muted">${h(p.blurb)}</div></div><span class="num" style="color:${p.diff >= 0 ? "var(--accent)" : "var(--bad)"}">${sgn(p.diff, 2)}★</span></button>
           <div class="palbar">${p.films.slice(0, 18).map((f) => `<i style="background:${/^#[0-9a-f]{6}$/i.test(f.sw[0]) ? f.sw[0] : "transparent"}" title="${h(f.t)}"></i>`).join("")}</div>
           <span class="small muted">${p.n} films you've rated (${pct(p.share)} of them) · avg ${fmt(p.avg, 2)}★ · ${p.fives} at five stars</span>
           ${open ? `<span class="eyebrow">Your best in this palette</span><div class="reel">${p.films.slice(0, 16).map((f) => `<button class="mini" data-film="${f.id}">${poster(f, 84)}${sw(f.sw)}<span class="t">${h(f.t)}</span><span class="r">${fmt(f.r, 1)}★</span></button>`).join("")}</div>
-            ${p.unseen.length ? `<span class="eyebrow">Unseen, in this palette</span><div class="reel">${laneItems(p.unseen, 16).map((f) => `<button class="mini" data-film="${f.id}">${poster(f, 84)}${sw(f.sw)}<span class="t">${h(f.t)}</span><span class="r">${fmt(pred(f).mu, 1)}★</span></button>`).join("")}</div>` : ""}` : ""}</div>`; }).join("")}
+            ${p.unseen.length ? `<span class="eyebrow">Unseen, in this palette</span><div class="reel">${laneItems(p.unseen, 16).map((f) => `<button class="mini" data-film="${f.id}">${poster(f, 84)}${sw(f.sw)}<span class="t">${h(f.t)}</span><span class="r">${fmt(pred(f).mu, 1)}★</span></button>`).join("")}</div>` : ""}` : ""}</div>`; }).join("")}</div>
       <p class="small muted">Read from ${(P.n_read || 0).toLocaleString()} film stills (TMDB backdrops). Black bars are ignored.</p>`;
   }
   V.forme = () => {
@@ -787,8 +787,8 @@
     return `<section class="hero"><span class="eyebrow">For me</span><h1>What you love, and who makes it</h1>
         <p class="lede">${d.length ? `You're pulled toward ${h(d.join(", "))}` : ""}${dir.length ? `, and nobody lands for you like ${h(dir.join(", "))}` : ""}. Tap anything to see the films behind it; More and Less steer what gets recommended and added to Plex.</p></section>
       <div class="fmtops">${topCards()}</div>
-      <div class="fmmenu" role="tablist">${FM.map(([k, l]) => `<button data-fm="${k}" aria-pressed="${S.fm === k}">${h(l)}</button>`).join("")}</div>
-      <div class="section"><h2>${h(cur[1])}</h2>${body}</div>`;
+      <div class="forme"><div class="fmmenu" role="tablist">${FM.map(([k, l]) => `<button data-fm="${k}" aria-pressed="${S.fm === k}">${h(l)}</button>`).join("")}</div>
+      <div class="section"><h2>${h(cur[1])}</h2>${body}</div></div>`;
   };
 
   // ---------------------------------------------------------------- DISCOVER
@@ -881,9 +881,9 @@
     if (!S.rw) loadRewatch();
     const R = S.rw || {}; const lanes = R.lanes || [];
     lanes.forEach((L) => L.items.forEach((it) => NXI.set(it.id, { ...it, why: [it.short] })));
-    return `<section class="hero"><span class="eyebrow">Rewatch</span><h1>Worth seeing again</h1>
+    return `<div class="pagehead"><section class="hero"><span class="eyebrow">Rewatch</span><h1>Worth seeing again</h1>
         <p class="lede small">Only films you rated 3★ or more, favouring ones you haven't seen in a while. Good for sharing.</p></section>
-      <div class="row"><span class="spacer"></span><button class="chip" data-rwshuffle>↻ New picks</button></div>
+      <div class="row"><span class="spacer"></span><button class="chip" data-rwshuffle>↻ New picks</button></div></div>
       ${R.error ? `<p class="small muted">Couldn't reach the PC.</p>` : !S.rw ? `<p class="small muted">Picking films…</p>` : ""}
       ${lanes.map((L) => `<div class="hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, it.short, i)).join(""))}</div>`).join("")}`;
   };
@@ -903,9 +903,9 @@
     noteShown(lanes.flatMap((L) => L.items.map((x) => x.id)));
     const secs = [...(D.secs || []), ["play", "Play"]];
     const row = (L) => `<div class="hublane"><h3>${h(L.title)}</h3><p class="lede small">${h(L.blurb)}</p>${rail(L.items.map((it, i) => hubCard(it, it.short, i)).join(""))}</div>`;
-    return `<section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
+    return `<div class="pagehead"><section class="hero"><span class="eyebrow">Discover</span><h1>Find your next film</h1>
         <p class="lede small">${D.owned_only ? `Only the ${D.pool ? D.pool.toLocaleString() + " " : ""}unwatched films already in your Plex: press play tonight.` : `Drawn live from ${D.pool ? D.pool.toLocaleString() : "thousands of"} films that fit you. No film appears twice on this page.`}</p></section>
-      <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off">
+      <input type="search" id="q" placeholder="Search any film" value="${h(S.q)}" autocomplete="off"></div>
       ${S.q.length >= 2 ? searchResults() : ""}
       <div class="dnav">${secs.map(([k, l]) => `<a class="chip" href="#ds-${k}" data-dsec="${k}">${h(l)}</a>`).join("")}<span class="spacer"></span>${ownedPill()}<button class="chip" data-discshuffle>↻ New picks</button></div>
       ${D.error ? `<p class="small muted">Couldn't reach the PC. Pull to refresh.</p>` : !S.dx ? `<p class="small muted">Picking films…</p>` : ""}
@@ -1021,10 +1021,10 @@
     const key = `fp:${role}:${S.favDir}:${min}:${q}`, n = lim(key, 25); const shown = rows.slice(0, n);
     const sc = R.rows.map((r) => (low ? r.score_low : r.score)), lo = Math.min(...sc), hi = Math.max(...sc);
     const meter = (r) => `<div class="meter"><i style="left:${(((low ? r.score_low : r.score) - lo) / (hi - lo || 1)) * 100}%"></i></div>`;
-    return `<p class="lede small">${R.n_people} ${h(R.label.toLowerCase())} you've rated four or more films by, against your overall average of ${fmt(F.your_mean, 2)}★. ${low ? "Least liked: they need to be reliably poor, not just one bad night." : "Ranked by a confidence-adjusted average, so steady excellence beats a lucky handful."} Tap a name for the full case.</p>
+    return `<div class="lead"><div><p class="lede small">${R.n_people} ${h(R.label.toLowerCase())} you've rated four or more films by, against your overall average of ${fmt(F.your_mean, 2)}★. ${low ? "Least liked: they need to be reliably poor, not just one bad night." : "Ranked by a confidence-adjusted average, so steady excellence beats a lucky handful."} Tap a name for the full case.</p>
       <div class="row">${seg("favdir", [["top", "Most loved"], ["low", "Least liked"]], S.favDir)}${seg("favmin", [["4", "4+ films"], ["5", "5+ films"]], String(S.favMin))}</div>
-      <input type="search" id="fq" placeholder="Find ${/^[aeiou]/i.test(R.noun) ? "an" : "a"} ${h(R.noun)}" value="${h(S.q)}" autocomplete="off">
-      <div class="panel">${peerHist(R, shown.slice(0, 10), low)}</div>
+      <input type="search" id="fq" placeholder="Find ${/^[aeiou]/i.test(R.noun) ? "an" : "a"} ${h(R.noun)}" value="${h(S.q)}" autocomplete="off"></div>
+      <div class="panel">${peerHist(R, shown.slice(0, 10), low)}</div></div>
       <div class="plain">${shown.map((r, k) => { const open = S.open[`fp:${role}:${r.id}`];
         return `<button class="prow${k < 3 && !q ? " top3" : ""}${low ? " low" : ""}" data-fp="${role}:${r.id}" aria-expanded="${!!open}"><span class="rk">${k + 1}</span><div class="nm"><b>${r.pantheon ? `<span class="star">★</span> ` : ""}${h(r.name)}</b><span>${r.n} films · avg ${fmt(r.mean, 2)}★ · ${pct(r.hit4)} at 4★+</span>${meter(r)}</div><div class="sc"><b>${fmt(low ? r.score_low : r.score, 2)}</b><small>${low ? "bottom " + Math.max(1, Math.round((1 - r.pct) * 100)) + "%" : "top " + Math.max(1, Math.round((1 - r.pct) * 100)) + "%"}</small></div></button>${open ? fpDetail(role, r) : ""}`; }).join("") || `<div class="empty">No one matches.</div>`}</div>
       ${moreBtn(key, shown.length, rows.length, 25)}
@@ -1071,15 +1071,15 @@
     const P = S.b.profile, st = P.stats, PA = S.b.pantheon || {};
     return `<section class="hero"><span class="eyebrow">${h(S.b.meta.user)}</span><h1>Who you are as a viewer</h1>
         <p class="lede">${st.n.toLocaleString()} films, ${st.fives} at five stars. You rate ${pct(st.share4)} of what you watch 4★ or higher. Beyond the US you watch most from ${h(st.top_countries.join(", "))}.</p></section>
-      ${P.favorites.length ? `<div class="section"><h2>Your four</h2>${reel(P.favorites)}</div>` : ""}
-      ${controlsView()}
+      <div class="split">${P.favorites.length ? `<div class="section"><h2>Your four</h2>${reel(P.favorites)}</div>` : ""}
+      <div>${controlsView()}</div></div>
       <div class="section"><h2>What it believes about you</h2><p class="lede small">Learned from your ratings: the traits that lift them most after accounting for everything else. If it's wrong, say so: <b>Not me</b> cancels it out, More and Less push it further.</p>
-        ${P.defining.map((d) => beliefRow(d, "def")).join("")}</div>
-      ${P.trusted.length ? `<div class="section"><h2>Filmmakers you trust most</h2>${P.trusted.map((t) => `<div class="panel stack"><div class="row"><b>${h(t.name)}</b><span class="spacer"></span><span class="small muted">${t.n} films · ${fmt(t.mean, 2)}★</span>${ruleBtns("person:" + t.name, t.name)}</div>${reel(t.films)}</div>`).join("")}</div>` : ""}
-      ${PA.members?.length ? `<div class="section"><h2>Directors you love</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="forme" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
-      ${P.fives.length ? `<div class="section"><h2>Recent five-star films</h2>${reel(P.fives.slice(0, 20))}</div>` : ""}
-      ${P.words.length ? `<div class="section"><h2>In your own words</h2>${P.words.map((w) => `<div class="stack" style="gap:6px"><p class="big-quote">“${h(w.q)}”</p><button class="small muted" data-film="${w.id}" style="background:none;border:0;text-align:left;padding:0 0 0 15px">${h(w.t)} · ${fmt(w.r, 1)}★</button></div>`).join("")}</div>` : ""}
-      ${P.aversions.length ? `<div class="section"><h2>What it thinks doesn't work for you</h2>${P.aversions.map((a) => beliefRow(a, "av")).join("")}</div>` : ""}
+        <div class="cards">${P.defining.map((d) => beliefRow(d, "def")).join("")}</div></div>
+      ${P.trusted.length ? `<div class="section"><h2>Filmmakers you trust most</h2><div class="cards">${P.trusted.map((t) => `<div class="panel stack"><div class="row"><b>${h(t.name)}</b><span class="spacer"></span><span class="small muted">${t.n} films · ${fmt(t.mean, 2)}★</span>${ruleBtns("person:" + t.name, t.name)}</div>${reel(t.films)}</div>`).join("")}</div></div>` : ""}
+      <div class="split">${PA.members?.length ? `<div class="section"><h2>Directors you love</h2><p class="lede small">${PA.members.length} filmmakers you named. ${PA.signature?.length ? "What unites them: " + h(PA.signature.slice(0, 6).join(", ")) + "." : ""}</p><button class="btn" data-tab="forme" data-taste-go="pantheon">Explore your pantheon</button></div>` : ""}
+      ${P.fives.length ? `<div class="section"><h2>Recent five-star films</h2>${reel(P.fives.slice(0, 20))}</div>` : ""}</div>
+      ${P.words.length ? `<div class="section"><h2>In your own words</h2><div class="cards">${P.words.map((w) => `<div class="stack" style="gap:6px"><p class="big-quote">“${h(w.q)}”</p><button class="small muted" data-film="${w.id}" style="background:none;border:0;text-align:left;padding:0 0 0 15px">${h(w.t)} · ${fmt(w.r, 1)}★</button></div>`).join("")}</div></div>` : ""}
+      ${P.aversions.length ? `<div class="section"><h2>What it thinks doesn't work for you</h2><div class="cards">${P.aversions.map((a) => beliefRow(a, "av")).join("")}</div></div>` : ""}
       <div class="section"><h2>Your scale</h2><div class="panel">${histogram(S.b.rated.map((r) => myRating(r.id) ?? r.r))}</div></div>`;
   };
 
@@ -1265,7 +1265,7 @@
         ${sizeAsk(j)}<div class="row">${j.where ? `<button class="btn" data-reveal="${h(j.id)}">Show in folder</button>` : ""}${busy || j.status === "paused" ? `<button class="btn${j.rush ? " primary" : ""}" data-rush="${h(j.id)}" data-on="${j.rush ? 0 : 1}" title="${j.rush ? "Let it queue like any other film" : "Download this one first: every other film waits for it"}">${j.rush ? "Rushed ✓" : "Rush"}</button>` : ""}${busy ? `<button class="btn" data-pause="${h(j.id)}">Pause</button>` : ""}${j.status === "paused" ? `<button class="btn primary" data-resume="${h(j.id)}">Resume</button>` : ""}${busy || j.status === "paused" ? `<button class="btn" data-plexcancel="${h(j.id)}">Stop</button>` : ""}${j.status === "failed" || j.status === "cancelled" ? `<button class="btn primary" data-retry="${h(j.id)}">Retry</button>` : ""}</div></article>`; };
     const live = (j) => PLEX_ACTIVE.has(j.status) || j.status === "paused" || j.status === "asking";
     const act = js.filter(live).sort((a, b) => (b.status === "asking") - (a.status === "asking")), rest = js.filter((j) => !live(j));
-    return head + (act.length ? `<h2 class="sec-h">On the way (${act.length})</h2>${act.map(row).join("")}` : "") + (rest.length ? `<h2 class="sec-h">Finished</h2>${rest.slice(0, 30).map(row).join("")}` : "");
+    return head + (act.length ? `<h2 class="sec-h">On the way (${act.length})</h2><div class="cards dls">${act.map(row).join("")}</div>` : "") + (rest.length ? `<h2 class="sec-h">Finished</h2><div class="cards dls">${rest.slice(0, 30).map(row).join("")}</div>` : "");
   };
   V.health = () => {
     const d = S.health;
@@ -1281,7 +1281,7 @@
       <div class="hbar"><i style="width:${Math.round((x.progress || 0) * 100)}%"></i></div></div>`).join("");
     return `${S.noData ? `<div class="panel small muted">Your recommendations are still being built; the other tabs appear when that finishes.</div>` : ""}<section class="hero"><span class="eyebrow">Plex · checked every ${d.interval}s</span><h1>${worst ? (worst.level === "bad" ? "Needs attention" : "Running, with things to improve") : "All good"}</h1>
         <p class="lede small">Plex ${h(sv.version || "?")} · ${sv.plex_pass ? "Plex Pass" : "no Plex Pass"} · Remote Access ${h(sv.remote_access || "?")} · ${h((sv.gpus || []).join(", "))}</p></section>
-      ${autoView()}
+      <div class="board">${autoView()}
       <div class="section"><h2>Right now</h2>
         <div class="stats"><div class="stat"><b>${(n.sessions || []).length}</b><span>streams</span></div><div class="stat"><b>${pc.cpu_pct != null ? Math.round(pc.cpu_pct) + "%" : "–"}</b><span>CPU (Plex ${pc.plex_cpu_pct ?? "–"}%)</span></div><div class="stat"><b>${pc.net_out_mbps ?? "–"}</b><span>Mbps out</span></div><div class="stat"><b>${pc.mem_pct != null ? Math.round(pc.mem_pct) + "%" : "–"}</b><span>memory</span></div></div>
         ${sess || `<div class="panel small muted">Nobody is watching right now.</div>`}</div>
@@ -1289,13 +1289,13 @@
       <div class="section"><h2>Last hour</h2><div class="panel">${spark(H.map((x) => x.cpu), 100, "CPU %")}${spark(H.map((x) => x.net_out), 0, "Upload Mbps")}${spark(H.map((x) => x.disk_read), 0, "Disk read MB/s")}${spark(H.map((x) => x.streams), 0, "Streams")}</div></div>
       <div class="section"><h2>Drives</h2><div class="panel small">${(pc.drives || []).map((x) => `<div class="row"><b>${h(x.drive)}</b><span>${x.free_gb} GB free of ${x.total_gb} (${x.free_pct}%)</span></div>`).join("")}</div></div>
       <div class="section"><h2>Devices on Tailscale</h2><div class="panel small">${(n.tailscale || []).map((p) => `<div class="row"><b>${h(p.name)}</b><span>${p.online ? (p.direct ? "direct connection" : "via relay " + h(p.relay || "")) : "offline"}</span></div>`).join("") || "None"}</div></div>
-      <div class="section"><h2>Past lag and buffering</h2>${(d.incidents || []).length ? d.incidents.slice(0, 20).map((i) => `<div class="panel small"><b>${h(t(i.t))}</b>${i.findings.map((f) => `<p>${h(f.title)}. ${h(f.why)} <b>Fix:</b> ${h(f.fix)}</p>`).join("")}</div>`).join("") : `<div class="panel small muted">No buffering or slow transcodes recorded yet. Every one is logged here with its cause.</div>`}</div>`;
+      <div class="section"><h2>Past lag and buffering</h2>${(d.incidents || []).length ? d.incidents.slice(0, 20).map((i) => `<div class="panel small"><b>${h(t(i.t))}</b>${i.findings.map((f) => `<p>${h(f.title)}. ${h(f.why)} <b>Fix:</b> ${h(f.fix)}</p>`).join("")}</div>`).join("") : `<div class="panel small muted">No buffering or slow transcodes recorded yet. Every one is logged here with its cause.</div>`}</div></div>`;
   };
   V.lab = () => {
     const b = S.b, v = b.validation, L = b.ledger, t = v?.temporal, PA = b.pantheon?.accuracy;
     const R = v?.rolling; const ms = R ? Object.entries(R.mean_mae) : []; const best = Math.min(...ms.map(([, x]) => x));
     const logs = [...latestBy(["rate", "seen"]).values()], W = b.shown || { lists: [] };
-    return `<section class="hero"><span class="eyebrow">Lab · model ${h(b.meta.version)}</span><h1>Is it right?</h1></section>
+    return `<section class="hero"><span class="eyebrow">Lab · model ${h(b.meta.version)}</span><h1>Is it right?</h1></section><div class="board">
       ${R ? `<div class="section"><h2>Forward-in-time test</h2><p class="lede small">Trained only on films you'd watched before each cutoff, then asked to predict the next batch. Lower error is better.</p>
         <div class="stats"><div class="stat"><b>${fmt(R.mean_mae["E ensemble (M1+M2+kNN)"])}</b><span>average error (★)</span></div><div class="stat"><b>${pct(R.mean_top20_hit)}</b><span>top-20 picks rated 4★+ (base ${pct(R.base_rate_4plus)})</span></div><div class="stat"><b>${pct(R.mean_coverage80)}</b><span>inside 80% range</span></div></div>
         <div class="panel scroll-x"><table><thead><tr><th>Model</th><th class="n">avg</th>${R.windows.map((w) => `<th class="n">${h(w.from.slice(0, 7))}</th>`).join("")}</tr></thead><tbody>${ms.map(([k, x]) => `<tr class="${x === best ? "best" : ""}"><td>${h(k)}</td><td class="n">${fmt(x, 3)}</td>${R.windows.map((w) => `<td class="n">${fmt(w.mae[k], 3)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></div>` : ""}
@@ -1312,7 +1312,7 @@
       <div class="section"><h2>Sync</h2><div class="panel stack small">${S.server ? `<span>Connected to your PC. Logs from this phone are saved there.</span><div class="row"><button class="btn primary" data-job="sync">Sync Letterboxd &amp; retrain</button><button class="btn" data-job="full">Full rebuild</button></div><span id="jobstatus" class="muted"></span>` : `<span>${window.__BUNDLE__ ? "Snapshot copy: logs are kept privately with this page." : "No server detected."}</span>`}</div></div>
       ${b.meta.pool_excluded ? `<div class="section"><h2>What's never recommended</h2><div class="panel small">${Object.entries(b.meta.pool_excluded).map(([k, n]) => `${h(k)}: ${n}`).join(" · ")}</div></div>` : ""}
       <div class="section"><h2>Data &amp; AI</h2><div class="plain scroll-x"><table><tbody>${(b.meta.features || []).map((c) => `<tr><td><b>${h(c.name)}</b><br><span class="small muted">${h(c.description)}</span></td><td><span class="status ${c.active ? "robust" : "weak"}">${c.active ? "active · free" : c.cost === "free" ? "optional" : "off · would cost"}</span></td></tr>`).join("")}</tbody></table></div>
-      <p class="small muted">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></div>`;
+      <p class="small muted">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></div></div>`;
   };
   V.blindspots = () => window.CinemaBlindspots
     ? window.CinemaBlindspots.render({ h, plexBtn, tokenHeader, toast, rerender: render })
@@ -1338,14 +1338,14 @@
     const html = `<div class="grab"><button aria-label="Close" data-close></button></div><div class="stack">
       ${(f?.b || it?.b) ? `<div class="sheet-bd" style="background-image:url('${IMG}w780${f?.b || it?.b}')"></div>` : ""}
       <div class="film-head">${poster({ id, t, p: base.p }, 96, "w342")}<div class="stack" style="gap:6px"><span class="eyebrow">${h(y)}${f?.rt ? " · " + f.rt + " min" : ""}${f?.c?.length ? " · " + h(f.c.join(", ")) : ""}</span><h2>${h(t)}</h2>${crew.director?.length ? `<span class="small">Directed by ${h(crew.director.join(", "))}</span>` : ""}</div></div>
-      ${plexPanel(id, t, y)}
+      <div class="fs-col">${plexPanel(id, t, y)}
       ${seen ? `<div class="panel"><div class="bigpred"><b>${fmt(mine, 1)}★</b><span class="muted">your rating${r?.nv > 1 ? ` · seen ${r.nv} times` : ""}${r?.d ? " · first logged " + h(r.d) : ""}</span></div>${recent ? `<p class="small muted" style="margin:6px 0 0">Forecast before you watched: ${fmt(recent.pred, 1)}★.</p>` : r?.oof ? `<p class="small muted" style="margin:6px 0 0">Model estimate without seeing your rating: ${fmt(r.oof, 1)}★.</p>` : ""}</div>` : ""}
       ${Number.isFinite(p?.mu) && !seen ? `<div class="panel stack"><span class="eyebrow">Predicted rating · what the app expects you to give this film</span><div class="bigpred"><b>${fmt(p.mu, 1)}★</b><span class="mono">80% range ${fmt(p.lo, 1)}–${fmt(p.hi, 1)}</span></div>${strip(p.lo, p.hi, p.mu)}${p.upd ? `<span class="updated">Adjusted ${sgn(p.upd, 2)}★ on this phone</span>` : ""}
         ${(p.rules || []).filter(r => !reasons.includes(r)).map(r => `<span class="small muted">${h(r)}</span>`).join("")}</div>` : ""}
       ${reasons.length ? `<div class="panel"><span class="eyebrow">Why it's here</span><ul class="why-list">${reasons.map((x) => `<li>${h(x)}</li>`).join("")}</ul></div>` : ""}
       ${ex && (ex.for.length || ex.against.length) ? `<div class="panel stack"><span class="eyebrow">What the model weighs</span><div class="reasons">${ex.for.map((x) => `<div class="reason"><span class="v p">${sgn(x.v)}</span><span>${h(x.label)}</span>${tier(x.tier)}</div>`).join("")}${ex.against.map((x) => `<div class="reason"><span class="v n">${sgn(x.v)}</span><span>${h(x.label)}</span>${tier(x.tier)}</div>`).join("")}</div></div>` : ""}
       ${it?.notes?.length ? `<div class="panel stack"><span class="eyebrow">Before you press play</span>${it.notes.map((n) => `<p class="note-era">${h(n)}</p>`).join("")}</div>` : ""}
-      <div class="panel form"><span class="eyebrow">${seen ? "Log it again" : "Log it"}</span>
+      </div><div class="fs-col"><div class="panel form"><span class="eyebrow">${seen ? "Log it again" : "Log it"}</span>
         <label for="ldate">Date watched<input type="date" id="ldate" value="${today()}" max="${today()}"></label>
         <div class="stars" role="group" aria-label="Rating">${Array.from({ length: 10 }, (_, i) => (i + 1) / 2).map((v) => `<button data-star="${v}" aria-pressed="false">${v % 1 ? "½" : v}</button>`).join("")}</div>
         <label class="toggle"><input type="checkbox" id="lrw" ${seen ? "checked" : ""}> Rewatch</label>
@@ -1356,10 +1356,10 @@
       ${f ? `<div class="panel stack"><span class="eyebrow">Facts ${tier("T1")}</span><dl class="kv">${[["Director", crew.director], ["Writer", crew.writer], ["Cinematography", crew.dop], ["Editing", crew.editor], ["Music", crew.composer], ["Cast", f.cast], ["Genre", f.g]].filter(([, v]) => v?.length).map(([k, v]) => `<dt>${k}</dt><dd>${h(v.join(", "))}</dd>`).join("")}</dl>${f.ov ? `<p class="small" style="margin:0">${h(f.ov)}</p>` : ""}</div>
         ${f.concepts?.length ? `<div class="panel stack"><span class="eyebrow">Crowd-derived traits ${tier("T2d")}</span>${f.concepts.map((c) => `<div class="small"><b>${h(c.c)}</b> <span class="muted">from tags: ${h(c.ev.join(", "))}</span></div>`).join("")}</div>` : ""}` : ""}
       ${it?.like?.length ? `<div class="stack"><span class="eyebrow">Close to films you loved</span>${reel(it.like)}</div>` : ""}
-      <a class="small muted" href="https://www.themoviedb.org/movie/${id}" target="_blank" rel="noopener">TMDB ↗</a></div>`;
+      <a class="small muted" href="https://www.themoviedb.org/movie/${id}" target="_blank" rel="noopener">TMDB ↗</a></div></div>`;
     closeSheet();
     const scrim = document.createElement("div"); scrim.className = "scrim"; scrim.dataset.close = "";
-    const sh = document.createElement("div"); sh.className = "sheet"; sh.setAttribute("role", "dialog"); sh.setAttribute("aria-label", t); sh.innerHTML = html; sh.dataset.id = id; sh.dataset.title = t; sh.dataset.year = y || "";
+    const sh = document.createElement("div"); sh.className = "sheet film-sheet"; sh.setAttribute("role", "dialog"); sh.setAttribute("aria-label", t); sh.innerHTML = html; sh.dataset.id = id; sh.dataset.title = t; sh.dataset.year = y || "";
     document.body.append(scrim, sh); document.body.classList.add("sheet-open"); sh.querySelector("[data-close]").focus({ preventScroll: true }); swipe(sh);
   }
   function openTrait(col, name) {
@@ -1406,8 +1406,14 @@
     if ($(".tabs").innerHTML !== tabsHtml) $(".tabs").innerHTML = tabsHtml;
     if (S.b) $(".edge").textContent = `${S.b.meta.n_pool.toLocaleString()} unseen · ${S.b.meta.version.slice(0, 8)}`;
     document.querySelectorAll(".labbtn").forEach((b) => b.setAttribute("aria-current", S.tab === b.dataset.tab ? "page" : "false"));
+    fitRails();
     window.scrollTo(0, y);
   }
+  function fitRails() {
+    const all = [...document.querySelectorAll(".rail-wrap")]; const fits = all.map((w) => { const r = w.querySelector(".rail"); return r.scrollWidth <= r.clientWidth + 4; });
+    all.forEach((w, i) => w.classList.toggle("fits", fits[i]));
+  }
+  let fitTimer = null; window.addEventListener("resize", () => { clearTimeout(fitTimer); fitTimer = setTimeout(fitRails, 150); });
   function go(tab) { if (tab !== "next") setAmbient(null); S.tab = tab; S.q = ""; store.set("cinema.tab2", tab); if (tab === "health") S.health = null; if (tab === "downloads") refreshPlex(); render(); window.scrollTo(0, 0); }
   // open/close a detail panel in place instead of re-rendering the whole page
   function toggleInline(el, key, make) {

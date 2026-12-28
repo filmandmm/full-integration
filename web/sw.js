@@ -1,7 +1,7 @@
 ﻿// Offline cache. Everything is network-first so a new version on the PC shows up on the next open;
 // the cached copy is only used when the PC can't be reached. Old caches are deleted on activate.
-const C = "cinema-v24";
-const SHELL = ["./", "index.html", "styles.css", "app.js", "manifest.webmanifest", "icon.svg"];
+const C = "cinema-v25";
+const SHELL = ["./", "index.html", "styles.css", "app.js", "blindspots.js", "manifest.webmanifest", "icon.svg"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(C).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) => e.waitUntil(
   caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== C).map((k) => caches.delete(k)))).then(() => self.clients.claim())));

@@ -186,7 +186,7 @@ def test_discover_in_my_plex_drops_the_owned_penalty_and_filters(monkeypatch):
 def _serve():
     from cinema.server import Handler
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_port}"
 
 

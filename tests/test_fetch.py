@@ -35,7 +35,7 @@ def srv(monkeypatch):
                 st["cut"].discard(a); body = body[:1000]      # the connection drops part-way, once
             self.wfile.write(body)
     s = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     st["url"] = f"http://127.0.0.1:{s.server_port}"
     yield st
     s.shutdown()

@@ -113,7 +113,7 @@ def fake(tmp_path, monkeypatch):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     srv.movies = str(tmp_path / "Movies")
     (tmp_path / "Movies").mkdir()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     from cinema.acquire import jobs, torbox
     monkeypatch.setattr(torbox, "BASE", base + "/v1/api")

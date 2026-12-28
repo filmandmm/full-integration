@@ -317,7 +317,7 @@ def test_startup_problems_show_in_the_plex_status(monkeypatch):
         raise OSError("offline test")
     monkeypatch.setattr(autopilot, "library", offline)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/api/plex/status", timeout=10) as r:
             d = json.loads(r.read())

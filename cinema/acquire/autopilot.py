@@ -693,22 +693,30 @@ def _owed_language(lang: str | None, so_far: list[str]) -> float:
     return max(-1.0, min(1.0, 1 - sum((x == "en") == en for x in so_far) / (share * (len(so_far) + 8))))
 
 
-def _sim(a: dict, b: dict) -> float:
+def _feat(a: dict) -> tuple:
+    """What _sim compares, worked out once per film: plan() compares each candidate with every recent pick."""
+    y = _year_int(a.get("y"))
+    return (frozenset(a.get("dir") or ()), (a.get("c") or [None])[0], y // 10 if y else None,
+            a.get("l") or None, frozenset(a.get("g") or ()))
+
+
+def _sim_feat(fa: tuple, fb: tuple) -> float:
     s = 0.0
-    if set(a.get("dir") or []) & set(b.get("dir") or []):
+    if fa[0] and not fa[0].isdisjoint(fb[0]):
         s += 1.0
-    ca, cb = (a.get("c") or [None])[0], (b.get("c") or [None])[0]
-    if ca and ca == cb and ca != "US":        # as on the other pages, only the US may come up often
+    if fa[1] and fa[1] == fb[1] and fa[1] != "US":        # as on the other pages, only the US may come up often
         s += 0.45
-    ya, yb = _year_int(a.get("y")), _year_int(b.get("y"))
-    if ya and yb and ya // 10 == yb // 10:
+    if fa[2] is not None and fa[2] == fb[2]:
         s += 0.3
-    if a.get("l") and a.get("l") == b.get("l"):
+    if fa[3] and fa[3] == fb[3]:
         s += 0.2
-    ga, gb = set(a.get("g") or []), set(b.get("g") or [])
-    if ga and gb:
-        s += 0.5 * len(ga & gb) / len(ga | gb)
+    if fa[4] and fb[4]:
+        s += 0.5 * len(fa[4] & fb[4]) / len(fa[4] | fb[4])
     return s
+
+
+def _sim(a: dict, b: dict) -> float:
+    return _sim_feat(_feat(a), _feat(b))
 
 
 def _why(f: dict, lib: dict, picked: list[dict]) -> str:
@@ -790,33 +798,48 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
     picked: list[dict] = []
     chosen: set[int] = set()
     pool = cands[:800]
+    # Everything about a candidate that doesn't depend on what's been picked so far is worked out once, not once per pick.
+    # red (closeness to the nearest recent or picked film) only grows as picks are added, so it's kept as a running max:
+    # each round compares a candidate with the one new pick instead of with all ~100 recent films again.
+    fixed, red = [], []
+    recent_feats = [_feat(p) for p in recent]
+    for f in pool:
+        stars = (f["mu"] - lo_) / span
+        rel = 0.5 * f["page"] + 0.5 * stars if "page" in f else stars    # a page's top film is only as good as its rating
+        new = _recent_year(f.get("y")) and _digital(f["id"])
+        c = (f.get("c") or [None])[0]
+        nov = 0.5 if c == "US" else (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
+        fy = _year_int(f.get("y"))
+        dnov = 1.0 if new else (1.0 - min(1.0, 6 * _lib_share(lib, "decades", fy // 10 * 10))) if fy else 0.3
+        ff = _feat(f)
+        fixed.append((f, ff, _kind(f["id"]), f.get("l"), new, (1 - lam) * rel, lam * (0.5 * nov + 0.25 * dnov),
+                      WATCHLIST_BONUS if f.get("wl") and S["include_watchlist"] else 0))
+        red.append(max([_sim_feat(ff, rf) for rf in recent_feats] or [0.0]))
+    kinds = [_kind(x["tmdb"] if "tmdb" in x else x["id"]) for x in recent]
+    langs = [x["l"] for x in recent if x.get("l")]
+    news = [_recent_year(x.get("y") if x.get("y") is not None else x.get("year")) for x in recent]
     for _ in range(min(n, len(pool))):
-        best, best_s = None, -math.inf
-        kinds = [_kind(x["tmdb"] if "tmdb" in x else x["id"]) for x in recent + picked]
-        langs = [x["l"] for x in recent + picked if x.get("l")]
-        news = [_recent_year(x.get("y") if x.get("y") is not None else x.get("year")) for x in recent + picked]
-        for f in pool:
+        best, best_i, best_s = None, -1, -math.inf
+        for i, (f, _ff, kind, lang, new, t_rel, t_nov, t_wl) in enumerate(fixed):
             if f["id"] in chosen:
                 continue
-            stars = (f["mu"] - lo_) / span
-            rel = 0.5 * f["page"] + 0.5 * stars if "page" in f else stars    # a page's top film is only as good as its rating
-            new = _recent_year(f.get("y")) and _digital(f["id"])
-            red = max([_sim(f, p) for p in picked + recent] or [0.0])
-            c = (f.get("c") or [None])[0]
-            nov = 0.5 if c == "US" else (1.0 - min(1.0, 8 * _lib_share(lib, "countries", c))) if c else 0.3
-            fy = _year_int(f.get("y"))
-            dnov = 1.0 if new else (1.0 - min(1.0, 6 * _lib_share(lib, "decades", fy // 10 * 10))) if fy else 0.3
-            s = (0.6 * lam * (_owed(_kind(f["id"]), kinds) + _owed_language(f.get("l"), langs)) + 0.6 * _owed_new(new, news)
-                 + (1 - lam) * rel - lam * 0.6 * red + lam * (0.5 * nov + 0.25 * dnov)
-                 + (WATCHLIST_BONUS if f.get("wl") and S["include_watchlist"] else 0))
+            # the same sum, in the same order, as before it was split up: a reordered float sum can flip a near-tie
+            s = (0.6 * lam * (_owed(kind, kinds) + _owed_language(lang, langs)) + 0.6 * _owed_new(new, news)
+                 + t_rel - lam * 0.6 * red[i] + t_nov + t_wl)
             if s > best_s:
-                best, best_s = f, s
+                best, best_i, best_s = f, i, s
         if best is None:
             break
-        if _recent_year(best.get("y")) and _digital(best["id"]):
+        if fixed[best_i][4]:
             best = {**best, "new": True}
         picked.append(best)
         chosen.add(best["id"])
+        kinds.append(_kind(best["tmdb"] if "tmdb" in best else best["id"]))
+        if best.get("l"):
+            langs.append(best["l"])
+        news.append(_recent_year(best.get("y") if best.get("y") is not None else best.get("year")))
+        bf = fixed[best_i][1]
+        red = [max(r, _sim_feat(ff, bf)) for r, (_f, ff, *_rest) in zip(red, fixed)]
     return [{**{k: f.get(k) for k in ("id", "t", "y", "p", "mu", "lo", "hi", "c", "g", "dir", "l", "wl", "new")},
              "why": _why(f, lib, picked[:i])} for i, f in enumerate(picked)]
 

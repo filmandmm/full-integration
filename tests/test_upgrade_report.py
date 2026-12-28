@@ -49,7 +49,7 @@ def web(monkeypatch):
             self.send_header("Content-Length", str(len(body))); self.end_headers()
             self.wfile.write(body)
     s = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     st["url"] = f"http://127.0.0.1:{s.server_port}/f"
     yield st
     s.shutdown()
@@ -268,7 +268,7 @@ def srv(monkeypatch):
     from cinema import server
     monkeypatch.delenv("CINEMA_TOKEN", raising=False)
     s = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     yield f"http://127.0.0.1:{s.server_address[1]}"
     s.shutdown()
 

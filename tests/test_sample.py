@@ -4,14 +4,11 @@ CINEMA_HOME pointing at a temp copy of the sample, because the app's paths are f
 and a copy because the pages write their own state (shown films, caches) beside the bundle."""
 import csv
 import json
-import os
 import shutil
-import subprocess
-import sys
-import textwrap
 from pathlib import Path
 
 import pytest
+from conftest import run_in_sample
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "tests" / "sample"
@@ -22,16 +19,6 @@ def home(tmp_path):
     h = tmp_path / "sample"
     shutil.copytree(SAMPLE, h)
     return h
-
-
-def run_in_sample(home: Path, code: str) -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in ("TMDB_API_KEY", "LETTERBOXD_USER", "CINEMA_TOKEN",
-                                                              "PLEX_URL", "PLEX_TOKEN", "TORBOX_API_KEY")}
-    env["CINEMA_HOME"] = str(home)
-    r = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], cwd=ROOT, env=env, capture_output=True,
-                       text=True, timeout=600)
-    assert r.returncode == 0, r.stderr[-3000:]
-    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 def test_sample_is_made_up_and_complete():
@@ -58,23 +45,8 @@ def test_cinema_home_moves_only_personal_paths(home):
     assert got["web"] == str(ROOT / "web") and got["catalog"] == str(ROOT / "catalog")
 
 
-def test_recommender_pages_run_on_the_sample(home):
-    got = run_in_sample(home, """
-        import json
-        from cinema import explore, genres, nextup, taste
-        from cinema.nextup import _embeddings, live_seen
-        nx = nextup.report()
-        ds = explore.lanes("")
-        gs = genres.summary()
-        g1 = genres.one(gs["genres"][0]["g"])
-        ids = [int(i) for i in _embeddings()["pool"]["ids"]]
-        P = taste.pool_adjustments(ids)
-        prof = {**taste.load(), **P}
-        print(json.dumps({"last": nx["last"]["t"], "next": len(nx["items"]),
-                          "next_ids": [i["id"] for i in nx["items"]], "lanes": len(ds["lanes"]),
-                          "genres": len(gs["genres"]), "genre_items": len(g1.get("recs") or []),
-                          "profile_keys": sorted(prof)}))
-    """)
+def test_recommender_pages_run_on_the_sample(sample_pages):
+    got = sample_pages["direct"]
     assert got["last"] and got["next"] >= 10
     assert len(set(got["next_ids"])) == len(got["next_ids"])
     assert got["lanes"] >= 5
@@ -82,21 +54,9 @@ def test_recommender_pages_run_on_the_sample(home):
     assert "blocked" in got["profile_keys"]
 
 
-def test_server_serves_the_sample_bundle_and_pages(home):
-    got = run_in_sample(home, """
-        import json, threading, urllib.request
-        from cinema.server import Handler, _Server
-        srv = _Server(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        out = {}
-        for path in ("/data/bundle.json", "/api/next", "/api/discover", "/api/genres", "/api/taste"):
-            with urllib.request.urlopen(base + path, timeout=300) as r:
-                out[path] = [r.status, len(json.loads(r.read()))]
-        srv.shutdown()
-        print(json.dumps(out))
-    """)
-    for path, (status, n) in got.items():
+def test_server_serves_the_sample_bundle_and_pages(sample_pages):
+    assert set(sample_pages["served"]) == {"/data/bundle.json", "/api/next", "/api/discover", "/api/genres", "/api/taste"}
+    for path, (status, n) in sample_pages["served"].items():
         assert status == 200 and n > 0, path
 
 

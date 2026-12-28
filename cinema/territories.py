@@ -4,6 +4,7 @@ Discover rows a territory to explore. A film can sit in several. Rules, not gues
 """
 from __future__ import annotations
 
+import functools
 import re
 
 from . import nextup
@@ -20,10 +21,19 @@ def _num(v):
         return 0.0
 
 
+_STEMS = ("philosoph", "metaphys", "hallucinat", "spiritual", "unemploy", "existential")   # may run on: "philosophy"
+
+
+@functools.lru_cache(maxsize=None)
+def _rx(w: str):
+    """A word's start-of-word pattern, and its end-of-word one (None where the word may run on)."""
+    end = None if not w.isalpha() or w.endswith(_STEMS) else re.compile(re.escape(w) + r"(?![a-z])")
+    return re.compile(r"(?<![a-z])" + re.escape(w)), end
+
+
 def _has(kw, *words):
     """Whole-word match inside TMDB keywords ("band" must not match "husband"; "god" not "godfather")."""
-    return any(re.search(r"(?<![a-z])" + re.escape(w), k) and (not w.isalpha() or re.search(re.escape(w) + r"(?![a-z])", k) or w.endswith(("philosoph", "metaphys", "hallucinat", "spiritual", "unemploy", "existential")))
-               for k in kw for w in words)
+    return any(start.search(k) and (end is None or end.search(k)) for k in kw for start, end in map(_rx, words))
 
 
 T = [

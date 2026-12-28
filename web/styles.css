@@ -774,6 +774,8 @@ body { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(
 /* ===== Desktop: sidebar and full-width pages ===== */
 .shell, .fs-col, .split, .split > div:not([class]), .lead, .lead > div:not([class]) { display: contents; }
 .labbtn svg { display: none; }
+/* five buttons beside the name on a phone, with room for a download count */
+@media (max-width: 400px) { .top { gap: 3px; padding-inline: 10px; } .top .brand { font-size: 19px; letter-spacing: 0; } .top .labbtn { padding: 6px 4.5px; letter-spacing: -.02em; } }
 .cards, .pagehead { display: flex; flex-direction: column; gap: 12px; }
 .pagehead { gap: 0; }
 .dls { gap: 0; }

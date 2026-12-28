@@ -99,7 +99,7 @@
   }
   // a page left open keeps its old code after the app is updated: notice the new files and reload, on the same tab
   const webVersion = async () => {
-    const v = await Promise.all(["app.js", "blindspots.js", "styles.css"].map(async (u) => { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return r.ok ? r.headers.get("Last-Modified") : null; }));
+    const v = await Promise.all(["app.js", "blindspots.js", "styles.css", ...["craft.js", "craft-program.js", "craft-audit.js", "craft-forensics.js", "craft.css"].map((f) => "modules/" + f)].map(async (u) => { const r = await fetch(u, { method: "HEAD", cache: "no-store" }); return r.ok ? r.headers.get("Last-Modified") : null; }));
     return v.every(Boolean) ? v.join("|") : null;
   };
   let webSeen = null, webTimer = null;
@@ -1318,6 +1318,14 @@
     ? window.CinemaBlindspots.render({ h, plexBtn, tokenHeader, toast, rerender: render })
     : `<div class="panel"><h2>Blindspots</h2><p class="muted">Blindspots module failed to load.</p></div>`;
 
+  // Craft Studio is its own set of ES modules, fetched the first time its tab is opened.
+  V.craft = () => `<div id="craftplace"><p class="muted">Opening Craft Studio…</p></div>`;
+  async function mountCraft() {
+    const host = { plexBtn, tokenHeader, toast, recent: () => { const f = S.b?.recent?.films?.[0]; return f ? { id: f.id, t: f.t, y: f.y } : null; } };
+    try { const m = await import("./modules/craft.js"); const at = $("#craftplace"); if (at) m.mount(at, host); }
+    catch (e) { console.error(e); const at = $("#craftplace"); if (at) at.innerHTML = `<p>Craft Studio didn't load. Reload the page to try again.</p>`; }
+  }
+
   // ---------------------------------------------------------------- film sheet (log anything)
   function findAny(id) {
     if (NXI.has(id)) { const x = NXI.get(id); return { ...x, reasons: x.why }; }
@@ -1402,6 +1410,7 @@
     if (!S.b && S.tab !== "blindspots") S.tab = "health";       // recommendations not built yet: Plex health & Blindspots still work
     document.body.classList.toggle("bs-wide", S.tab === "blindspots");
     m.innerHTML = V[S.tab]();
+    if (S.tab === "craft") mountCraft();
     const tabsHtml = TABS.map(([k, l, ic]) => `<button data-tab="${k}" aria-current="${S.tab === k ? "page" : "false"}"><svg viewBox="0 0 24 24" aria-hidden="true">${ic}</svg>${l}</button>`).join("");
     if ($(".tabs").innerHTML !== tabsHtml) $(".tabs").innerHTML = tabsHtml;
     if (S.b) $(".edge").textContent = `${S.b.meta.n_pool.toLocaleString()} unseen · ${S.b.meta.version.slice(0, 8)}`;

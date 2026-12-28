@@ -160,6 +160,11 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._events_ok(parse_qs(u.query)):
                 return self._json(401, {"error": "token required"})
             return self._sse(parse_qs(u.query))
+        if u.path.startswith("/api/craft/"):
+            if not self._auth():
+                return self._json(401, {"error": "token required"})
+            from .craft import api as craft
+            return self._json(*craft.get(u.path, parse_qs(u.query)))
         if u.path == "/api/next":
             if not self._auth():
                 return self._json(401, {"error": "token required"})
@@ -355,8 +360,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_POST(self):
-        if not self._auth():
-            return self._json(401, {"error": "token required"})
+        craft_call = self.path.startswith("/api/craft/")
+        if not self._auth():             # Craft Studio answers a wrong token with 403, like a wrong origin
+            return self._json(403 if craft_call else 401, {"error": "token required"})
         if not self._same_origin():      # every POST changes something: refuse other websites' requests outright
             return self._json(403, {"error": "cross-site request refused"})
         try:
@@ -373,6 +379,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(400, {"error": "bad json"})
         if not isinstance(body, dict):      # every endpoint reads named fields: a list or a number used to crash it
             return self._json(400, {"error": "the body must be a JSON object"})
+        if craft_call:
+            from .craft import api as craft
+            return self._json(*craft.post(self.path, body))
         if self.path == "/api/feedback":
             evs = body.get("events", [])
             return self._json(200, {"saved": append_feedback(evs if isinstance(evs, list) else [])})
@@ -555,7 +564,8 @@ PARTS = (("Plex playback watch", "cinema.acquire.watching", "start"),        # n
          ("Add to Plex self-heal", "cinema.acquire.selfheal", "start"),     # failed films are tried again by themselves
          ("Plex health monitor", "cinema.plexhealth", "start"),             # watches Plex every 15 s
          ("Plex autopilot", "cinema.acquire.autopilot", "start"),           # fills Plex from recommendations
-         ("nightly backup", "cinema.backup", "start"))                      # a copy of the app's records on another drive
+         ("nightly backup", "cinema.backup", "start"),                      # a copy of the app's records on another drive
+         ("Craft Studio scanner", "cinema.craft.bitstream", "start"))       # finishes scans you asked for, never during a film
 
 
 def _problems() -> dict[str, str]:
@@ -661,5 +671,10 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
         try:
             from .acquire import store
             store.close_all()
+        except Exception:
+            pass
+        try:
+            from .craft import db as craft_db
+            craft_db.close_all()
         except Exception:
             pass

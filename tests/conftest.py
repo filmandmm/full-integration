@@ -153,6 +153,7 @@ def sample_pages(tmp_path_factory):
         P = taste.pool_adjustments(ids)
         prof = {**taste.load(), **P}
         direct = {"last": nx["last"]["t"], "next": len(nx["items"]),
+                  "flip_reasons": [i["why"] for i in nx["items"] if i.get("lane") == "flip"],
                   "next_ids": [i["id"] for i in nx["items"]], "lanes": len(ds["lanes"]),
                   "genres": len(gs["genres"]), "genre_items": len(g1.get("recs") or []),
                   "profile_keys": sorted(prof)}

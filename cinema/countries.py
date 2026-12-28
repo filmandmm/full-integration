@@ -6,7 +6,7 @@ NAMES = {"US": "United States", "GB": "United Kingdom", "FR": "France", "DE": "G
          "CH": "Switzerland", "AT": "Austria", "PL": "Poland", "CZ": "Czechia", "SK": "Slovakia", "HU": "Hungary",
          "RO": "Romania", "BG": "Bulgaria", "GR": "Greece", "TR": "Turkey", "RU": "Russia", "SU": "Soviet Union",
          "UA": "Ukraine", "GE": "Georgia", "IR": "Iran", "IL": "Israel", "PS": "Palestine", "LB": "Lebanon",
-         "EG": "Egypt", "MA": "Morocco", "TN": "Tunisia", "ZA": "South Africa", "NG": "Nigeria", "SN": "Senegal",
+         "EG": "Egypt", "MA": "Morocco", "TN": "Tunisia", "DZ": "Algeria", "ZA": "South Africa", "NG": "Nigeria", "SN": "Senegal",
          "BR": "Brazil", "AR": "Argentina", "MX": "Mexico", "CL": "Chile", "CO": "Colombia", "PE": "Peru",
          "CU": "Cuba", "UY": "Uruguay", "TH": "Thailand", "PH": "Philippines", "ID": "Indonesia", "MY": "Malaysia",
          "SG": "Singapore", "VN": "Vietnam", "PT": "Portugal", "RS": "Serbia", "HR": "Croatia", "SI": "Slovenia",

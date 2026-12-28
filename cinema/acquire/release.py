@@ -175,6 +175,13 @@ def score(c: dict, prefs: dict | None = None, max_res: int = 2160, max_gb: float
         if v <= -500:
             return -math.inf, ["rejected: cam/telesync"]
         s += v; why.append(f"{p['source']} {v:+.0f}")
+    if p["source"] == "web-dl" and p["res"] == 2160 and c.get("size"):
+        # Among 4K WEB-DLs, reward higher bitrate (e.g., 19-25 GB over 14 GB) without letting bloated rips or WEB-DLs beat Blu-ray
+        gb = (c.get("size") or 0) / 1e9
+        if 10 <= gb <= 40:
+            v = round(min(14.0, max(0.0, (gb - 12.0) * 1.5)), 1)
+            if v:
+                s += v; why.append(f"4k web-dl bitrate ({gb:.1f} GB) {v:+.1f}")
     for e in p["extras"]:
         v = P["extras"].get(e, EXTRA_DEFAULTS.get(e, 0)); s += v
         if v:

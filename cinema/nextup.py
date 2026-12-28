@@ -646,16 +646,37 @@ PACE_W = lambda k: ("fast and kinetic" if k > 1.4 else "genre-paced" if k > 0.7 
                      else "slow and contemplative")
 
 
+# lexicon names that read badly once the underscore is dropped ("love romance")
+THEME_WORD = {"love romance": "love and romance", "society power": "society and power", "spectacle action": "action and spectacle",
+              "violence brutality": "violence", "grief loss": "grief and loss", "humor warmth": "humor and warmth",
+              "existential": "existential questions"}
+
+
+def _themes(xs: list[str]) -> str:
+    ws = [THEME_WORD.get(x, x) for x in xs]
+    return (", " if any(" and " in w for w in ws) else " and ").join(ws)
+
+
+def _pace_change(a: float, b: float) -> str:
+    """How film b's pace compares with film a's, from the register, always in the right direction."""
+    s = b - a
+    return ("much faster" if s > 1.2 else "faster" if s > 0.6 else "much slower" if s < -1.2 else "slower" if s < -0.6
+            else "similar in pace")
+
+
 def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: tuple, used_types: dict) -> tuple[str, str, float] | None:
     """The most surprising, concrete link between the last film and a candidate, written out in full.
     Kinds: the same hands (crew), a rare shared motif, a film you loved that bridges them, a mirrored theme
-    in the opposite register, the crowd pairing them, and two films made the same year a world apart."""
+    in the opposite register, the crowd pairing them, and two films made the same year a world apart.
+    Each sentence says only what was measured here: the pace change in its real direction, and closeness as it is."""
     lt, ct = X.get("t") or "it", d.get("t") or "this"
-    where = lambda f: f"{', '.join((f.get('c') or ['elsewhere'])[:1])}, {f.get('y') or ''}"
+    from .countries import country
+    place = lambda f: country(f["c"][0]) if f.get("c") else ""
+    where = lambda f: ", ".join(str(x) for x in (place(f), f.get("y")) if x) or "year unknown"
     ov = _first_sentence(d.get("ov"))
+    ov = "" if not ov else " " + ov + ("" if ov[-1] in ".!?…" else ".")
     shift = kreg[1] - kreg[0]
-    reg = ("much faster and louder" if shift > 1.2 else "faster, more genre-driven" if shift > 0.6 else
-           "much slower and quieter" if shift < -1.2 else "slower, more art-house" if shift < -0.6 else "a similar register")
+    pace = _pace_change(*kreg)
     opts: list[tuple[str, str, float]] = []
     # 1. the same hands, a different film
     A, B = _people(X["id"]), _people(d["id"])
@@ -666,27 +687,23 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
         said = "; ".join(f"{nm} {ROLE[role]} both" for role, nm in shared[:3])
         lead = shared[0][1]
         short = f"{lead} is in both" if shared[0][0] == "cast" else f"same {ROLE_N[shared[0][0]]}: {lead}"
-        opts.append(("hands", f"{said}. In {ct} ({where(d)}, directed by {', '.join(d.get('dir') or ['someone else'])}) "
-                     f"{'the same face' if shared[0][0] == 'cast' else 'the same craft'} turns up in "
-                     f"{'a ' + reg + ' film' if reg != 'a similar register' else 'another key entirely'}, so back to back you can feel exactly how much of "
-                     f"{lt} was {lead}'s doing. {ov}.", 1.5 + 0.3 * len(shared) + {"cast": 1.0, "dop": 0.8, "composer": 0.8, "writer": 0.6, "editor": 0.4}.get(shared[0][0], 0.1), short))
+        opts.append(("hands", f"{said}. {ct} ({where(d)}, directed by {', '.join(d.get('dir') or ['someone else'])}) is {pace} "
+                     f"{'to' if pace == 'similar in pace' else 'than'} {lt}.{ov}", 1.5 + 0.3 * len(shared) + {"cast": 1.0, "dop": 0.8, "composer": 0.8, "writer": 0.6, "editor": 0.4}.get(shared[0][0], 0.1), short))
     # 2. a rare motif only a handful of films share
     df = _kw_df()
     rare = sorted((k for k in set(X.get("kw") or []) & set(d.get("kw") or []) if df.get(k, 999) <= 60), key=lambda k: df[k])
     if rare:
         k = rare[0]
         more = [x for x in rare[1:3]]
-        opts.append(("motif", f"Both are built around {k}{(' and ' + ', '.join(more)) if more else ''}, which only {df[k]} of the "
-                     f"{len(_cat()):,} films in your catalogue share. {lt} comes at it {PACE_W(kreg[0])}; {ct} ({where(d)}) "
-                     f"takes it somewhere {reg if reg != 'a similar register' else 'else entirely'}. {ov}.", 1.7 + 0.6 * (60 - df[k]) / 60, "also about " + re.sub(r"\s*\(.*?\)", "", k)))
+        opts.append(("motif", f"Both are tagged with {k}{(' and ' + ', '.join(more)) if more else ''}. Only {df[k]} of the "
+                     f"{len(_cat()):,} films in your catalogue share {'the first of those tags' if more else 'that tag'}. {ct} ({where(d)}) is {pace} "
+                     f"{'to' if pace == 'similar in pace' else 'than'} {lt}.{ov}", 1.7 + 0.6 * (60 - df[k]) / 60, "also about " + re.sub(r"\s*\(.*?\)", "", k)))
     # 3. the same question, answered in the opposite register
     from . import taste
     FA, FB = taste.features(X["id"]), taste.features(d["id"])
     th = [f.split(".", 1)[1].replace("_", " ") for f in FA & FB if f.startswith("concept:thematic.")]
     if th and abs(shift) > 0.9:
-        opts.append(("mirror", f"Same question, opposite answer. Both are about {' and '.join(th[:2])}, but where {lt} is "
-                     f"{PACE_W(kreg[0])}, {ct} ({where(d)}) is {PACE_W(kreg[1])}: it shows what that feeling looks like "
-                     f"when nobody holds back. {ov}.", 1.3, f"same theme ({th[0]}), opposite pace"))
+        opts.append(("mirror", f"Both are about {_themes(th[:2])}. {lt} is {PACE_W(kreg[0])}; {ct} ({where(d)}) is {pace}.{ov}", 1.3, f"same theme ({_themes(th[:1])}), {pace}"))
     # 4. a film you loved that sits between them
     R = emb["rated"]
     best = None
@@ -712,19 +729,20 @@ def _connection(X: dict, d: dict, i_sim: float, emb, last_vec, cand_vec, kreg: t
             best = None
     if best:
         _, r, a, b = best
-        opts.append(("bridge", f"The bridge is {r['t']}, which you gave {r['r']:g}★. It shares "
-                     f"{', '.join(s1) or 'its mood'} with {lt} and {', '.join(s2) or 'its mood'} with {ct}, and sits almost exactly "
-                     f"between them in your taste ({round(100 * a)}% and {round(100 * b)}%). If {r['t']} is a hinge for you, {ct} "
-                     f"({where(d)}) is the door on the other side. {ov}.", 1.0 + best[0], f"linked by {r['t']}, your {r['r']:g}★"))
+        pa, pb = round(100 * a), round(100 * b)
+        sits = (f"about equally close to both ({pa}% and {pb}% theme match)" if abs(pa - pb) < 10 else
+                f"closer to {lt if pa > pb else ct} ({max(pa, pb)}% theme match) than to {ct if pa > pb else lt} ({min(pa, pb)}%)")
+        opts.append(("bridge", f"The link is {r['t']}, which you gave {r['r']:g}★. It shares {_themes(s1)} with {lt} and "
+                     f"{_themes(s2)} with {ct} ({where(d)}), and is {sits}.{ov}", 1.0 + best[0], f"linked by {r['t']}, your {r['r']:g}★"))
     # 5. the crowd pairs them, though on paper they share little
     if d["id"] in _crowd_recs(X["id"]) and i_sim < 0.55:
-        opts.append(("crowd", f"People who love {lt} keep pairing it with {ct} ({where(d)}), even though on paper they share very little. "
-                     f"The link is in how it feels rather than what happens. {ov}.", 1.0, "its fans love this too"))
+        opts.append(("crowd", f"TMDB recommends {ct} ({where(d)}) to people looking at {lt}, although the two share few themes "
+                     f"in your taste model.{ov}", 1.0, "TMDB pairs them"))
     # 6. made in the same year, a world apart
     if X.get("y") and d.get("y") == X.get("y") and (d.get("c") or [None])[0] != (X.get("c") or [None])[0]:
-        opts.append(("year", f"Made the same year as {lt} ({X['y']}), but in {', '.join((d.get('c') or ['another country'])[:1])} and "
-                     f"{reg if reg != 'a similar register' else 'with a different temperament'}: two filmmakers answering the same moment "
-                     f"in opposite ways. {ov}.", 0.6, f"also from {X['y']}, a world apart"))
+        opts.append(("year", f"{ct} ({where(d)}) came out the same year as {lt}{f' ({place(X)})' if place(X) else ''}. It is {pace} "
+                     f"{'to' if pace == 'similar in pace' else 'than'} {lt}.{ov}", 0.6,
+                     f"also from {X['y']}{f' ({place(d)})' if place(d) else ''}"))
     if not opts:
         return None
     opts.sort(key=lambda o: -(o[2] - 0.7 * used_types.get(o[0], 0)))
@@ -979,8 +997,7 @@ def picks(last: dict, n: int = 10, lang: str | None = None, owned_only: bool = F
             continue
         sw_ = lambda t: t.replace("slow and contemplative", "slow").replace("fast and kinetic", "fast").replace("genre-paced", "punchy").replace("warm, funny or thrilling", "light").replace("heavy and melancholic", "heavy").replace("even-tempered", "calm")
         short = " · ".join(sw_(a[1]) for a in axes if a[0] in ("pace", "tone", "genre"))[:70]
-        out["flip"].append(item(i, d, "flip", ["flips it: " + " · ".join(a[1] for a in axes),
-                                                f"almost nothing in common in theme, and predicted {mu[i]:.1f}★ for you"], short))
+        out["flip"].append(item(i, d, "flip", [" · ".join(a[1] for a in axes)], short))
 
     # ---- Tier 3: inspired follow-ups, each with its own reason
     used_types: dict[str, int] = {}

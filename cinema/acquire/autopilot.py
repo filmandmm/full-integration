@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import math
+import re
 import shutil
 import threading
 import time
@@ -509,7 +510,9 @@ def _pages() -> list[dict]:
                 had.add(r["id"])
                 _KIND[r["id"]] = g["g"]
                 c = nextup._cat().get(f"m{r['id']}") or {}
-                out.append({**r, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
+                # Keep the historical selection score private to Autopilot. "ready" prevents a second adjustment.
+                score = round(r["mu"] + r.get("preference", 0.0), 2)
+                out.append({**r, "mu": score, "y": int(r["y"] or 0), "g": nextup._lit(c.get("genres"), []), "l": c.get("lang"),
                             "c": nextup._lit(c.get("countries"), []), "wl": r["id"] in saved,
                             "page": 1 - n / max(1, len(g["recs"])), "ready": True})
         return out
@@ -751,6 +754,65 @@ def plan(n: int = 12, settings: dict | None = None) -> list[dict]:
         return []
 
 
+_SEQ_RX = re.compile(r"\s*(?:[:\-–—]\s*)?(?:(?:part|chapter|vol\.?|volume)\s+)?(?:[2-9]|[²³]|ii|iii|iv|v|vi)$", re.I)
+_COL_IDX: dict = {"cat_id": None, "by_col": {}, "by_title": {}}
+
+
+def _sequel_indexes(cat: dict) -> tuple[dict, dict]:
+    """Build collection -> [(year, tid)] and lower(title) -> [(year, tid)] once per loaded catalog."""
+    cid = id(cat)
+    if _COL_IDX["cat_id"] == cid:
+        return _COL_IDX["by_col"], _COL_IDX["by_title"]
+    by_col: dict[str, list[tuple[int, int]]] = {}
+    by_title: dict[str, list[tuple[int, int]]] = {}
+    for k, v in cat.items():
+        if not isinstance(v, dict) or v.get("media") not in (None, "movie"):
+            continue
+        try:
+            tid = int(str(k).lstrip("m"))
+        except ValueError:
+            continue
+        yr = _year_int(v.get("year") or v.get("release_date"))
+        if not yr:
+            continue
+        col = v.get("collection")
+        if col and str(col) != "None":
+            by_col.setdefault(str(col), []).append((yr, tid))
+        t = str(v.get("title") or "").strip().lower()
+        if t:
+            by_title.setdefault(t, []).append((yr, tid))
+    _COL_IDX.update(cat_id=cid, by_col=by_col, by_title=by_title)
+    return by_col, by_title
+
+
+def _has_unseen_prequel(tid: int, seen: set[int], cat: dict, title: str = "", year: int | None = None) -> bool:
+    """True when this film is a sequel (same TMDB collection or numbered title) to an earlier film you haven't seen."""
+    if not cat:
+        return False
+    c = cat.get(f"m{tid}") or {}
+    # Only trust catalog metadata when its title matches (guards against synthetic test IDs colliding with real TMDB IDs)
+    if not c or (title and c.get("title") and str(c.get("title")).strip().lower() != str(title).strip().lower()):
+        return False
+    yr = _year_int(year or c.get("year") or c.get("release_date"))
+    if not yr:
+        return False
+    by_col, by_title = _sequel_indexes(cat)
+    col = c.get("collection")
+    if col and str(col) != "None":
+        earlier = [otid for oyr, otid in by_col.get(str(col), ()) if oyr < yr and otid != tid]
+        if earlier and any(otid not in seen for otid in earlier):
+            return True
+    t = str(title or c.get("title") or "").strip()
+    m = _SEQ_RX.search(t)
+    if m:
+        base = t[:m.start()].strip().lower()
+        if len(base) >= 3:
+            earlier = [otid for oyr, otid in by_title.get(base, ()) if oyr < yr and otid != tid]
+            if earlier and any(otid not in seen for otid in earlier):
+                return True
+    return False
+
+
 def _plan(n: int, settings: dict | None) -> list[dict]:
     st = state()
     S = settings or st["settings"]
@@ -764,14 +826,17 @@ def _plan(n: int, settings: dict | None) -> list[dict]:
     skip = tried | active | _excluded_ids() | lib["tmdb"] | lib.get("away", set()) | _old_drive(strict=True) | abandoned()
     try:
         from .. import nextup
-        skip |= nextup.seen_strict()    # never fetch something you've already watched, even after you delete it
+        seen = nextup.seen_strict()
+        skip |= seen    # never fetch something you've already watched, even after you delete it
     except Exception as e:                   # unknown = maybe seen: fetch nothing this round rather than a film you've seen
         raise RuntimeError(f"couldn't read the films you've seen ({e})") from e
     if lib.get("watched_keys", {}) is None:
         raise RuntimeError("Plex's watch history couldn't be read")
+    cat = nextup._cat() if hasattr(nextup, "_cat") else {}
     src = _pages() or _pool()
     cands = [f for f in src if f["id"] not in skip and (f.get("t") or "").lower() and
              ((f.get("t") or "").lower(), f.get("y")) not in lib["keys"] and not played(lib, f.get("t"), f.get("y")) and
+             not _has_unseen_prequel(f["id"], seen, cat, f.get("t") or "", f.get("y")) and
              f["mu"] >= S["min_stars"] - 1.6          # loose here: your Profile rules can lift a film over the floor
              and (f.get("y") or 0) >= 1968]          # nothing before 1968 gets downloaded on its own
     wanted = {r["key"] for r in rules.get("rules", []) if r.get("w", 0) > 0}

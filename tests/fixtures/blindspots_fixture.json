@@ -1,0 +1,91 @@
+{
+  "description": "Permanent synthetic watched-film fixture for deterministic Blindspots & Film Savant testing (independent of any live user library).",
+  "watched_movies": [
+    {
+      "tmdb_id": 900001,
+      "title": "Diacritic Director Test — Ozu",
+      "rating": 5.0,
+      "raw_tmdb": {
+        "id": 900001,
+        "title": "Late Autumn",
+        "release_date": "1960-11-13",
+        "poster_path": "/ozu_late.jpg",
+        "genres": [{"id": 18, "name": "Drama"}],
+        "production_countries": [{"iso_3166_1": "JP", "name": "Japan"}],
+        "credits": {
+          "cast": [
+            {"id": 10001, "name": "Lead Actor Seen", "gender": 2, "order": 1, "profile_path": "/a1.jpg"},
+            {"id": 10002, "name": "Cameo Actor Unseen", "gender": 2, "order": 8, "profile_path": "/a2.jpg"},
+            {"id": 20001, "name": "Lead Actress Seen", "gender": 1, "order": 0, "profile_path": "/f1.jpg"},
+            {"id": 20002, "name": "Small Role Actress Unseen", "gender": 1, "order": 5, "profile_path": "/f2.jpg"}
+          ],
+          "crew": [
+            {"id": 50001, "name": "Yasujirō Ozu", "job": "Director", "gender": 2, "profile_path": "/ozu.jpg"},
+            {"id": 30001, "name": "True Original Composer", "job": "Original Music Composer", "gender": 2, "profile_path": "/c1.jpg"},
+            {"id": 30002, "name": "Generic Music Credit Only", "job": "Music", "gender": 2, "profile_path": "/c2.jpg"},
+            {"id": 30003, "name": "Songs Credit Only", "job": "Songs", "gender": 2, "profile_path": "/c3.jpg"}
+          ]
+        }
+      }
+    },
+    {
+      "tmdb_id": 900002,
+      "title": "Unspecified Gender & One-Watch Director Test",
+      "rating": 4.5,
+      "raw_tmdb": {
+        "id": 900002,
+        "title": "Werckmeister Fragment",
+        "release_date": "2000-07-12",
+        "poster_path": "/tarr.jpg",
+        "genres": [{"id": 18, "name": "Drama"}, {"id": 80, "name": "Crime"}],
+        "production_countries": [{"iso_3166_1": "HU", "name": "Hungary"}],
+        "credits": {
+          "cast": [
+            {"id": 10003, "name": "Unspecified Gender Lead", "gender": 0, "order": 0, "profile_path": null},
+            {"id": 10004, "name": "Borderline Co-Lead Order 3", "gender": 2, "order": 3, "profile_path": "/a4.jpg"},
+            {"id": 10005, "name": "Order 4 Excluded Actor", "gender": 2, "order": 4, "profile_path": "/a5.jpg"}
+          ],
+          "crew": [
+            {"id": 50002, "name": "Béla Tarr", "job": "Director", "gender": 2, "profile_path": "/tarr.jpg"}
+          ]
+        }
+      }
+    },
+    {
+      "tmdb_id": 900003,
+      "title": "Diacritic Name String Collision Test (Different Person ID)",
+      "rating": 4.0,
+      "raw_tmdb": {
+        "id": 900003,
+        "title": "Homonym Director Film",
+        "release_date": "1962-01-01",
+        "poster_path": "/truff.jpg",
+        "genres": [{"id": 35, "name": "Comedy"}],
+        "production_countries": [{"iso_3166_1": "FR", "name": "France"}],
+        "credits": {
+          "cast": [
+            {"id": 20003, "name": "One-Watch Actress", "gender": 1, "order": 2, "profile_path": "/f3.jpg"}
+          ],
+          "crew": [
+            {"id": 999999, "name": "François Truffaut", "job": "Director", "gender": 2, "profile_path": null}
+          ]
+        }
+      }
+    }
+  ],
+  "canon_entities": {
+    "ozu_person_id": 50001,
+    "tarr_person_id": 50002,
+    "truffaut_real_person_id": 50003,
+    "lead_actor_seen_id": 10001,
+    "cameo_actor_order8_id": 10002,
+    "order3_actor_seen_id": 10004,
+    "order4_actor_unseen_id": 10005,
+    "lead_actress_seen_id": 20001,
+    "small_role_actress_order5_id": 20002,
+    "one_watch_actress_id": 20003,
+    "true_composer_seen_id": 30001,
+    "generic_music_unseen_id": 30002,
+    "songs_credit_unseen_id": 30003
+  }
+}

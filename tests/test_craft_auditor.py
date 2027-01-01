@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -268,3 +269,33 @@ def test_a_clip_made_here_is_measured_and_left_untouched(craft_db, tmp_path):
     assert (got["facts"]["width"], got["facts"]["audio"][0]["codec"]) == (320, "ac3")
     assert got["deep"]["shots"] == 3 and got["deep"]["shot_median_s"] == pytest.approx(3, abs=.2), json.dumps(got["deep"])
     assert (clip.read_bytes(), clip.stat().st_mtime_ns) == before and [p.name for p in tmp_path.glob("clip*")] == ["clip.mkv"]
+
+
+# ------------------------------------------------------------------------------------------ files that never finished
+def test_one_small_gap_is_enough_to_call_a_file_unfinished(monkeypatch, tmp_path):
+    film = tmp_path / "film.mkv"
+    film.write_bytes(b"x" * 1000)
+    monkeypatch.setattr(B.probe, "ffprobe_path", lambda: "ffprobe")
+    monkeypatch.setattr(B.probe, "probe", lambda p: PROBE)
+    monkeypatch.setattr(B.probe, "hdr10plus", lambda p: False)
+    monkeypatch.setattr(B, "unwritten_pct", lambda p: 10.6)
+    got = B.facts(str(film))
+    assert got["blank_pct"] == 11 and A.grade(got, 2009, room())["grade"] == "F"
+    monkeypatch.setattr(B, "unwritten_pct", lambda p: 0.2)
+    assert B.facts(str(film))["blank_pct"] == 1
+    monkeypatch.setattr(B, "unwritten_pct", lambda p: 0.0)          # blank blocks of its own don't make a whole film unfinished
+    monkeypatch.setattr(B, "blank_pct", lambda p: 2)
+    assert "blank_pct" not in B.facts(str(film))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keeps count of what was written")
+def test_reserved_but_unwritten_space_is_measured(tmp_path):
+    whole, part = tmp_path / "whole.mkv", tmp_path / "part.mkv"
+    whole.write_bytes(b"\0" * 4_000_000)
+    part.touch()
+    if subprocess.run(["fsutil", "sparse", "setflag", str(part)], capture_output=True).returncode:
+        pytest.skip("this drive has no sparse files")
+    with open(part, "r+b") as f:
+        f.write(b"x" * 1_048_576)
+        f.truncate(4 * 1_048_576)
+    assert B.unwritten_pct(str(whole)) == 0 and 60 < B.unwritten_pct(str(part)) <= 75.1

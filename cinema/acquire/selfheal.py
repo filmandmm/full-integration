@@ -7,6 +7,7 @@ Runs inside the server, every PASS_EVERY seconds. (A stopped server or a stopped
   * failed any other way                          -> searched for again from scratch, with longer and longer waits.
   * marked as running, but no thread works on it  -> started again.
   * waiting its turn, but TorBox has its copy     -> started now (jobs.start_ready).
+  * marked done, but its download isn't finished  -> carries on where it was (jobs.reopen_unfinished).
 
 Never touched: films you cancelled or paused, films another job has already dealt with, and films on the old-drive
 list (autopilot.OLD), which are not to be fetched again.
@@ -133,6 +134,10 @@ def _loop() -> None:
             jobs.start_ready()
         except Exception as e:
             LOG.warning("couldn't look for films TorBox has ready: %s", e)
+        try:
+            jobs.reopen_unfinished()
+        except Exception as e:
+            LOG.warning("couldn't look for films that never finished: %s", e)
         try:
             jobs.wake_control_plane()             # 30s control plane handles reclamation + nudging; nudge wake too
         except Exception as e:

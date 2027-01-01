@@ -1772,7 +1772,7 @@ def _copy_home(j: dict, s) -> None:
             if go and time.time() - since > SLOW_FOR:
                 _step_aside(j)
                 why = "hardly anyone is sharing it right now; it keeps trying"
-            if go and p < home.EARLY and time.time() - since > s.stall_hours * 3600 and not j.get("pick"):
+            if go and p < home.EARLY and time.time() - since > s.stall_hours * 3600 and not (j.get("pick") or j.get("reopened")):
                 q.delete(h, files=True)
                 j.setdefault("stalled_titles", []).append((j.get("chosen") or {}).get("title"))
                 for k in ("home_hash", "files", "chosen", "seed_key"):
@@ -1789,9 +1789,8 @@ def _copy_home(j: dict, s) -> None:
                 SHUTDOWN.wait(2)
             else:
                 # Stopped waiting for a lane: avoid hammering qBittorrent every 2s from dozens of idle threads
+                # (a shutdown is caught by _stopped at the top: leaving the loop here would count the film as finished)
                 _LANE_EV.wait(timeout=8)
-                if SHUTDOWN.is_set():
-                    break
             t = q.one(h) or t
         if busy_cm is not None and last_done is not None:
             final_b = int(t["completed"]) if t.get("completed") is not None else total
@@ -1802,6 +1801,8 @@ def _copy_home(j: dict, s) -> None:
         if busy_cm is not None:
             busy_cm.__exit__(None, None, None)
         _leave_lane(j["id"])
+    if not home.complete(t):                           # its size proves nothing: the full size is set aside at the start
+        raise RuntimeError("the download isn't finished, so it wasn't put in Plex")
     q.start(h)                                         # seed straight away
     _seed_update(j, finished_at=time.time())
     files = release.pick_files(j["files"], s.download_subtitles)
@@ -1812,6 +1813,63 @@ def _copy_home(j: dict, s) -> None:
     for i, f in enumerate(files):
         home.link(at[f["name"]], _file_dest(j, s, files, i))
     _saved(j, s, files, folder)
+
+
+def reopen_unfinished(q=None, s=None) -> list[str]:
+    """Films marked done whose file in Plex is still a part-finished download go back in the line and carry on from what
+    they have. (Until 2026-12-28 a restart marked films that were waiting their turn as saved.) Nothing is deleted: the
+    file in Plex is the same file qBittorrent downloads into, so it fills in where it is."""
+    s = s or load()
+    if q is None:
+        if not home.on(s):
+            return []
+        q = home.client(s)
+    unfinished = {str(t.get("hash")).lower(): t for t in q.mine()
+                  if not (home.complete(t) or home.checking(t) or home.broken_state(t))}
+    with _LOCK:
+        _load()
+        js = list(_JOBS.values())
+    out = []
+    for j in js:
+        t = unfinished.get(str(j.get("home_hash") or "").lower())
+        if not t or j.get("status") != "done" or j["id"] in _ACTIVE_RUN:
+            continue
+        if any(x["id"] != j["id"] and x.get("tmdb") == j.get("tmdb") and x.get("status") in ACTIVE | {"asking", "paused"} for x in js):
+            continue                                   # another job is already seeing to this film
+        try:
+            if not _is_unfinished_copy(j, q, t):
+                continue
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            LOG.warning("couldn't check whether %s is finished: %s", j.get("title"), e)
+            continue
+        with _LOCK:
+            if j.get("status") != "done":              # you pressed something meanwhile
+                continue
+            for k in ("folder", "video", "main_ext", "media"):
+                j.pop(k, None)                         # self-heal takes "video" to mean the whole film is on the PC
+            _upd(j, status="downloading", reopened=True, progress=round(0.98 * float(t.get("progress") or 0), 3),
+                 msg="this download never finished: carrying on with it")
+        if j.get("seed_key"):
+            try:
+                store.update_torrent(_db(), j["seed_key"], finished_at=None)
+            except sqlite3.Error as e:
+                LOG.warning("couldn't update the torrent record for %s: %s", j.get("id"), e)
+        start(j["id"])
+        out.append(str(j.get("title") or j["id"]))
+    if out:
+        LOG.info("not finished after all, carrying on with: %s", "; ".join(out))
+    return out
+
+
+def _is_unfinished_copy(j: dict, q, t: dict) -> bool:
+    """The film's own file in Plex is one this torrent hasn't finished. A torrent that only lacks extras (nfo, samples)
+    or that seeds some other copy says nothing about the film."""
+    video = Path(j["folder"]) / j["video"]
+    h = t["hash"]
+    fs = sorted(q.files(h), key=lambda f: f.get("index", 0))
+    return video.is_file() and any(
+        float(f.get("progress", t.get("progress")) or 0) < 1 and p.is_file() and os.path.samefile(p, video)
+        for f, p in zip(fs, home.paths(q, h)))
 
 
 def _torbox(j: dict, s, tb) -> None:

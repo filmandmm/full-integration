@@ -473,3 +473,102 @@ def test_share_limits_send_what_each_qbittorrent_version_requires(monkeypatch):
         q.no_share_limit("abc")
         assert len(sent[-1]) == accepts and {"ratioLimit", "seedingTimeLimit"} <= sent[-1]
     assert sent[0] >= {"shareLimitAction", "shareLimitsMode", "inactiveSeedingTimeLimit"}
+
+
+# ------------------------------------------------------------------------------------------ films that never finished
+def half_done(pc, film, p=0.5, **kw):
+    """A film stopped part way: its file already has its full size, as qBittorrent leaves it."""
+    j = film("a", title="Film", year=1995, candidates=[cand(pc.name)], **kw)
+    jobs._start_home(j, pc.s, j["candidates"][0])
+    h = j["home_hash"]
+    pc.c._write(h)
+    seeding = next(p for p in home.paths(pc.c, h) if p.suffix == ".mkv")
+    seeding.write_bytes(pc.data[:1000] + b"\0" * 1000)
+    pc.c.t[h].update(progress=p, amount_left=1000, state="stoppedDL")
+    return j, h, seeding
+
+
+def test_closing_the_app_never_puts_a_waiting_film_in_plex(pc, film, monkeypatch):
+    from cinema.config import SHUTDOWN
+    j, h, _ = half_done(pc, film)
+    monkeypatch.setattr(jobs, "_claim_room", lambda *a: None)
+    monkeypatch.setattr(jobs, "_enter_lane", lambda i: None)
+    monkeypatch.setattr(jobs, "_my_lane", lambda j: False)
+    monkeypatch.setattr(jobs, "_LANE_EV", SimpleNamespace(wait=lambda timeout=0: SHUTDOWN.set(), set=lambda: None, clear=lambda: None))
+    try:
+        with pytest.raises(InterruptedError):
+            jobs._copy_home(j, pc.s)
+    finally:
+        SHUTDOWN.clear()
+    assert j["status"] == "downloading" and not list(pc.movies.rglob("*.mkv"))
+    assert home.stopped(pc.c.t[h]) and not store.torrents(jobs._db(), "a")[0]["finished_at"]
+
+
+def reopenable(pc, film, monkeypatch, **kw):
+    """...and a restart that linked it into Plex and called it done."""
+    j, h, seeding = half_done(pc, film, **kw)
+    in_plex = pc.movies / "Film (1995)" / "Film.mkv"
+    home.link(seeding, in_plex)
+    jobs._upd(j, status="done", folder=str(in_plex.parent), video=in_plex.name, progress=1.0)
+    jobs._seed_update(j, finished_at=123.0)
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda i, now=False: started.append(i))
+    monkeypatch.setattr(jobs, "_ACTIVE_RUN", {})
+    return j, h, in_plex, started
+
+
+def test_a_film_marked_done_too_early_carries_on_and_fills_in_where_it_is(pc, film, monkeypatch):
+    j, h, in_plex, started = reopenable(pc, film, monkeypatch)
+    monkeypatch.setattr(jobs, "_dest", lambda j, s, f: in_plex)
+    seeding = next(p for p in home.paths(pc.c, h) if p.suffix == ".mkv")
+    assert jobs.reopen_unfinished(pc.c, pc.s) == ["Film"] and started == ["a"]
+    assert j["status"] == "downloading" and "video" not in j       # or self-heal would call it finished again
+    assert store.torrents(jobs._db(), "a")[0]["finished_at"] is None
+    assert in_plex.exists() and not [x for x in pc.c.log if x[0] == "delete"]
+    assert jobs.reopen_unfinished(pc.c, pc.s) == []
+
+    def fill(p):                                                   # qBittorrent writes into the file it has
+        with open(p, "r+b") as f:
+            f.write(pc.data[:2000])
+    monkeypatch.setattr(pc.c, "_write", lambda h: fill(seeding))
+    pc.s.torbox_key = pc.s.plex_token = "x"
+    monkeypatch.setattr(jobs, "TorBox", lambda k: TB())
+    jobs._pipeline(j)
+    assert j["status"] == "done" and in_plex.read_bytes() == pc.data[:2000] and in_plex.stat().st_nlink == 2
+
+
+def test_only_films_that_really_are_unfinished_are_reopened(pc, film, monkeypatch):
+    j, h, in_plex, started = reopenable(pc, film, monkeypatch)
+    files = pc.c.files
+    monkeypatch.setattr(pc.c, "files", lambda h: [{**f, "progress": float(f["name"].endswith(".mkv"))} for f in files(h)])
+    assert jobs.reopen_unfinished(pc.c, pc.s) == []                # only the subtitle is missing
+    monkeypatch.setattr(pc.c, "files", files)
+    other = film("b", status="downloading")
+    assert jobs.reopen_unfinished(pc.c, pc.s) == []                # another job is already fetching this film
+    del jobs._JOBS[other["id"]]
+    in_plex.unlink()
+    in_plex.write_bytes(b"a whole copy from somewhere else")
+    assert jobs.reopen_unfinished(pc.c, pc.s) == [] and started == [] and j["status"] == "done"
+
+
+def test_a_reopened_film_nobody_shares_keeps_what_it_has(pc, film, monkeypatch):
+    """Going to the next release would leave the unfinished file in Plex beside the new one."""
+    monkeypatch.setattr(jobs, "_claim_room", lambda *a: None)
+    monkeypatch.setattr(jobs, "_enter_lane", lambda i: None)
+    monkeypatch.setattr(jobs, "_my_lane", lambda j: True)
+    monkeypatch.setattr(jobs, "_held", lambda j=None: False)
+    monkeypatch.setattr(jobs, "_step_aside", lambda j: jobs._STOP.add("a") if len(looks) > 3 else looks.append(1))
+    for kept in (True, False):
+        looks = []
+        jobs._STOP.clear()
+        j, h, _ = half_done(pc, film, p=0.05, reopened=kept)
+        monkeypatch.setattr(pc.c, "one", lambda h: dict(pc.c.t[h]))   # never moves
+        monkeypatch.setattr(jobs, "SLOW_FOR", -1)
+        pc.s.stall_hours = -1
+        if kept:
+            with pytest.raises(InterruptedError):
+                jobs._copy_home(j, pc.s)
+            assert "home_hash" in j
+        else:
+            jobs._copy_home(j, pc.s)
+            assert j["status"] == "adding" and "home_hash" not in j

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -557,6 +558,23 @@ def film_info(tmdb_id: int, title: str = "", year: int | None = None) -> dict:
     return film
 
 
+def remux_first(ranked: list[dict], film: dict) -> list[dict]:
+    """The owner (2027-01-01): no more compressed copies. Every untouched disc copy (a remux, 1080p or more) that can
+    really be had goes ahead of every encode, even a 4K one from a top group; the order is otherwise kept. A dubbed,
+    foreign-only, upscaled or avoided remux, or one of another film, doesn't jump the line. With no such remux the order
+    is unchanged, so a film that only exists as an encode still downloads."""
+    titles = [film.get("title") or "", *(film.get("alt") or [])]
+
+    def disc(c):
+        n = c.get("title") or ""
+        return (release.fmt(c) == "remux" and c.get("score") != -math.inf and (c.get("res") or 0) >= 1080
+                and (c.get("seeders") is None or c["seeders"] > 0 or bool(c.get("cached")))
+                and release._tier(c) >= 0 and not release._POOR.search(n) and not release._DUB_PACK.search(n)
+                and (not release._FOREIGN.search(n) or bool(release._HAS_ENGLISH.search(n)))
+                and any(release.named(n, t, film.get("year")) for t in titles if t))
+    return sorted(ranked, key=lambda c: not disc(c))
+
+
 def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None,
                     compact: bool = False, cap_gb: float | None = None) -> tuple[list[dict], dict]:
     cands, report = sources.search_all(s, film, log=log)
@@ -576,9 +594,12 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or 0 < (c.get("size") or 0) <= max_gb * 1e9]     # no size given = can't tell
     if compact:
-        out = release.prefer_instant(release.cut_first(release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb))))
+        out = release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb))
     else:
-        out = release.prefer_instant(release.cut_first(release.disc_first(release.hdr_first(ranked))))
+        out = release.disc_first(release.hdr_first(ranked))
+    if not cap_gb:                   # a light copy is only made when you ask for one
+        out = remux_first(out, film)
+    out = release.prefer_instant(release.cut_first(out))    # a director's cut still beats a disc copy of a shorter one
     return release.main_first(out, film.get("year")), report        # your release types 1-7 first; never AI-enhanced
 
 

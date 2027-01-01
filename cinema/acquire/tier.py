@@ -19,6 +19,8 @@ and autopilot's picks always got a 1080p one, whatever the film was. Each film n
 * standard: everything else gets a 1080p disc copy up to 45 GB (release.compact), "still looking for 1080 remuxes"
   as Cedric put it on 2026-12-17.
 
+Since 2027-01-01 the queue never picks light by itself (safe_decide): those films get the standard disc copy.
+
 A release you pick yourself, or an upgrade, is never changed by this. Neither is a film already downloading.
 """
 from __future__ import annotations
@@ -131,8 +133,12 @@ def decide(tmdb: int, rush: bool = False, origin: str = "button", f: dict | None
 
 
 def safe_decide(tmdb: int, rush: bool = False, origin: str = "button") -> tuple[str, str]:
-    """decide(), but a catalogue that can't be read gives the middle copy instead of stopping the download."""
+    """What the queue uses: decide(), but never a light copy, and a catalogue that can't be read gives the middle copy
+    instead of stopping the download. The owner (2027-01-01), after autopilot chose a 14 GB encode of Runaway Train: no more
+    compressed copies. A film decide() would make light gets a disc copy; an encode is only used when no disc copy will do.
+    Asking for quality="light" yourself still works: that never comes through here."""
     try:
-        return decide(tmdb, rush, origin)
+        t, why = decide(tmdb, rush, origin)
+        return (STANDARD, "a 1080p disc copy: no compressed copies") if t == LIGHT else (t, why)
     except Exception as e:
         return STANDARD, f"a 1080p disc copy (couldn't weigh the film: {str(e)[:80]})"

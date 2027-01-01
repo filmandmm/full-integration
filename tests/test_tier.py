@@ -157,3 +157,20 @@ def test_add_refuses_a_quality_it_doesnt_know(monkeypatch):
         assert e.value.code == 400
     finally:
         s.shutdown()
+
+
+@pytest.mark.parametrize("facts", [f(genres=["Documentary"], mu=None), f(genres=["Comedy", "Crime"]), f(mu=3.3)])
+def test_the_queue_never_picks_a_compressed_copy_by_itself(monkeypatch, facts):
+    """Runaway Train (2027-01-01): autopilot chose a 14 GB encode while an 84 GB disc copy was there."""
+    monkeypatch.setattr(tier, "facts", lambda t: facts)
+    assert tier.decide(1)[0] == tier.LIGHT                          # the old rationale would still say so
+    for origin in ("button", "autopilot"):
+        t, why = tier.safe_decide(1, origin=origin)
+        assert t == tier.STANDARD and "disc copy" in why
+
+
+def test_the_rule_leaves_the_other_choices_alone(monkeypatch):
+    monkeypatch.setattr(tier, "facts", lambda t: f(mu=4.3))
+    assert tier.safe_decide(1)[0] == tier.SHOWCASE
+    monkeypatch.setattr(tier, "facts", lambda t: f())
+    assert tier.safe_decide(1) == tier.decide(1)

@@ -256,6 +256,34 @@ def his_group(c: dict) -> int:
     return next((n for n, t in ((2, "best"), (1, "first")) if has & {g.lower() for g in G.get(t, [])}), 0)
 
 
+def named_remux(c: dict) -> bool:
+    """A disc copy from one of the groups the owner named (his_group) that can really be fetched. They go first whatever
+    their size, with or without Dolby Vision (2027-01-01): Hardware's CiNEPHiLES remux had the best score by far, but
+    at 63 GB and HDR10 only it was put behind a 22 GB re-encode."""
+    return (c.get("score") != -math.inf and fmt(c) == "remux" and (c.get("res") or parse(c.get("title", ""))["res"] or 0) >= 1080
+            and bool(his_group(c)) and not _POOR.search(c.get("title") or "")
+            and (c.get("seeders") is None or c["seeders"] > 0 or bool(c.get("cached"))))
+
+
+def always(c: dict) -> bool:
+    """A copy no size limit holds back, and that the app never stops to ask about."""
+    return best_dv(c) or named_remux(c)
+
+
+def named_first(ranked: list[dict]) -> list[dict]:
+    """The named groups' disc copies ahead of every encode and web copy, and of any disc copy that isn't sharper: a 4K
+    remux already in front of a 1080p one from a named group stays there. Order is otherwise unchanged."""
+    named = [c for c in ranked if named_remux(c)]
+    if not named:
+        return ranked
+    res = lambda c: c.get("res") or 0
+    named.sort(key=lambda c: (-res(c), -his_group(c)))
+    first = next(i for i, c in enumerate(ranked) if named_remux(c))
+    ahead = [c for c in ranked[:first] if fmt(c) == "remux" and res(c) > res(named[0])]
+    ids = {id(c) for c in ahead + named}
+    return ahead + named + [c for c in ranked if id(c) not in ids]
+
+
 def hdr_first(ranked: list[dict]) -> list[dict]:
     """Cedric's rule (2026-12-15): never pick a copy without HDR/DV when one with it exists. Copies nobody is sharing,
     from groups on the avoid list, squeezed to under 10 GB, or upscaled/AI/dubbed (_POOR) don't count as existing: an
@@ -269,9 +297,12 @@ def hdr_first(ranked: list[dict]) -> list[dict]:
                 and (c.get("seeders") is None or c["seeders"] > 0 or c.get("cached")))
     yes = [c for c in ranked if usable(c)]
     ids = {id(c) for c in yes}
-    top = sorted((c for c in yes if best_dv(c)), key=lambda c: (fmt(c) != "remux", -his_group(c)))
-    yes = [c for c in yes if not best_dv(c)]
-    return top + lean(yes) + lean([c for c in ranked if id(c) not in ids])
+    first = lambda c: best_dv(c) or (c.get("res") == 2160 and named_remux(c))
+    top = sorted((c for c in yes if first(c)), key=lambda c: (fmt(c) != "remux", -his_group(c)))
+    yes = [c for c in yes if not first(c)]
+    rest = named_first(lean(yes) + lean([c for c in ranked if id(c) not in ids]))
+    discs = [c for c in top if fmt(c) == "remux"]                  # a 4K encode doesn't pass a named group's 1080p disc copy
+    return discs + named_first([c for c in top if fmt(c) != "remux"] + rest)
 
 
 def lean(ranked: list[dict], limit: float = LEAN_GB) -> list[dict]:
@@ -322,13 +353,15 @@ _EDITION = re.compile(r"(the)?(directorscut|directors|finalcut|extended|unrated|
 
 
 def compact(ranked: list[dict], titles: list[str] | None = None, year: int | None = None, lang: str | None = None,
-            cap_gb: float | None = None) -> list[dict]:
+            cap_gb: float | None = None, any_size: bool = False) -> list[dict]:
     """Cedric's rules (2026-12-17): "not every single film you pick needs to be a large remux", but the smaller films are
     "still looking for 1080 remuxes", and "always take bluray over webdl if available". So for films not marked big:
     a 1080p remux first, then a Blu-ray encode (HDR/DV ahead), then web copies; trusted groups ahead of unknown ones,
     and above COMPACT_GB a copy is only used when nothing smaller is any good. Copies not named exactly after the film go last, as
     they can be another film. Films marked ``big`` skip this.
-    ``cap_gb`` lowers COMPACT_GB for a light copy (tier.LIGHT_GB): a Blu-ray encode then beats a remux that won't fit."""
+    ``cap_gb`` lowers COMPACT_GB for a light copy (tier.LIGHT_GB): a Blu-ray encode then beats a remux that won't fit.
+    The named groups' disc copies go first (named_remux): those under the cap, or with ``any_size`` (a film you add
+    yourself, not one autopilot picks) every one of them."""
     cap = min(COMPACT_GB, cap_gb) if cap_gb else COMPACT_GB
     foreign = re.compile(r"(?i)\b(" + "|".join(v for k, v in _LANGS.items() if k != lang) + r")\b")
     tiers = {g.lower(): t for t in ("avoid", "good", "top", "first", "best") for g in release_prefs()["groups"].get(t, [])}
@@ -362,6 +395,10 @@ def compact(ranked: list[dict], titles: list[str] | None = None, year: int | Non
     gone = {id(c) for c in big + junk}
     # a YIFY or upscaled copy goes after the big good one: a film with only an 80 GB remux worth having gets that
     out = top + [c for c in rest if id(c) not in gone] + sorted(big, key=lambda c: c["size"]) + junk
+    lead = [c for c in out if named_remux(c) and (any_size or 0 < (c.get("size") or 0) <= cap * 1e9)]
+    lead.sort(key=lambda c: (-(c.get("res") or 0), -his_group(c)))
+    ids = {id(c) for c in lead}
+    out = lead + [c for c in out if id(c) not in ids]
     return sorted(out, key=lambda c: not any(named(c.get("title") or "", t, year) for t in titles)) if titles else out
 
 

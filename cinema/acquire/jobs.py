@@ -437,7 +437,7 @@ def answer_size(job_id: str, big: bool) -> bool:
 def _ask_first(j: dict, good: list[dict]) -> bool:
     """Over 50 GB: park the film and ask, instead of filling the drive or quietly settling for a lesser copy."""
     big = good[0]
-    if j.get("big_ok") or j.get("pick") or j.get("upgrade") or release.best_dv(big) or (big.get("size") or 0) <= release.ASK_GB * 1e9:
+    if j.get("big_ok") or j.get("pick") or j.get("upgrade") or release.always(big) or (big.get("size") or 0) <= release.ASK_GB * 1e9:
         return False
     small = [c for c in good if 0 < (c.get("size") or 0) <= release.ASK_GB * 1e9]
     show = lambda c: {"title": c["title"], "gb": round(c["size"] / 1e9), "hdr": release.is_hdr(c), "res": c.get("res")}
@@ -576,7 +576,9 @@ def remux_first(ranked: list[dict], film: dict) -> list[dict]:
 
 
 def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | None = None,
-                    compact: bool = False, cap_gb: float | None = None) -> tuple[list[dict], dict]:
+                    compact: bool = False, cap_gb: float | None = None, by_hand: bool = False) -> tuple[list[dict], dict]:
+    """``by_hand``: you added this film yourself, so a named group's disc copy goes first whatever its size
+    (release.named_remux); autopilot's picks keep to sensible sizes."""
     cands, report = sources.search_all(s, film, log=log)
     cands = [c for c in cands if c.get("hash") or c.get("magnet") or c.get("torrent_url")]
     if s.torbox_key:
@@ -594,7 +596,8 @@ def find_candidates(s: AcquireSettings, film: dict, log=print, max_gb: float | N
     if max_gb:                       # the per-film limit for automatic picks doesn't hold back the copy you always want
         ranked = [c for c in ranked if release.best_dv(c) or 0 < (c.get("size") or 0) <= max_gb * 1e9]     # no size given = can't tell
     if compact:
-        out = release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb))
+        out = release.disc_first(release.compact(ranked, [film.get("title") or "", *(film.get("alt") or [])], film.get("year"), film.get("lang"), cap_gb,
+                                                 any_size=by_hand and not cap_gb))
     else:
         out = release.disc_first(release.hdr_first(ranked))
     if not cap_gb:                   # a light copy is only made when you ask for one
@@ -1354,7 +1357,7 @@ def _pipeline(j: dict) -> None:
             if _stopped(j):
                 raise InterruptedError
             cands, report = find_candidates(s, film, log=lambda m: _upd(j, msg=m), max_gb=j.get("max_gb"),
-                                            compact=bool(j.get("compact")), cap_gb=_cap(j))
+                                            compact=bool(j.get("compact")), cap_gb=_cap(j), by_hand=j.get("origin") != "autopilot")
         good = [c for c in cands if c["score"] != float("-inf")]
         _upd(j, sources=report, n_found=len(cands))
         if j.get("pick"):
@@ -1366,7 +1369,7 @@ def _pipeline(j: dict) -> None:
         if _ask_first(j, good):
             return
         if not (j.get("big_ok") or j.get("pick") or j.get("upgrade")):      # no big copy slips in as a fallback either
-            good = [c for c in good if release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9]
+            good = [c for c in good if release.always(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9]
         j["candidates"] = good[:8]
         _upd(j, status="adding")
     if j["status"] == "adding":
@@ -1658,9 +1661,9 @@ def _switch(j: dict, s, tb, queued: dict | None, search: bool = False) -> bool:
             if _stopped(j):
                 raise InterruptedError
             found, _ = find_candidates(s, film, log=lambda m: None, max_gb=j.get("max_gb"), compact=bool(j.get("compact")),
-                                       cap_gb=_cap(j))
+                                       cap_gb=_cap(j), by_hand=j.get("origin") != "autopilot")
         best = better([c for c in found if c["score"] != float("-inf") and
-                       (j.get("big_ok") or release.best_dv(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9)])
+                       (j.get("big_ok") or release.always(c) or (c.get("size") or 0) <= release.ASK_GB * 1e9)])
     if best is None or _stopped(j):
         return False
     try:

@@ -177,7 +177,9 @@ def test_large_4k_dolby_vision_from_a_good_source_always_wins():
     small = c("The Driver 1978 UHD BluRay 2160p DD2 0 DV HDR x265-BHDStudio", 11, tracker="TorrentLeech")
     hdr = c("The Driver 1978 2160p UHD BluRay REMUX HDR HEVC FLAC 2 0-EPSiLON", 60)
     assert R.hdr_first(R.rank([small, hdr, big]))[0]["title"] == big["title"]
-    assert R.hdr_first(R.rank([small, hdr]))[0]["title"] == small["title"]        # only Dolby Vision gets the free pass
+    assert R.hdr_first(R.rank([small, hdr]))[0]["title"] == hdr["title"]          # a named group's disc copy needs no Dolby Vision
+    nobody = c("The Driver 1978 2160p UHD BluRay REMUX HDR HEVC FLAC 2 0-Nobody", 60)
+    assert R.hdr_first(R.rank([small, nobody]))[0]["title"] == small["title"]     # anyone else's still does
     assert not R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62))
     assert not R.best_dv(c("The Driver 1978 2160p UHD BluRay REMUX DV HEVC-Nobody", 62, tracker="TorrentLeech"))
     other = c("The Driver 1978 2160p UHD BluRay REMUX DV HDR HEVC TrueHD Atmos-ZQ", 70, seeders=500, tracker="TorrentLeech")

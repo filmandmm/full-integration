@@ -207,7 +207,8 @@ def test_hdr_always_beats_a_copy_without_it():
     enc = {"title": "Film.1995.UHD.BluRay.2160p.DV.HDR.x265-BHDStudio", "size": 20 * GB}
     remux = {"title": "Film.1995.1080p.BluRay.REMUX.AVC-FraMeSToR", "size": 25 * GB, "seeders": 900}
     assert order(remux, disc)[0] == disc["title"]                       # a big HDR copy beats a small one without it
-    assert order(remux, disc, enc) == [enc["title"], disc["title"], remux["title"]]     # and a smaller HDR one leads
+    assert order(disc, enc) == [enc["title"], disc["title"]]            # and a smaller HDR one leads
+    assert order(remux, disc, enc) == [disc["title"], remux["title"], enc["title"]]     # but no encode passes a named group's disc copy
     # a dead, tiny or SDR-labelled copy doesn't count
     assert order(remux, {**disc, "seeders": 0}, {"title": W.format("HDR.", "x"), "size": 4 * GB},
                  {"title": "Film.1995.2160p.UHD.BluRay.SDR.REMUX.HEVC-FGT", "size": 60 * GB})[0] == remux["title"]
